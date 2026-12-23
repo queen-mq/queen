@@ -796,6 +796,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             }
             (HomeHere::Elsewhere { placed: false, .. }, _) => false,
         };
+        // Taken back by the sub-cluster it came from while this node was down,
+        // perhaps: a name given out here would be in no list then.
+        let home_key = crate::rsm::owner::NsKey::new(&c.tenant, namespaces::DEFAULT);
+        if home && self.cfg.owners.unconfirmed(&home_key) {
+            return Err(super::moving::waits_for_the_catalog(namespaces::DEFAULT));
+        }
         let (key, value) = match &c.op {
             CatalogOp::Place { namespace, group } => {
                 let group = *group as usize;

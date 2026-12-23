@@ -111,10 +111,11 @@ fn is_operator_route(p: &str) -> bool {
 /// The exact shapes the broker serves under `/api/v1/cluster`
 /// (PLAN_GROUPS_AND_MOVES_API.md, `rsm/facade/groups/cluster.rs`): the
 /// sub-cluster overview, history, sub-clusters list & retire, moves list /
-/// detail / start / cancel / undo / restore-release, and advice list / start /
-/// dismiss. Cell-wide by nature (every node, sub-cluster, tenant namespace and
-/// live move on this cell), so every verb is `RouteClass::Operator` and every
-/// other spelling under `/api/v1/cluster` fails closed.
+/// detail / start / cancel / undo / take-back / restore-release, and advice
+/// list / start / dismiss. Cell-wide by nature (every node, sub-cluster,
+/// tenant namespace and live move on this cell), so every verb is
+/// `RouteClass::Operator` and every other spelling under `/api/v1/cluster`
+/// fails closed.
 fn is_cluster_route(m: &axum::http::Method, p: &str) -> bool {
     use axum::http::Method;
     let read = *m == Method::GET || *m == Method::HEAD;
@@ -132,7 +133,9 @@ fn is_cluster_route(m: &axum::http::Method, p: &str) -> bool {
         (Some("sub-clusters"), Some(n), Some("retire"), None) if !n.is_empty() => {
             *m == Method::POST
         }
-        (Some("moves"), Some(id), Some("cancel" | "undo" | "release"), None) if !id.is_empty() => {
+        (Some("moves"), Some(id), Some("cancel" | "undo" | "take-back" | "release"), None)
+            if !id.is_empty() =>
+        {
             *m == Method::POST
         }
         (Some("advice"), Some(id), Some("start" | "dismiss"), None) if !id.is_empty() => {
@@ -1473,6 +1476,7 @@ mod tests {
             (Method::GET, "/api/v1/cluster/moves/m-01JFAB3K9Q"),
             (Method::POST, "/api/v1/cluster/moves/m-01JFAB3K9Q/cancel"),
             (Method::POST, "/api/v1/cluster/moves/m-01JFAB3K9Q/undo"),
+            (Method::POST, "/api/v1/cluster/moves/m-01JFAB3K9Q/take-back"),
             (Method::POST, "/api/v1/cluster/moves/m-01JFAB3K9Q/release"),
             (Method::GET, "/api/v1/cluster/advice"),
             (Method::POST, "/api/v1/cluster/advice/a-01JFAB7ZX2/start"),
@@ -1500,6 +1504,7 @@ mod tests {
             (Method::DELETE, "/api/v1/cluster/moves/m-1"),
             (Method::POST, "/api/v1/cluster/moves/m-1"),
             (Method::GET, "/api/v1/cluster/moves/m-1/cancel"),
+            (Method::GET, "/api/v1/cluster/moves/m-1/take-back"),
             (Method::POST, "/api/v1/cluster/moves/m-1/unknown"),
             (Method::POST, "/api/v1/cluster/moves//cancel"),
             (Method::POST, "/api/v1/cluster/advice"),

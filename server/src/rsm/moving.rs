@@ -413,6 +413,16 @@ pub struct OwnerRow {
     /// being 1 ([`MoveOp::Clear`]). 0: none yet.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub copy: u32,
+    /// While `arriving`: the move whose kept copy this group takes back
+    /// ([`MoveOp::TakeBack`]). The rows are here already: nothing is copied,
+    /// and nothing of them is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoes: Option<String>,
+    /// While `moved`, and while `arriving` in a move that was called off: the
+    /// rows are being deleted. What is left of the copy is not whole, and
+    /// nobody takes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleaning: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -453,6 +463,8 @@ impl OwnerRow {
             keep_until_us: None,
             closed: false,
             copy: 0,
+            undoes: None,
+            cleaning: false,
         }
     }
 
@@ -487,6 +499,25 @@ impl OwnerRow {
             Some(OwnerState::Arriving | OwnerState::Frozen | OwnerState::Moved)
         )
     }
+
+    /// Whether the row is that of a kept copy which its group takes back from
+    /// a lost one ([`MoveOp::TakeBack`]), and does not serve yet.
+    pub fn comes_back(&self) -> bool {
+        self.state == Some(OwnerState::Arriving) && self.undoes.is_some()
+    }
+
+    /// Whether the group holds the namespace after a restore, until a person
+    /// releases it ([`MoveOp::RestoredHold`]). What a running move has frozen
+    /// has a deadline.
+    pub fn held_after_restore(&self) -> bool {
+        self.state == Some(OwnerState::Frozen) && self.deadline_us.is_none()
+    }
+
+    /// Whether a tenant's home with this row serves nothing yet, and has a
+    /// directory as old as a kept copy or a backup, which is put right first.
+    pub fn has_old_directory(&self) -> bool {
+        self.comes_back() || self.held_after_restore()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +538,22 @@ struct Sets {
     /// The freezes this node's planner holds back for the steps across
     /// namespaces still open on them: until when each refuses new parts.
     sealed: HashMap<NsKey, i64>,
+    /// What this node does not serve before the catalog has said that it is
+    /// still this group's ([`OwnerStates::set_unconfirmed`]).
+    unconfirmed: HashSet<NsKey>,
+}
+
+impl Sets {
+    /// Whether `k` waits for the catalog. With a tenant's home its other
+    /// namespaces wait too: one that no row places goes where the home goes,
+    /// and one that this home placed here no other directory names.
+    fn waits(&self, k: &NsKey) -> bool {
+        !self.unconfirmed.is_empty()
+            && (self.unconfirmed.contains(k)
+                || self
+                    .unconfirmed
+                    .contains(&NsKey::new(&k.tenant, crate::namespaces::DEFAULT)))
+    }
 }
 
 /// One group's namespaces that are not plainly active: the guard's list.
@@ -574,9 +621,50 @@ impl OwnerStates {
 
     fn refresh_any(&self, s: &Sets) {
         self.any.store(
-            self.held() || !(s.applied.is_empty() && s.planned.is_empty() && s.quiesced.is_empty()),
+            self.held()
+                || !(s.applied.is_empty()
+                    && s.planned.is_empty()
+                    && s.quiesced.is_empty()
+                    && s.unconfirmed.is_empty()),
             Ordering::Release,
         );
+    }
+
+    /// From now on this node does not serve the namespaces of `list`, and no
+    /// other for this reason: another sub-cluster may have taken them back
+    /// while this node was down or cut off, and the catalog says whether one
+    /// did ([`crate::rsm::catalog::TakeBackRow`]). Every other member judges
+    /// for itself, so nothing that apply decides may read it.
+    pub fn set_unconfirmed(&self, list: impl IntoIterator<Item = NsKey>) {
+        let list: HashSet<NsKey> = list.into_iter().collect();
+        let mut s = self.sets.write_unpoisoned();
+        if s.unconfirmed == list {
+            return;
+        }
+        s.unconfirmed = list;
+        self.refresh_any(&s);
+        drop(s);
+        self.changed();
+    }
+
+    /// Whether this node waits for the catalog before it serves `k`, by its
+    /// own entry of the list or by its tenant's home's.
+    pub fn unconfirmed(&self, k: &NsKey) -> bool {
+        self.any() && self.sets.read_unpoisoned().waits(k)
+    }
+
+    /// Whether this node waits for the catalog before it serves something.
+    pub fn any_unconfirmed(&self) -> bool {
+        self.any() && !self.sets.read_unpoisoned().unconfirmed.is_empty()
+    }
+
+    /// Whether this node waits for the catalog before it serves something of
+    /// `tenant`.
+    pub fn unconfirmed_of(&self, tenant: &str) -> bool {
+        self.any() && {
+            let s = self.sets.read_unpoisoned();
+            s.unconfirmed.iter().any(|k| k.tenant == tenant)
+        }
     }
 
     /// Whether namespace `k` may be not active here.
@@ -588,7 +676,7 @@ impl OwnerStates {
             return true;
         }
         let s = self.sets.read_unpoisoned();
-        s.applied.contains_key(k) || s.planned.contains(k) || s.quiesced.contains(k)
+        s.applied.contains_key(k) || s.planned.contains(k) || s.quiesced.contains(k) || s.waits(k)
     }
 
     /// Whether some namespace of `tenant` may be not active here.
@@ -604,6 +692,7 @@ impl OwnerStates {
             || s.planned
                 .iter()
                 .chain(s.quiesced.iter())
+                .chain(s.unconfirmed.iter())
                 .any(|k| k.tenant == tenant)
     }
 
@@ -680,7 +769,8 @@ impl OwnerStates {
     }
 
     /// Every namespace of `tenant` that may not be active here (applied flags,
-    /// planned changes still in flight, or quiesced namespaces).
+    /// planned changes still in flight, quiesced namespaces, or those the
+    /// catalog has to confirm).
     pub fn might_keys_of_tenant(&self, tenant: &str) -> Vec<NsKey> {
         if !self.any() {
             return Vec::new();
@@ -692,6 +782,7 @@ impl OwnerStates {
             .keys()
             .chain(s.planned.iter())
             .chain(s.quiesced.iter())
+            .chain(s.unconfirmed.iter())
         {
             if k.tenant == tenant {
                 out.insert(k.clone());
@@ -754,6 +845,7 @@ impl OwnerStates {
             .keys()
             .chain(s.planned.iter())
             .chain(s.quiesced.iter())
+            .chain(s.unconfirmed.iter())
             .cloned()
             .collect::<HashSet<_>>()
             .into_iter()
@@ -804,6 +896,11 @@ impl MoveSpec {
         NsKey::new(&self.tenant, &self.namespace)
     }
 }
+
+/// How far above its own version of a namespace a group takes it back from a
+/// lost one ([`MoveOp::TakeBack`]). Each move raises the version by one, and
+/// nobody can ask the lost group how often it did since.
+pub const TAKE_BACK_AHEAD: u64 = 1 << 20;
 
 /// One message record a move copies: an `Append` as the source logged it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1105,6 +1202,12 @@ pub enum MoveOp {
     /// Target, before the two sides are compared: the copy is whole. From
     /// here on it takes no import and no clear of this move.
     Close { spec: MoveSpec },
+    /// Source of move `undoes`, whose target is lost for good: the copy it
+    /// kept is taken back. `spec` is that as a move of its own, from the lost
+    /// group to this one. From here on the copy is not deleted. It serves
+    /// nothing yet: that is [`MoveOp::Take`], once the lost group is shut out
+    /// (`facade/groups/cluster/take_back.rs`).
+    TakeBack { spec: MoveSpec, undoes: String },
     /// A group restored and not checked yet: namespaces that the tenant's
     /// directory places here, each with the version of its row there. One that
     /// this group does not know, or knows by an older row, was placed here

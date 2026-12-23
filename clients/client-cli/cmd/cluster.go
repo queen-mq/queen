@@ -38,6 +38,9 @@ var (
 	clusterMoveSkipConsumed bool
 	clusterMoveWait         bool
 
+	clusterTakeBackAcceptLoss bool
+	clusterTakeBackWait       bool
+
 	clusterMoveHomeTo           string
 	clusterMoveHomeTenant       string
 	clusterMoveHomeSkipConsumed bool
@@ -134,7 +137,7 @@ var clusterRetireCmd = &cobra.Command{
 }
 
 // ---------------------------------------------------------------------------
-// moves / move / move-status / move-cancel / move-undo
+// moves / move / move-status / move-cancel / move-undo / move-take-back
 // ---------------------------------------------------------------------------
 
 var clusterMovesCmd = &cobra.Command{
@@ -277,6 +280,59 @@ var clusterMoveUndoCmd = &cobra.Command{
 				fmt.Fprintf(w, "started undo move %s (reversing %s)\n", newID, args[0])
 			} else {
 				fmt.Fprintf(w, "started undo for move %s\n", args[0])
+			}
+		})
+	},
+}
+
+var clusterMoveTakeBackCmd = &cobra.Command{
+	Use:   "move-take-back <id>",
+	Short: "Serve a namespace from its old copy when the sub-cluster it moved to is lost for good",
+	Long: `Take a namespace back whose new sub-cluster is gone, machines or disks.
+
+The sub-cluster the namespace came from serves it again, from the copy it kept.
+What was written since the move gave the namespace away is lost: messages, acks,
+KV values, locks and timers. While the new sub-cluster still answers, use
+move-undo: it loses nothing.
+
+Switch off the machines of the lost sub-cluster first, and leave them off until
+the command is done. A node of it that still runs, but does not reach the rest
+of the cluster, goes on serving the clients that reach it.
+
+  queenctl cluster move-take-back m-01JFAB3K9Q
+  queenctl cluster move-take-back m-01JFAB3K9Q --accept-loss --wait
+
+Without --accept-loss nothing is changed: the broker answers what would be lost,
+and since when. One call takes one move back. When a tenant's home was moved to
+the lost sub-cluster too, take the home's move back first.`,
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		c, cleanup, err := newClient()
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		path := "/api/v1/cluster/moves/" + url.PathEscape(args[0]) + "/take-back"
+		body := map[string]any{"acceptLoss": clusterTakeBackAcceptLoss}
+		var data map[string]any
+		if err := c.PostJSON(cmd.Context(), path, body, &data); err != nil {
+			return apiErr(err, "POST "+path, clusterBlockedAlt)
+		}
+		if clusterTakeBackWait {
+			move, err := waitForTakeBack(cmd.Context(), c, args[0])
+			if err != nil {
+				return err
+			}
+			return renderAction(move, func(w io.Writer) {
+				fmt.Fprintf(w, "move %s is taken back: sub-cluster %s serves the namespace again\n", args[0], formatAnyInt(move["from"]))
+			})
+		}
+		return renderAction(data, func(w io.Writer) {
+			if text, _ := data["text"].(string); text != "" {
+				fmt.Fprintf(w, "move %s: %s\n", args[0], text)
+			} else {
+				fmt.Fprintf(w, "taking back move %s\n", args[0])
 			}
 		})
 	},
@@ -631,6 +687,9 @@ func movesView(single bool) output.View {
 			{Header: "KEEP UNTIL", Path: "keepUntil", Wide: true},
 			{Header: "CAN CANCEL", Path: "canCancel", Format: output.Flag, Wide: true},
 			{Header: "CAN UNDO", Path: "canUndo", Format: output.Flag, Wide: true},
+			{Header: "CAN TAKE BACK", Path: "canTakeBack", Format: output.Flag, Wide: true},
+			{Header: "TARGET SILENT SINCE", Path: "waitsForTargetSince", Wide: true},
+			{Header: "TAKEN BACK", Path: "takeBack.doneAt", Wide: true},
 			{Header: "SKIP CONSUMED", Path: "skipConsumed", Format: output.Flag, Wide: true},
 		},
 	}
@@ -943,6 +1002,28 @@ func waitForMove(ctx context.Context, c *sdk.Client, moveID string) (map[string]
 	}
 }
 
+// waitForTakeBack polls the move until the sub-cluster it came from serves the
+// namespace again. The cluster goes on by itself when the wait ends early.
+func waitForTakeBack(ctx context.Context, c *sdk.Client, moveID string) (map[string]any, error) {
+	path := "/api/v1/cluster/moves/" + url.PathEscape(moveID)
+	for {
+		var move map[string]any
+		if err := c.GetJSON(ctx, path, &move); err != nil {
+			return nil, apiErr(err, "GET "+path, clusterBlockedAlt)
+		}
+		if done, _ := output.AsMap(move["takeBack"])["doneAt"].(string); done != "" {
+			return move, nil
+		}
+		timer := time.NewTimer(movePollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, clierr.Userf("wait interrupted, move %s is still being taken back: %v", moveID, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
 func isTerminalMoveStep(step string) bool {
 	switch step {
 	case "keeping", "cleaning", "done", "calledOff", "failed":
@@ -1156,6 +1237,9 @@ func init() {
 	clusterMoveCmd.Flags().BoolVar(&clusterMoveSkipConsumed, "skip-consumed", false, "skip copying already-consumed messages")
 	clusterMoveCmd.Flags().BoolVar(&clusterMoveWait, "wait", false, "wait until the move reaches a terminal step")
 
+	clusterMoveTakeBackCmd.Flags().BoolVar(&clusterTakeBackAcceptLoss, "accept-loss", false, "accept that what was written since the move is lost")
+	clusterMoveTakeBackCmd.Flags().BoolVar(&clusterTakeBackWait, "wait", false, "wait until the old sub-cluster serves the namespace again")
+
 	clusterMoveHomeCmd.Flags().StringVar(&clusterMoveHomeTo, "to", "", "target sub-cluster number or \"auto\" (required)")
 	clusterMoveHomeCmd.Flags().StringVar(&clusterMoveHomeTenant, "tenant", "", "tenant id (defaults to --tenant / $QUEEN_TENANT or default tenant)")
 	clusterMoveHomeCmd.Flags().BoolVar(&clusterMoveHomeSkipConsumed, "skip-consumed", false, "skip copying already-consumed messages")
@@ -1172,6 +1256,7 @@ func init() {
 		clusterMoveStatusCmd,
 		clusterMoveCancelCmd,
 		clusterMoveUndoCmd,
+		clusterMoveTakeBackCmd,
 		clusterHomesCmd,
 		clusterMoveHomeCmd,
 		clusterDefaultHomeCmd,

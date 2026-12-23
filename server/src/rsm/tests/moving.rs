@@ -6102,6 +6102,7 @@ fn given_away(id: &str, from: usize, to: usize) -> crate::rsm::catalog::MoveRow 
         undoes: None,
         skip_consumed: false,
         home: false,
+        unconfirmed_us: None,
     }
 }
 

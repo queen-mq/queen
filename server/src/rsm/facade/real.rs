@@ -6655,6 +6655,11 @@ impl Rsm for RaftFacade {
                 .map(|row| crate::rsm::owner::namespace_of_eph_options(&row.options))
                 .unwrap_or_default(),
         };
+        // Another sub-cluster may have taken it back while this node was down:
+        // a push waits for what the catalog says.
+        if owners.unconfirmed(&NsKey::new(tenant, &ns)) {
+            return super::EphHome::Pausing;
+        }
         // As the raft path's guard judges a write (`Planner::guard_owner`):
         // the namespace's own row, and for a namespace with none here, the
         // tenant's home's.
@@ -7213,6 +7218,21 @@ impl Rsm for RaftFacade {
         self.engine.owners().release_hold();
     }
 
+    fn wait_for_take_backs(&self, copy: &crate::rsm::catalog::CatalogCopy) {
+        self.wait_for_take_backs_impl(copy);
+    }
+
+    fn take_backs_left(
+        &self,
+        copy: &crate::rsm::catalog::CatalogCopy,
+    ) -> Vec<crate::rsm::catalog::TakeBackRow> {
+        self.take_backs_left_impl(copy)
+    }
+
+    fn waits_for_take_backs(&self) -> bool {
+        self.engine.owners().any_unconfirmed()
+    }
+
     fn backstop_hits(&self) -> u64 {
         self.engine.owners().backstop_hits()
     }
@@ -7763,9 +7783,6 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
         Ok(f) => Arc::new(f),
         Err(e) => crate::obs::fatal(format!("sub-cluster {n}'s raft group failed to open: {e}")),
     };
-    if let Some(rt) = &rt {
-        data.serve_group_calls(rt.clone());
-    }
     // The catalog.
     let members = match cat::members_from_env() {
         Ok(m) if !m.is_empty() => m,
@@ -7891,6 +7908,13 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
     let router = Arc::new(
         super::groups::GroupRouter::with_remote(groups, local, 1, overrides).with_cluster(view),
     );
+    // Only now, and not as the group opens: the router has told it which
+    // namespaces another sub-cluster may have taken back while this node was
+    // down (`Rsm::wait_for_take_backs`), and the other nodes may still send
+    // their calls here.
+    if let Some(rt) = &rt {
+        data.serve_group_calls(rt.clone());
+    }
     if tokio::runtime::Handle::try_current().is_ok() {
         router.spawn_cross_resolver();
         router.spawn_move_watcher();

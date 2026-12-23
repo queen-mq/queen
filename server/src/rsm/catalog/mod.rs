@@ -24,6 +24,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::rsm::moving::{MoveSpec, OwnerRow, OwnerState};
+
 pub mod advice;
 pub mod overview;
 
@@ -150,6 +152,10 @@ pub struct MoveRow {
     /// namespace, unplaced namespaces/KV, and tenant catalog directory).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub home: bool,
+    /// Since when the source keeps its copy past the keep time, because the
+    /// target does not say that it serves the namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_us: Option<i64>,
 }
 
 impl MoveRow {
@@ -165,10 +171,24 @@ impl MoveRow {
     /// Whether the move still keeps its source's copy at `now_us`: from
     /// `keeping` until its keep time, while an undo can bring the namespace
     /// back. A move's row stays at `keeping` once that time passed (its
-    /// source's copy is dropped by the source's watcher, and nothing writes
-    /// the row again): past it, the move holds nothing in either sub-cluster.
+    /// source's copy is dropped by the source's watcher, which writes `done`
+    /// once it is gone): past it, the move holds nothing in either
+    /// sub-cluster.
+    ///
+    /// Unless its target does not say that it serves the namespace
+    /// ([`MoveRow::unconfirmed_us`]): the copy may be all there is.
     pub fn keeps_copy(&self, now_us: i64) -> bool {
-        self.step == "keeping" && self.keep_until_us.is_none_or(|k| now_us < k)
+        self.step == "keeping"
+            && (self.unconfirmed_us.is_some() || self.keep_until_us.is_none_or(|k| now_us < k))
+    }
+
+    /// When the source gave the namespace away: what clients wrote since is in
+    /// the target alone. The start of the move when no step says it.
+    pub fn given_away_us(&self) -> i64 {
+        self.steps
+            .iter()
+            .find(|s| s.step == "givenAway")
+            .map_or(self.started_us, |s| s.at_us)
     }
 }
 
@@ -302,6 +322,113 @@ pub fn move_key(id: &str) -> String {
     format!("move/{id}")
 }
 
+/// The key of the row that takes move `id` back ([`TakeBackRow`]).
+pub fn take_back_key(id: &str) -> String {
+    format!("take-back/{id}")
+}
+
+/// A namespace taken back from a sub-cluster that is lost
+/// (`POST /api/v1/cluster/moves/<id>/take-back`): the target of the move is
+/// gone for good, and its source serves the copy it kept.
+///
+/// This row shuts the lost sub-cluster out: a node of it that comes back
+/// gives the namespace up with its first answered report. It is written
+/// before the source serves the namespace, and never taken back itself. A row
+/// of its own and no field of the move's: a node of an older release that
+/// writes the move's row would drop the field.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeBackRow {
+    /// The move whose copy serves again.
+    #[serde(rename = "move")]
+    pub move_id: String,
+    pub tenant: String,
+    /// Empty: the tenant's home.
+    pub namespace: String,
+    /// The lost sub-cluster, the move's target.
+    pub from: usize,
+    /// The move's source, which serves the namespace from now on.
+    pub to: usize,
+    /// The namespace's version in `to`: above every one it had in `from`.
+    pub version: u64,
+    /// When a person took it back.
+    pub at_us: i64,
+    /// When `to` had begun to serve it and the tenant's directory said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_us: Option<i64>,
+}
+
+impl TakeBackRow {
+    /// The id under which the groups' owner rows know the take-back of move
+    /// `move_id`: it is a move of its own, from the lost sub-cluster back.
+    pub fn id_of(move_id: &str) -> String {
+        format!("{move_id}-taken-back")
+    }
+
+    pub fn id(&self) -> String {
+        TakeBackRow::id_of(&self.move_id)
+    }
+
+    /// The take-back as the groups' commands name it.
+    pub fn spec(&self) -> MoveSpec {
+        MoveSpec {
+            id: self.id(),
+            tenant: self.tenant.clone(),
+            namespace: self.namespace.clone(),
+            from: self.from,
+            to: self.to,
+            version: self.version,
+        }
+    }
+
+    /// Whether the lost sub-cluster, whose own row of the namespace is `row`,
+    /// has given it up. One that was restored after the loss marks its row
+    /// with the take-back's id at the version it has there.
+    pub fn obeyed(&self, row: Option<&OwnerRow>) -> bool {
+        row.is_some_and(|o| {
+            o.version >= self.version
+                || (o.state == Some(OwnerState::Moved)
+                    && o.move_id.as_deref() == Some(self.id().as_str()))
+        })
+    }
+
+    /// The take-back as the move it is, for those who go through the moves to
+    /// learn where a namespace went: from the lost sub-cluster to the one that
+    /// serves it now.
+    pub fn as_move(&self) -> MoveRow {
+        let step = |step: &str, at_us: i64| StepAt {
+            step: step.to_string(),
+            at_us,
+        };
+        MoveRow {
+            id: self.id(),
+            tenant: self.tenant.clone(),
+            namespace: self.namespace.clone(),
+            from: self.from,
+            to: self.to,
+            step: "done".into(),
+            started_us: self.at_us,
+            updated_us: self.done_us.unwrap_or(self.at_us),
+            steps: vec![
+                step("givenAway", self.at_us),
+                step("done", self.done_us.unwrap_or(self.at_us)),
+            ],
+            error: None,
+            bytes_copied: 0,
+            rows_copied: 0,
+            rows_total: 0,
+            passes: 0,
+            estimated_pause_ms: None,
+            paused_ms: None,
+            keep_until_us: None,
+            undoes: Some(self.move_id.clone()),
+            skip_consumed: false,
+            home: self.namespace.is_empty(),
+            unconfirmed_us: None,
+        }
+    }
+}
+
 /// One row of the catalog as read: key, value and the version of its last
 /// write.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -351,6 +478,9 @@ pub struct CatalogCopy {
     /// Moves a person asked to cancel.
     #[serde(default)]
     pub cancels: std::collections::BTreeSet<String>,
+    /// Moves that were taken back from a lost target, by the move's id.
+    #[serde(default)]
+    pub take_backs: BTreeMap<String, TakeBackRow>,
     /// The pieces of advice (part 6), as written.
     #[serde(default)]
     pub advice: BTreeMap<String, Value>,
@@ -402,6 +532,10 @@ impl CatalogCopy {
                 }
             } else if let Some(id) = r.key.strip_prefix("cancel/") {
                 self.cancels.insert(id.to_string());
+            } else if let Some(id) = r.key.strip_prefix("take-back/") {
+                if let Ok(row) = serde_json::from_value::<TakeBackRow>(r.value.clone()) {
+                    self.take_backs.insert(id.to_string(), row);
+                }
             } else if let Some(id) = r.key.strip_prefix("advice/") {
                 self.advice.insert(id.to_string(), r.value.clone());
             } else if is_limit_key(&r.key) {
@@ -448,6 +582,9 @@ impl CatalogCopy {
         }
         if let Some(id) = key.strip_prefix("cancel/") {
             return self.cancels.contains(id);
+        }
+        if let Some(id) = key.strip_prefix("take-back/") {
+            return self.take_backs.contains_key(id);
         }
         if let Some(id) = key.strip_prefix("advice/") {
             return self.advice.contains_key(id);
@@ -553,6 +690,61 @@ impl CatalogCopy {
             .values()
             .filter(|node| node.sub_cluster == n)
             .count()
+    }
+
+    /// Whether a move that started after `since_us` brought `namespace` of
+    /// `tenant` to sub-cluster `to`, or is bringing it there.
+    pub fn brought(&self, to: usize, tenant: &str, namespace: &str, since_us: i64) -> bool {
+        self.moves.values().any(|m| {
+            m.to == to
+                && m.tenant == tenant
+                && m.namespace == namespace
+                && m.started_us > since_us
+                && !matches!(m.step.as_str(), "calledOff" | "failed")
+        })
+    }
+
+    /// Whether take-back `t` is still the last word about the sub-cluster it
+    /// took the namespace from: until a later move brings the namespace there
+    /// again.
+    pub fn shuts_out(&self, t: &TakeBackRow) -> bool {
+        !self.brought(t.from, &t.tenant, &t.namespace, t.at_us)
+    }
+
+    /// Whether another sub-cluster may have taken `namespace` of `tenant` back
+    /// from sub-cluster `me`, whose own row of it is `row`, as far as this copy
+    /// tells: it may be old, for a node reads it as it starts. The one that can
+    /// is the source of a move that brought the namespace to `me`, while it
+    /// keeps its copy: until that move is `done`. Not one that is retired. A
+    /// move that the copy does not know is later than the copy.
+    pub fn may_be_taken_back(
+        &self,
+        me: usize,
+        tenant: &str,
+        namespace: &str,
+        row: &OwnerRow,
+    ) -> bool {
+        let same = |t: &str, ns: &str| t == tenant && ns == namespace;
+        let taken = self.take_backs.values().any(|t| {
+            t.from == me
+                && same(&t.tenant, &t.namespace)
+                && !t.obeyed(Some(row))
+                && self.shuts_out(t)
+        });
+        let unknown = row.move_id.as_ref().is_some_and(|id| {
+            !self.moves.contains_key(id) && !self.take_backs.values().any(|t| t.id() == *id)
+        });
+        let retired = |n: &usize| {
+            let sub = self.subs.get(n);
+            sub.is_some_and(|s| s.state == SubState::Retired)
+        };
+        let kept = self.moves.values().any(|m| {
+            m.to == me
+                && same(&m.tenant, &m.namespace)
+                && !matches!(m.step.as_str(), "done" | "calledOff" | "failed")
+                && !retired(&m.from)
+        });
+        taken || unknown || kept
     }
 
     /// The copy written at boot by an earlier run, if any.
@@ -1042,8 +1234,9 @@ mod tests {
     use super::*;
 
     /// A move keeps its source's copy only until its keep time: a
-    /// sub-cluster a move ever touched can be retired once that passed (its
-    /// row stays at `keeping`; nothing writes it again).
+    /// sub-cluster a move ever touched can be retired once that passed, also
+    /// while its row still says `keeping`. Unless the target does not say that
+    /// it has the namespace: the copy may be all there is then.
     #[test]
     fn a_move_keeps_its_copy_only_until_its_keep_time() {
         let mut m: MoveRow = serde_json::from_value(serde_json::json!({
@@ -1053,6 +1246,9 @@ mod tests {
         .expect("a move row");
         assert!(m.keeps_copy(999));
         assert!(!m.keeps_copy(1_000), "past its keep time it keeps nothing");
+        m.unconfirmed_us = Some(1_000);
+        assert!(m.keeps_copy(i64::MAX), "its target is silent: it is kept");
+        m.unconfirmed_us = None;
         m.keep_until_us = None;
         assert!(m.keeps_copy(i64::MAX), "a keep without a time is kept");
         m.step = "done".into();

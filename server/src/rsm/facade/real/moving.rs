@@ -7,12 +7,15 @@
 //! whichever member answers it.
 
 use crate::rsm::batcher::{Command, Reply};
+use crate::rsm::catalog::{CatalogCopy, TakeBackRow};
 use crate::rsm::facade::{ReqCtx, RsmError};
 use crate::rsm::moving::{
     self as mv, ImportAppend, MoveOp, MoveOut, MoveReq, OwnerRow, PartInfo, Survey,
 };
 use crate::rsm::owner::NsKey;
-use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+use crate::rsm::planner::catalog::{
+    namespace_here_committed, owner_row_committed, CatalogCommand, CatalogOp,
+};
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::store::{Keyspace, Store, TypedReads};
 
@@ -241,6 +244,9 @@ impl RaftFacade {
         }
     }
 
+
+    /// A page of `tenant`'s directory ([`mv::directory_in`]), while it is put
+    /// right: the tenant's home is here, and this group is held after a restore,
     /// The owner row of `namespace` of `tenant` here, committed.
     pub(super) fn owner_row(
         &self,
@@ -256,6 +262,69 @@ impl RaftFacade {
             .and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.value).ok())
             .as_ref()
             .and_then(OwnerRow::from_json))
+    }
+
+    /// [`crate::rsm::facade::Rsm::wait_for_take_backs`].
+    ///
+    /// Without it a node that comes back from a loss everybody took for good
+    /// served, until the catalog had answered it, what another sub-cluster
+    /// serves by now.
+    pub(super) fn wait_for_take_backs_impl(&self, copy: &CatalogCopy) {
+        let me = self.engine.place().group;
+        let living = match self.store.read(|r| mv::living_in(r, me)) {
+            Ok(living) => living,
+            Err(e) => {
+                tracing::error!(target: "rsm", group = me, error = %e, "take-back: the namespaces of this sub-cluster could not be read at the start");
+                return;
+            }
+        };
+        let waits: Vec<NsKey> = living
+            .into_iter()
+            .filter(|(k, row)| copy.may_be_taken_back(me, &k.tenant, &k.namespace, row))
+            .map(|(k, _)| k)
+            .collect();
+        if waits.is_empty() {
+            return;
+        }
+        tracing::info!(target: "rsm", group = me, namespaces = waits.len(), "take-back: namespaces that came here by a move are served once the catalog has said that their earlier sub-cluster did not take them back");
+        self.engine.owners().set_unconfirmed(waits);
+    }
+
+    /// [`crate::rsm::facade::Rsm::take_backs_left`]. A store that does not
+    /// answer releases nothing.
+    pub(super) fn take_backs_left_impl(&self, copy: &CatalogCopy) -> Vec<TakeBackRow> {
+        let place = self.engine.place();
+        let me = place.group;
+        let left = self.store.read(|r| {
+            let mut left = Vec::new();
+            let of_me = copy.take_backs.values().filter(|t| t.from == me);
+            for t in of_me.filter(|t| copy.shuts_out(t)) {
+                let row = owner_row_committed(r, &t.tenant, &t.namespace)?;
+                let here = match &row {
+                    Some(_) => !t.obeyed(row.as_ref()),
+                    // No row, as in a sub-cluster that comes back empty: it is
+                    // here only as the tenant's home, or as a part of it.
+                    None => {
+                        namespace_here_committed(r, &place, &t.tenant, &t.namespace, None)?.is_ok()
+                    }
+                };
+                if here {
+                    left.push(t.clone());
+                }
+            }
+            Ok(left)
+        });
+        match left {
+            Ok(left) => {
+                let waits = left.iter().map(|t| NsKey::new(&t.tenant, &t.namespace));
+                self.engine.owners().set_unconfirmed(waits);
+                left
+            }
+            Err(e) => {
+                tracing::error!(target: "rsm", group = me, error = %e, "take-back: the owner rows of this sub-cluster could not be read; again at the next report");
+                Vec::new()
+            }
+        }
     }
 
     /// A command of the move, planned here; the index it applied at.

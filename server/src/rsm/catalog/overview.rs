@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{json, Value};
 
-use super::{CatalogCopy, MoveRow, NodeReport, SubState};
+use super::{CatalogCopy, MoveRow, NodeReport, NsLoad, SubState, TakeBackRow};
 
 /// A node whose last report is older than this is `notReporting`.
 pub const NOT_REPORTING_US: i64 = 30_000_000;
@@ -59,8 +59,22 @@ fn name_of(copy: &CatalogCopy, gid: u64) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// A move in the contract's shape.
-pub fn move_json(m: &MoveRow, now_us: i64) -> Value {
+/// Whether another sub-cluster took back what a report of sub-cluster `sub`
+/// says of namespace `n`: it is served there. The last report of a lost
+/// sub-cluster stays, and one that comes back reports what it had until it gave
+/// it up.
+fn is_taken_back(copy: &CatalogCopy, sub: usize, n: &NsLoad) -> bool {
+    copy.take_backs.values().any(|t| {
+        let itself = t.namespace == n.namespace && n.version.is_none_or(|v| v < t.version);
+        // A part of a home has no version of its own, and went with the home.
+        let part = t.namespace.is_empty() && n.version.is_none();
+        t.from == sub && t.tenant == n.tenant && (itself || part) && copy.shuts_out(t)
+    })
+}
+
+/// A move in the contract's shape. `back`: how it was taken back, when a person
+/// did that. `silent`: no node of its target reports.
+pub fn move_json(m: &MoveRow, back: Option<&TakeBackRow>, silent: bool, now_us: i64) -> Value {
     let given = matches!(
         m.step.as_str(),
         "givenAway" | "taken" | "keeping" | "cleaning" | "done"
@@ -70,6 +84,8 @@ pub fn move_json(m: &MoveRow, now_us: i64) -> Value {
         None => json!({"code": "failed", "message": e}),
     });
     let keep = m.keep_until_us.is_some_and(|k| now_us < k);
+    // The source's copy: being deleted, or gone.
+    let whole = !matches!(m.step.as_str(), "cleaning" | "done");
     json!({
         "id": m.id,
         "home": m.home,
@@ -93,7 +109,16 @@ pub fn move_json(m: &MoveRow, now_us: i64) -> Value {
         "error": error,
         "steps": m.steps.iter().map(|s| json!({"step": s.step, "at": iso(s.at_us)})).collect::<Vec<_>>(),
         "canCancel": !given && !m.ended(),
-        "canUndo": given && keep && m.step != "cleaning",
+        "canUndo": given && keep && whole && back.is_none(),
+        "canTakeBack": given && silent && back.is_none() && (m.keeps_copy(now_us) || !m.ended()),
+        "waitsForTargetSince": m.unconfirmed_us.map(iso),
+        "takeBack": back.map(|t| json!({
+            "at": iso(t.at_us),
+            "from": t.from,
+            "to": t.to,
+            "version": t.version,
+            "doneAt": t.done_us.map(iso),
+        })),
     })
 }
 
@@ -161,6 +186,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
     let copy = i.copy;
     let last: HashMap<u64, &NodeReport> = i.reports.iter().map(|r| (r.gid(), r)).collect();
     let fresh = |r: &NodeReport| i.now_us - r.at_us <= NOT_REPORTING_US;
+    let silent = |sub: usize| !i.reports.iter().any(|r| r.sub_cluster == sub && fresh(r));
     // Nodes.
     let lead_applied: HashMap<usize, u64> = i
         .reports
@@ -244,12 +270,17 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
         );
         nodes.push(row);
     }
-    // Moves, running first.
-    let mut moves: Vec<&MoveRow> = copy
-        .moves
-        .values()
-        .filter(|m| !m.ended() || i.now_us - m.updated_us < 86_400_000_000)
-        .collect();
+    // Moves, running first; those that ended for a day, and for as long as their
+    // source waits for a word of their target.
+    let lately = |at_us: i64| i.now_us - at_us < 86_400_000_000;
+    let shown_still = |m: &MoveRow| {
+        let back = copy.take_backs.get(&m.id);
+        !m.ended()
+            || lately(m.updated_us)
+            || m.unconfirmed_us.is_some()
+            || back.is_some_and(|t| t.done_us.is_none_or(lately))
+    };
+    let mut moves: Vec<&MoveRow> = copy.moves.values().filter(|m| shown_still(m)).collect();
     moves.sort_by_key(|m| (m.ended(), std::cmp::Reverse(m.started_us)));
     let running: Vec<&MoveRow> = moves.iter().copied().filter(|m| !m.ended()).collect();
     // Namespaces, from each sub-cluster leader's report.
@@ -258,6 +289,9 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
     let mut rest: Option<super::NsLoad> = None;
     for r in i.reports.iter().filter(|r| r.role == "leader") {
         for n in &r.namespaces {
+            if is_taken_back(copy, r.sub_cluster, n) {
+                continue;
+            }
             where_ns.insert((n.tenant.clone(), n.namespace.clone()), r.sub_cluster);
             let mv = running
                 .iter()
@@ -399,7 +433,10 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
         "namespaces": {"total": shown.len() + rest.as_ref().map_or(0, |r| r.messages as usize),
                        "shown": shown, "rest": rest_json},
         "pairs": pairs,
-        "moves": moves.iter().map(|m| move_json(m, i.now_us)).collect::<Vec<_>>(),
+        "moves": moves
+            .iter()
+            .map(|m| move_json(m, copy.take_backs.get(&m.id), silent(m.to), i.now_us))
+            .collect::<Vec<_>>(),
         "advice": i.advice,
     })
 }
@@ -642,6 +679,84 @@ mod tests {
             "a silent node has no lag"
         );
         assert_eq!(s1["lagEntriesMax"], 20);
+    }
+
+    /// A sub-cluster is lost for good, and what a move had brought there is
+    /// taken back. The last report of the lost one stays in memory, so without
+    /// the take-back's row the overview showed the namespace in both, and only
+    /// the later of the two reports decided which one its pairs went by. The
+    /// move stays in the list while its source waits, whenever it ended.
+    #[test]
+    fn a_namespace_taken_back_is_shown_where_it_is_served() {
+        let mut copy = CatalogCopy::default();
+        for sub in [0, 1] {
+            copy.nodes
+                .insert(crate::rsm::catalog::gid(sub, 1), node(1, sub));
+        }
+        let now = 1_000_000_000_000;
+        let two_days_ago = now - 2 * 86_400_000_000;
+        let moved: MoveRow = serde_json::from_value(json!({
+            "id": "m-1", "tenant": "", "namespace": "billing", "from": 0, "to": 1,
+            "step": "keeping", "startedUs": two_days_ago, "updatedUs": two_days_ago,
+            "keepUntilUs": two_days_ago, "unconfirmedUs": two_days_ago,
+        }))
+        .expect("a move row");
+        copy.moves.insert("m-1".into(), moved);
+        let report = |sub: usize, at_us: i64, billing: Option<u64>| NodeReport {
+            node: 1,
+            sub_cluster: sub,
+            at_us,
+            role: "leader".into(),
+            namespaces: vec![NsLoad {
+                namespace: "billing".into(),
+                version: billing,
+                ..NsLoad::default()
+            }],
+            ..NodeReport::default()
+        };
+        let silent_since = now - NOT_REPORTING_US - 1;
+        let shown = |copy: &CatalogCopy, reports: Vec<NodeReport>| {
+            overview(&OverviewIn {
+                copy,
+                reports,
+                now_us: now,
+                catalog_leader: None,
+                has_majority: true,
+                advice: Vec::new(),
+                single_node_cross_steps: false,
+            })
+        };
+        let o = shown(&copy, vec![report(1, silent_since, Some(2))]);
+        let m = &o["moves"][0];
+        assert_eq!(m["id"], "m-1", "{o}");
+        assert_eq!(m["canTakeBack"], true, "{m}");
+        assert_eq!(m["waitsForTargetSince"], iso(two_days_ago), "{m}");
+        assert_eq!(m["takeBack"], Value::Null, "{m}");
+        // While a node of the target reports, an undo or a move is right.
+        let o = shown(&copy, vec![report(1, now, Some(2))]);
+        assert_eq!(o["moves"][0]["canTakeBack"], false, "{o}");
+
+        let back = TakeBackRow {
+            move_id: "m-1".into(),
+            tenant: String::new(),
+            namespace: "billing".into(),
+            from: 1,
+            to: 0,
+            version: 100,
+            at_us: two_days_ago + 1,
+            done_us: Some(now),
+        };
+        copy.take_backs.insert("m-1".into(), back);
+        let o = shown(
+            &copy,
+            vec![report(0, now, Some(100)), report(1, silent_since, Some(2))],
+        );
+        let served = o["namespaces"]["shown"].as_array().unwrap();
+        assert_eq!(served.len(), 1, "{o}");
+        assert_eq!(served[0]["subCluster"], 0, "{o}");
+        let m = &o["moves"][0];
+        assert_eq!(m["takeBack"]["doneAt"], iso(now), "{m}");
+        assert_eq!(m["canTakeBack"], false, "{m}");
     }
 
     /// Every node's row says its log, store, Raft traffic, work and disk

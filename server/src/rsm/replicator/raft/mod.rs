@@ -79,7 +79,7 @@ mod network;
 /// the group router's remote groups (`facade/groups/remote.rs`).
 pub(crate) mod rpc_client {
     pub(crate) use super::network::{http_client, post, Fail, HttpClient};
-    pub(crate) use super::shared_port::{refresh, url};
+    pub(crate) use super::shared_port::{answers, refresh, url};
 }
 mod repair;
 /// One Raft port for every raft group of a node (PLAN_NAMESPACES.md decision 4).

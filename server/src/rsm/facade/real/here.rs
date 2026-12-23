@@ -43,6 +43,16 @@ use crate::rsm::planner::Refusal;
 use crate::rsm::store::heed_store::HeedRead;
 use crate::rsm::store::{Store, StoreError, TypedReads};
 
+/// Why this group does not serve a read now.
+enum Unserved {
+    /// Another group serves it.
+    At(WrongGroup),
+    /// Another sub-cluster may have taken it back while this node was down,
+    /// and the cluster's catalog has not said yet
+    /// ([`crate::rsm::moving::OwnerStates::set_unconfirmed`]).
+    Waits,
+}
+
 /// Whether a refusal of a named queue only says that its group cannot tell
 /// where the queue is, and that the tenant's catalog can.
 pub(super) fn asks_the_home(r: &Refusal) -> bool {
@@ -103,9 +113,14 @@ impl RaftFacade {
 
     /// [`RaftFacade::serves_now`] for namespace `ns`.
     pub(super) fn serves_namespace(&self, ctx: &ReqCtx, ns: &str) -> Result<(), RsmError> {
+        let k = NsKey::new(&ctx.tenant, ns);
         self.unless_elsewhere(|r| {
+            if self.engine.owners().unconfirmed(&k) {
+                return Ok(Some(Unserved::Waits));
+            }
             let at = namespace_read_at(r, &self.place, &ctx.tenant, ns)?;
-            Ok(at.filter(|w| w.placed || !ctx.placed_here))
+            let at = at.filter(|w| w.placed || !ctx.placed_here);
+            Ok(at.map(Unserved::At))
         })
     }
 
@@ -157,7 +172,7 @@ impl RaftFacade {
     /// The refusal for the group `at` names, read off this group's rows.
     fn unless_elsewhere(
         &self,
-        at: impl FnOnce(&HeedRead<'_>) -> Result<Option<WrongGroup>, StoreError>,
+        at: impl FnOnce(&HeedRead<'_>) -> Result<Option<Unserved>, StoreError>,
     ) -> Result<(), RsmError> {
         // The restore hold (rule 4): nothing is served until the catalog's
         // moves were checked.
@@ -166,7 +181,8 @@ impl RaftFacade {
         }
         match self.store.read(at).map_err(read_error)? {
             None => Ok(()),
-            Some(w) => Err(RsmError::Rejected {
+            Some(Unserved::Waits) => Err(RsmError::Retry { leader_hint: None }),
+            Some(Unserved::At(w)) => Err(RsmError::Rejected {
                 code: WRONG_GROUP.to_string(),
                 message: w.message(),
             }),
@@ -180,20 +196,28 @@ impl RaftFacade {
         r: &HeedRead<'_>,
         ctx: &ReqCtx,
         queue: &str,
-    ) -> Result<Option<WrongGroup>, StoreError> {
+    ) -> Result<Option<Unserved>, StoreError> {
         let (place, tenant) = (&self.place, &ctx.tenant);
         let Some(cfg) = r.queue(tenant, queue)? else {
-            return Ok(match absent_queue_committed(r, place, tenant, queue)? {
+            // The tenant's home says where it is.
+            if owners.unconfirmed(&NsKey::new(tenant, "")) {
+                return Ok(Some(Unserved::Waits));
+            }
+            let at = match absent_queue_committed(r, place, tenant, queue)? {
                 AbsentQueue::Elsewhere(w) => Some(w),
                 AbsentQueue::Unknown(w) => (!ctx.placed_here).then_some(w),
                 AbsentQueue::Nowhere | AbsentQueue::Deleted | AbsentQueue::Pausing => None,
-            });
+            };
+            return Ok(at.map(Unserved::At));
         };
-        let owners = self.engine.owners();
-        let ns = namespace_of_config(&cfg);
-        if !owners.might(&NsKey::new(tenant, ns)) && !owners.might(&NsKey::new(tenant, "")) {
+        let k = NsKey::new(tenant, namespace_of_config(&cfg));
+        if !owners.might(&k) && !owners.might(&NsKey::new(tenant, "")) {
             return Ok(None);
         }
-        rows_served_at(r, place, tenant, ns, Some(queue))
+        if owners.unconfirmed(&k) {
+            return Ok(Some(Unserved::Waits));
+        }
+        let at = rows_served_at(r, place, tenant, &k.namespace, Some(queue))?;
+        Ok(at.map(Unserved::At))
     }
 }

@@ -19,6 +19,8 @@ func resetClusterFlags() {
 	clusterMoveTenant = ""
 	clusterMoveSkipConsumed = false
 	clusterMoveWait = false
+	clusterTakeBackAcceptLoss = false
+	clusterTakeBackWait = false
 	clusterMoveHomeTo = ""
 	clusterMoveHomeTenant = ""
 	clusterMoveHomeSkipConsumed = false
@@ -27,6 +29,7 @@ func resetClusterFlags() {
 
 	resetFlagChanged(clusterMovesCmd, "running")
 	resetFlagChanged(clusterMoveCmd, "to", "tenant", "skip-consumed", "wait")
+	resetFlagChanged(clusterMoveTakeBackCmd, "accept-loss", "wait")
 	resetFlagChanged(clusterMoveHomeCmd, "to", "tenant", "skip-consumed", "wait")
 	resetFlagChanged(clusterLinkPromoteCmd, "yes")
 	resetPersistentFlagsChanged()
@@ -269,6 +272,84 @@ func TestClusterMovesListStatusCancelUndo(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "started undo move m-undo-1") {
 		t.Errorf("unexpected undo output: %q", stdout)
+	}
+}
+
+// move-take-back sends the caller's word on the loss as it is: without
+// --accept-loss the broker refuses, and its answer names what would be lost.
+// With --wait the command ends when the move says that the old sub-cluster
+// serves the namespace again.
+func TestClusterMoveTakeBack(t *testing.T) {
+	origPoll := movePollInterval
+	movePollInterval = 5 * time.Millisecond
+	t.Cleanup(func() { movePollInterval = origPoll })
+
+	var bodies []map[string]any
+	polls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/moves/m-1/take-back":
+			var b map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			bodies = append(bodies, b)
+			if b["acceptLoss"] != true {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":"loss_not_accepted","error":"what was written since 2026-12-18T09:00:05.123Z is lost","move":"m-1"}`))
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"move":"m-1","subCluster":0,"done":false,"text":"sub-cluster 0 serves billing again in a moment"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cluster/moves/m-1":
+			polls++
+			done := `null`
+			if polls >= 3 {
+				done = `"2026-12-18T09:20:00.000Z"`
+			}
+			_, _ = w.Write([]byte(`{"id":"m-1","from":0,"to":1,"step":"keeping","takeBack":{"at":"2026-12-18T09:19:00.000Z","doneAt":` + done + `}}`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	// Without the flag: refused, and the refusal reaches the person.
+	_, _, err := runClusterCLI(t, srv.URL, "move-take-back", "m-1", "-o", "table")
+	if clierr.CodeOf(err) != clierr.CodeServer {
+		t.Fatalf("take-back without --accept-loss should exit %d, got %d (%v)", clierr.CodeServer, clierr.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "loss_not_accepted") || !strings.Contains(err.Error(), "2026-12-18T09:00:05.123Z") {
+		t.Errorf("the refusal must name the loss: %v", err)
+	}
+	if len(bodies) != 1 || bodies[0]["acceptLoss"] != false {
+		t.Errorf("body without the flag = %v, want acceptLoss false", bodies)
+	}
+
+	// With the flag: accepted, and the broker's own words are shown.
+	stdout, _, err := runClusterCLI(t, srv.URL, "move-take-back", "m-1", "--accept-loss", "-o", "table")
+	if err != nil {
+		t.Fatalf("take-back --accept-loss: %v", err)
+	}
+	if len(bodies) != 2 || bodies[1]["acceptLoss"] != true {
+		t.Errorf("body with the flag = %v, want acceptLoss true", bodies)
+	}
+	if !strings.Contains(stdout, "sub-cluster 0 serves billing again in a moment") {
+		t.Errorf("unexpected take-back output: %q", stdout)
+	}
+	if polls != 0 {
+		t.Errorf("without --wait the move is not polled, got %d polls", polls)
+	}
+
+	// With --wait: polled until the take-back is done.
+	stdout, _, err = runClusterCLI(t, srv.URL, "move-take-back", "m-1", "--accept-loss", "--wait", "-o", "table")
+	if err != nil {
+		t.Fatalf("take-back --wait: %v", err)
+	}
+	if polls != 3 {
+		t.Errorf("polls = %d, want 3", polls)
+	}
+	if !strings.Contains(stdout, "move m-1 is taken back: sub-cluster 0 serves the namespace again") {
+		t.Errorf("unexpected --wait output: %q", stdout)
 	}
 }
 

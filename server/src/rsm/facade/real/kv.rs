@@ -69,10 +69,13 @@ pub(super) async fn rendered(
 
 /// The first of `kv_namespaces` whose namespace lives in another group, as
 /// its [`crate::namespaces::WRONG_GROUP`] refusal, on committed rows: what a
-/// read that never reaches the planner is fenced by.
+/// read that never reaches the planner is fenced by. Or the first that
+/// `owners` says another sub-cluster may have taken back: a refusal to be sent
+/// again.
 fn refused_namespace(
     r: &dyn Reads,
     place: &crate::namespaces::GroupPlace,
+    owners: &crate::rsm::moving::OwnerStates,
     tenant: &str,
     kv_namespaces: &[(String, Option<String>)],
 ) -> crate::rsm::store::Result<Option<crate::rsm::planner::Refusal>> {
@@ -92,6 +95,10 @@ fn refused_namespace(
         };
         if judged.contains(&ns) {
             continue;
+        }
+        if owners.unconfirmed(&crate::rsm::owner::NsKey::new(tenant, &ns)) {
+            let refused = crate::rsm::planner::moving::waits_for_the_catalog(&ns);
+            return Ok(Some(refused));
         }
         if let Err(refused) =
             crate::rsm::planner::catalog::namespace_here_committed(r, place, tenant, &ns, None)?
@@ -193,6 +200,11 @@ fn next_wait(wait: std::time::Duration) -> std::time::Duration {
 }
 
 fn refused_kv(r: crate::rsm::planner::Refusal) -> KvFailure {
+    // A tenant's home that pauses while it moves, or a namespace that waits
+    // for the cluster's catalog: a 400 would tell the client to give up.
+    if r.retryable {
+        return KvFailure::Rsm(RsmError::Retry { leader_hint: None });
+    }
     KvFailure::Invalid {
         status: 400,
         reason: r.code,
@@ -385,10 +397,12 @@ impl RaftFacade {
         let mut wait = std::time::Duration::from_millis(1);
         let results = loop {
             let (ops, pre, fence) = (ops.clone(), pre.clone(), fence.clone());
+            let owners = self.engine.owners().clone();
             let read = self
                 .kv_read(&ctx, true, move |r, tenant, now| {
                     if let Some((place, kv_namespaces)) = &fence {
-                        if let Some(refused) = refused_namespace(r, place, tenant, kv_namespaces)? {
+                        let refused = refused_namespace(r, place, &owners, tenant, kv_namespaces)?;
+                        if let Some(refused) = refused {
                             return Ok(Err(ReadStop::Refused(refused)));
                         }
                     }
@@ -439,11 +453,13 @@ impl RaftFacade {
         let mut wait = std::time::Duration::from_millis(1);
         loop {
             let (place, req, after) = (place.clone(), req.clone(), after.clone());
+            let owners = self.engine.owners().clone();
             let read = self
                 .kv_read(&ctx, false, move |r, tenant, now| {
                     // The namespace fence (`planner/catalog.rs`), on the rows it reads.
                     let scope = [(req.namespace.clone(), Some(req.prefix.clone()))];
-                    if let Some(refused) = refused_namespace(r, &place, tenant, &scope)? {
+                    let refused = refused_namespace(r, &place, &owners, tenant, &scope)?;
+                    if let Some(refused) = refused {
                         return Ok(Err(ReadStop::Refused(refused)));
                     }
                     let page = kvp::page_of(

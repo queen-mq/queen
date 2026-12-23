@@ -88,7 +88,7 @@ pub struct MoveFailed {
 }
 
 impl MoveFailed {
-    fn of(code: &str, message: impl Into<String>) -> MoveFailed {
+    pub(super) fn of(code: &str, message: impl Into<String>) -> MoveFailed {
         MoveFailed {
             code: code.to_string(),
             message: message.into(),
@@ -113,7 +113,7 @@ impl From<RsmError> for MoveFailed {
 }
 
 /// An answer worth sending again: nothing ran, or it may run later.
-fn retryable(e: &RsmError) -> bool {
+pub(super) fn retryable(e: &RsmError) -> bool {
     matches!(
         e,
         RsmError::Retry { .. }
@@ -234,7 +234,7 @@ fn ctx(tenant: &str) -> ReqCtx {
 /// busy group) is sent again for a while, under the same id: the first one may
 /// still be on its way, and the group takes one of them. Landing late under an
 /// id of its own, an import put an older row back over a newer one.
-async fn call(g: &dyn Rsm, tenant: &str, req: MoveReq) -> Result<MoveOut, MoveFailed> {
+pub(super) async fn call(g: &dyn Rsm, tenant: &str, req: MoveReq) -> Result<MoveOut, MoveFailed> {
     let end = Instant::now() + Duration::from_secs(30);
     let request_id = ctx(tenant).request_id;
     loop {
@@ -252,7 +252,7 @@ async fn call(g: &dyn Rsm, tenant: &str, req: MoveReq) -> Result<MoveOut, MoveFa
     }
 }
 
-async fn write(g: &dyn Rsm, tenant: &str, op: MoveOp) -> Result<(), MoveFailed> {
+pub(super) async fn write(g: &dyn Rsm, tenant: &str, op: MoveOp) -> Result<(), MoveFailed> {
     match call(g, tenant, MoveReq::Write(op)).await? {
         MoveOut::Written { .. } => Ok(()),
         other => Err(MoveFailed::of(
@@ -783,6 +783,11 @@ enum Said {
 /// up (`Planner::plan_thaw`): a source at the move's version whose row does
 /// not name its target never gives the namespace to it.
 fn says(spec: &MoveSpec, o: &OwnerRow) -> Said {
+    // The source takes its copy back (`Planner::plan_take_back`): the row
+    // names the target until it is shut out, and gives it nothing.
+    if o.undoes.as_deref() == Some(spec.id.as_str()) {
+        return Said::Off;
+    }
     let ours = o.move_id.as_deref() == Some(spec.id.as_str());
     // Without the move's id: a release before 2026-12-22 cleaned the source
     // up and kept only where the namespace went.
@@ -1034,6 +1039,37 @@ async fn owner_after(
     (o.here(on) == mv::Here::Active && o.version > r.version).then_some((on, o.version))
 }
 
+/// Whether the namespace `l` lists, which group `here` gave up by `spec`, went
+/// with its tenant's home, as a part of it, and the group that has the home now
+/// says so. That is how a namespace leaves that a home had placed in its own
+/// group, when the group that kept a copy of the home takes it back
+/// (`cluster/take_back.rs`): there it has no row of its own, so no group ever
+/// names an owner for it.
+async fn went_with_its_home(
+    asks: &mut Asks<'_>,
+    here: &dyn Rsm,
+    l: &mv::ListedOwner,
+    spec: &MoveSpec,
+) -> Result<bool, MoveFailed> {
+    if l.namespace.is_empty() {
+        return Ok(false);
+    }
+    let home = MoveSpec {
+        namespace: String::new(),
+        ..spec.clone()
+    };
+    let left = owner_in(here, &home).await?;
+    if !left.is_some_and(|o| o.move_id.as_deref() == Some(spec.id.as_str())) {
+        return Ok(false);
+    }
+    let of_home = mv::ListedOwner {
+        namespace: String::new(),
+        ..l.clone()
+    };
+    let there = asks.owner(l.row.group, &of_home).await.flatten();
+    Ok(there.is_some_and(|o| took(&home, &o)))
+}
+
 /// One look at the namespaces that are not active in group `me` (`here`,
 /// which this node leads), and the steps that end their moves with no
 /// driver left: after the freeze the two groups finish alone.
@@ -1099,6 +1135,16 @@ pub async fn watch(
         let r = &l.row;
         let Some(id) = &r.move_id else { continue };
         match r.state {
+            // A copy that is taken back: nothing arrives, and it is no copy to
+            // drop. `cluster/take_back.rs` goes on with it.
+            Some(OwnerState::Arriving) if r.comes_back() => {}
+            // The drop began: it goes on to its end, and the source, which may
+            // be lost, has nothing more to say about it.
+            Some(OwnerState::Arriving) if r.cleaning => {
+                let spec = of(l, id, r.from.unwrap_or(r.group), me);
+                one_chunk(here, MoveOp::DropArrived { spec, limit }).await?;
+                w.dropped += 1;
+            }
             Some(OwnerState::Arriving) => {
                 let Some(from) = r.from else { continue };
                 let spec = of(l, id, from, me);
@@ -1129,9 +1175,16 @@ pub async fn watch(
                 let spec = of(l, id, me, r.group);
                 let at_home = asks.owner(home(&l.tenant), l).await;
                 let named = at_home.as_ref().and_then(Option::as_ref);
-                let Some((owner, version)) = owner_after(&mut asks, me, l, &spec, named).await
-                else {
-                    waiting.push(format!("{}/{} (to {})", l.tenant, l.namespace, r.group));
+                // One that names this group does not have the namespace, and what
+                // is kept here may be all there is.
+                let found = owner_after(&mut asks, me, l, &spec, named).await;
+                let Some((owner, version)) = found.filter(|(owner, _)| *owner != me) else {
+                    if went_with_its_home(&mut asks, here, l, &spec).await? {
+                        one_chunk(here, MoveOp::Cleanup { spec, limit }).await?;
+                        w.cleaned += 1;
+                    } else {
+                        waiting.push(format!("{}/{} (to {})", l.tenant, l.namespace, r.group));
+                    }
                     continue;
                 };
                 // The default group is told where the namespace went when it
@@ -1181,7 +1234,7 @@ pub enum Settled {
 }
 
 /// The owner row of `spec`'s namespace in group `g`.
-async fn owner_in(g: &dyn Rsm, spec: &MoveSpec) -> Result<Option<OwnerRow>, MoveFailed> {
+pub(super) async fn owner_in(g: &dyn Rsm, spec: &MoveSpec) -> Result<Option<OwnerRow>, MoveFailed> {
     match call(
         g,
         &spec.tenant,
@@ -1533,6 +1586,21 @@ pub async fn check_after_restore(
     }
     local.release_restore_hold();
     Ok(out)
+}
+
+/// The home of `tenant` is in group `me` (`here`) and does not serve yet, for
+/// its directory is as old as a kept copy or a backup
+/// ([`OwnerRow::has_old_directory`]): it says from now on what the `others`
+/// have, as that of a restored home does ([`check_after_restore`]).
+pub(super) async fn correct_directory(
+    here: &dyn Rsm,
+    me: usize,
+    others: &[(usize, Arc<dyn Rsm>)],
+    tenant: &str,
+) -> Result<(), MoveFailed> {
+    let home = |t: &str| t == tenant;
+    let mut out = RestoreChecked::default();
+    directory::correct(here, me, others, &home, &mut out).await
 }
 
 /// Undo move `spec` (the move as it ran, from its source to its target): the

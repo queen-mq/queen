@@ -41,6 +41,8 @@ pub const MOVE_IMPORT_GAP: &str = "move_import_gap";
 pub const COPY_CLOSED: &str = "copy_closed";
 /// This group holds data of the namespace while not its owner.
 pub const NAMESPACE_HAS_DATA: &str = "namespace_has_data";
+/// The copy that a take-back asks for is not here any more, or not whole.
+pub const COPY_GONE: &str = "copy_gone";
 
 fn refuse(code: &str, msg: impl Into<String>) -> Refusal {
     Refusal::client(code, msg)
@@ -65,6 +67,21 @@ fn cleanup_waits() -> Refusal {
     Refusal::client(
         CLEANUP_WAITS,
         "the namespace's partitions are still being deleted in chunks; its queue rows go after",
+    )
+}
+
+/// The refusal of a call for a namespace that another sub-cluster may have
+/// taken back ([`crate::rsm::moving::OwnerStates::set_unconfirmed`]). The
+/// facade sends the call again until the catalog has answered this node.
+pub(crate) fn waits_for_the_catalog(ns: &str) -> Refusal {
+    Refusal::retry(
+        "unavailable",
+        format!(
+            "namespace {ns:?} came to this sub-cluster by a move, and the sub-cluster it came \
+             from may have taken it back while this node was down: this node serves it once the \
+             cluster's catalog has said that it did not. When this stays, look at whether the \
+             nodes that hold the catalog are up, and whether this node reaches them"
+        ),
     )
 }
 
@@ -116,6 +133,14 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 "this sub-cluster was restored or recovered: it takes no part in a move until \
                  it has checked the catalog's moves",
             ));
+        }
+        // Taken back by another sub-cluster while this node was down, perhaps:
+        // the rows here do not say so, and by them a move would take the
+        // namespace on to a third one.
+        if let Some(spec) = op.spec().filter(|_| !check) {
+            if self.cfg.owners.unconfirmed(&spec.key()) {
+                return Err(waits_for_the_catalog(&spec.namespace));
+            }
         }
         match op {
             MoveOp::Arrive { spec, aliases } => self.plan_arrive(ov, spec, aliases),
@@ -893,7 +918,9 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     fn plan_clear(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32, copy: u32) -> Planned {
         use crate::rsm::store::Keyspace;
         let row = self.copy_is_open(ov, spec)?;
-        if row.copy >= copy {
+        // Nothing comes in for a copy that is taken back: it is here, the only
+        // one ([`Planner::plan_take_back`]).
+        if row.copy >= copy || row.undoes.is_some() {
             return Ok(Plan::Empty(Outcome::Empty));
         }
         // Anything left but the partitions and the queues (which the import
@@ -928,7 +955,12 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 return Ok(Plan::Empty(Outcome::Empty));
             }
         }
-        self.arriving(ov, spec)?;
+        if self.arriving(ov, spec)?.cleaning {
+            return Err(refuse(
+                MOVE_NOT_HERE,
+                "the move was called off, and its copy of the namespace is being deleted here",
+            ));
+        }
         // The row keeps the move's id: which move brought the namespace here
         // is asked long after it (`mover::settle`, once the source's row says
         // it no more, and `mover::check_after_restore`).
@@ -942,6 +974,116 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         });
         ov.next_kv_version_after_entry(kv_next);
         self.logged(ov, effects)
+    }
+
+    /// [`MoveOp::TakeBack`]: the copy this group kept when it gave the
+    /// namespace away is claimed, for the group that has the namespace is
+    /// lost. From here on the copy is not deleted and no other move takes the
+    /// namespace here. It serves nothing yet: until the take
+    /// ([`Planner::plan_take`]), at `spec`'s version, the row names the lost
+    /// group, like that of any namespace that arrives.
+    ///
+    /// The KV counter is to go to this group's clock. The lost group gave out
+    /// versions that nobody can tell any more, and a client that holds one of
+    /// them must not find it on another value (a conditional write, a lock's
+    /// token). No group ever gave out one version a microsecond.
+    fn plan_take_back(&self, ov: &mut Overlay, spec: &MoveSpec, undoes: &str) -> Planned {
+        use crate::rsm::moving::Here;
+        let me = self.me();
+        if spec.to != me {
+            return Err(refuse("bad_request", "a take-back names another group"));
+        }
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        let row = match row {
+            // Claimed before, or taken already.
+            Some(r)
+                if r.move_id.as_deref() == Some(spec.id.as_str())
+                    && matches!(r.here(me), Here::Arriving { .. } | Here::Active) =>
+            {
+                return Ok(Plan::Empty(Outcome::Empty));
+            }
+            Some(r)
+                if r.state == Some(OwnerState::Moved) && r.move_id.as_deref() == Some(undoes) =>
+            {
+                r
+            }
+            _ => {
+                return Err(refuse(
+                    COPY_GONE,
+                    format!(
+                        "sub-cluster {me} does not have the copy that move {undoes} left here any \
+                         more: it was deleted, or the namespace came back since"
+                    ),
+                ))
+            }
+        };
+        if row.group != spec.from {
+            return Err(refuse(
+                MOVE_NOT_HERE,
+                format!(
+                    "the namespace went on from sub-cluster {} to sub-cluster {}: it is not lost \
+                     with the first of them",
+                    spec.from, row.group
+                ),
+            ));
+        }
+        if row.cleaning {
+            return Err(refuse(
+                COPY_GONE,
+                format!(
+                    "the copy that move {undoes} left in sub-cluster {me} is being deleted: what \
+                     is left of it is not whole"
+                ),
+            ));
+        }
+        if spec.version <= row.version + 1 {
+            return Err(refuse(
+                "bad_request",
+                format!(
+                    "a take-back at version {} is not above the copy's, {}",
+                    spec.version, row.version
+                ),
+            ));
+        }
+        let clock = u64::try_from(self.now_us).unwrap_or(0);
+        let claimed = OwnerRow {
+            state: Some(OwnerState::Arriving),
+            move_id: Some(spec.id.clone()),
+            from: Some(spec.from),
+            kv_next: Some(row.kv_next.unwrap_or(0).max(ov.next_kv_version).max(clock)),
+            undoes: Some(undoes.to_string()),
+            ..OwnerRow::active(spec.from, spec.version - 1)
+        };
+        let effects = self.owner_effects(ov, &spec.key(), Some(&claimed))?;
+        self.logged(ov, effects)
+    }
+
+    /// Whether `tenant`'s home is here and serves nothing before its directory is
+    /// put right: it comes back from a lost group ([`MoveOp::TakeBack`]), or is
+    /// held after a restore until a person releases it
+    /// ([`MoveOp::RestoredHold`]). Not a home that a running move has frozen:
+    /// its directory is right.
+    fn home_has_old_directory(&self, ov: &Overlay, tenant: &str) -> Result<bool, Refusal> {
+        let (row, _) = self.owner_row(ov, tenant, namespaces::DEFAULT)?;
+        Ok(row.is_some_and(|r| r.has_old_directory()))
+    }
+
+    /// Whether the row that says where another namespace of `tenant` lives stays
+    /// in this group once its copy here is gone: the tenant's home is here, or
+    /// is here and does not serve yet. A move of the home does not come to that:
+    /// it is refused while such a copy is here
+    /// ([`Planner::no_other_moves_here`]). Two other ways bring both together:
+    ///
+    /// - The home is held after a restore, until a person releases it
+    ///   ([`MoveOp::RestoredHold`]): the backup has the copy, and the home moved
+    ///   here after it.
+    /// - The home is taken back from a lost group ([`MoveOp::TakeBack`]).
+    ///
+    /// Until 2026-12-23 only a home that served kept the row. When the copy went
+    /// while the home was held, the row went with it, and the home, once
+    /// released, served the namespace itself, beside its owner.
+    fn keeps_placements(&self, ov: &Overlay, tenant: &str) -> Result<bool, Refusal> {
+        Ok(self.home_moves_here(ov, tenant)? || self.is_home_here(ov, tenant)?)
     }
 
     /// The partitions of namespace `k` here, committed.
@@ -1015,8 +1157,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     fn plan_drop_arrived(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32) -> Planned {
         let k = spec.key();
         let (row, committed) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        // Never a copy that is taken back ([`Planner::plan_take_back`]).
         let ours = row.filter(|r| {
-            r.state == Some(OwnerState::Arriving) && r.move_id.as_deref() == Some(spec.id.as_str())
+            r.state == Some(OwnerState::Arriving)
+                && r.move_id.as_deref() == Some(spec.id.as_str())
+                && r.undoes.is_none()
         });
         let Some(row) = ours else {
             return Ok(Plan::Empty(Outcome::Empty));
@@ -1026,10 +1171,16 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         // what is committed: the row goes once its close is, for every import
         // is by then (2026-12-23: rows landed after it, of a namespace that
         // was not here, and the group refused it for good).
+        //
+        // And nobody takes it from here on, whatever its source says
+        // ([`Planner::plan_take`]): what is left of it is not whole. The
+        // source may be a lost sub-cluster that comes back with its last word,
+        // "given away", when its namespace was taken back elsewhere since.
         let mut close = Vec::new();
-        if !row.closed {
+        if !row.closed || !row.cleaning {
             let closed = OwnerRow {
                 closed: true,
+                cleaning: true,
                 ..row
             };
             close = self.owner_put(ov, &k, Some(&closed))?;
@@ -1060,7 +1211,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 let keep_back = if spec.namespace.is_empty() {
                     self.is_home(&spec.tenant)
                 } else {
-                    self.is_home_here(ov, &spec.tenant)?
+                    self.keeps_placements(ov, &spec.tenant)?
                 };
                 let back =
                     keep_back.then(|| OwnerRow::active(spec.from, spec.version.saturating_sub(1)));
@@ -1408,16 +1559,20 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             let mut prefix = self.assign_home_queues(ov, &k)?;
             match self.drop_next(&k, limit)? {
                 DropNext::Effects(effects) => {
-                    self.fold(ov, &effects)?;
-                    prefix.extend(effects);
-                    Ok(Plan::logged(prefix, Outcome::Empty))
-                }
-                DropNext::Wait => {
-                    if !prefix.is_empty() {
-                        Ok(Plan::logged(prefix, Outcome::Empty))
-                    } else {
-                        Err(cleanup_waits())
+                    // The row says so with the first chunk: a copy that lacks
+                    // something is not taken back ([`Planner::plan_take_back`]).
+                    let mut all: Vec<Effect> = Vec::new();
+                    if let Some(whole) = row.filter(|r| !r.cleaning) {
+                        let cleaning = OwnerRow {
+                            cleaning: true,
+                            ..whole
+                        };
+                        all = self.owner_put(ov, &k, Some(&cleaning))?;
+                        self.fold(ov, &all)?;
                     }
+                    self.fold(ov, &effects)?;
+                    all.extend(effects);
+                    Ok(Plan::logged(all, Outcome::Empty))
                 }
                 DropNext::Done => {
                     // Nothing kept any more: the row stays as a placement that
@@ -1433,7 +1588,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                     kept.move_id = r.move_id.clone();
                     kept.kv_next = r.kv_next;
                     let keep_row =
-                        spec.namespace.is_empty() || self.is_home_here(ov, &spec.tenant)?;
+                        spec.namespace.is_empty() || self.keeps_placements(ov, &spec.tenant)?;
                     let effects = if keep_row {
                         self.owner_effects(ov, &k, Some(&kept))?
                     } else {
@@ -1468,7 +1623,8 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         group: usize,
         version: u64,
     ) -> Planned {
-        if !self.is_home_here(ov, tenant)? {
+        let serves = self.is_home_here(ov, tenant)?;
+        if !serves && !self.home_has_old_directory(ov, tenant)? {
             return Err(refuse(
                 "bad_request",
                 "the placement is recorded in the tenant's default group",
@@ -1496,6 +1652,21 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             // This group takes part in a move of it: the move's own commands
             // keep its row.
             Some(r) if r.guarded() => return Ok(Plan::Empty(Outcome::Empty)),
+            // The home does not serve yet. What it has of a namespace without a
+            // row is from the time when that was a part of it, and goes as after
+            // a move. Beside a plain row it would stay: its timers would fire
+            // here, and lists would have its queues twice.
+            None if !serves && !matches!(self.drop_next(&k, 1)?, DropNext::Done) => {
+                let left = MoveSpec {
+                    id: "stale-part-of-the-home".to_string(),
+                    tenant: tenant.to_string(),
+                    namespace: namespace.to_string(),
+                    from: me,
+                    to: group,
+                    version,
+                };
+                return self.plan_restored_away(ov, &left);
+            }
             _ => self.owner_effects(ov, &k, Some(&OwnerRow::active(group, version)))?,
         };
         self.logged(ov, effects)
@@ -1596,7 +1767,10 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 "unavailable",
                 "this sub-cluster was restored or recovered: it serves no namespace until it \
                  has checked the catalog's moves",
-            ));
+            )));
+        }
+        if self.cfg.owners.unconfirmed(&k) {
+            return Ok(Some(waits_for_the_catalog(ns)));
         }
         if check_self {
             let (row, settled) = self.owner_row(ov, tenant, ns)?;

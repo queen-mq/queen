@@ -322,6 +322,39 @@ async fn ask(base: String, token: Option<String>) {
     k.until = Instant::now() + fresh;
 }
 
+/// Whether a node of group `group` is there on base port `base`: a process
+/// answers within `wait`, whatever it says (a refusal comes from a process that
+/// runs too), or takes the connection and says nothing, for it may go on later
+/// (a machine that was paused). `wait` is longer than a connection may take
+/// (2 s, [`super::network::http_client`]). Asked on a connection of its own:
+/// one kept from before says nothing of a machine that is gone.
+///
+/// A node that says it runs other groups and not this one has the address now:
+/// it is not the one asked for.
+pub(crate) async fn answers(base: &str, group: usize, token: Option<&str>, wait: Duration) -> bool {
+    let said = super::network::post_status(
+        &super::network::http_client(),
+        &format!("http://{}{GROUPS_PATH}", base.trim()),
+        token,
+        "application/json",
+        axum::body::Body::empty(),
+        wait,
+    )
+    .await;
+    match said {
+        Err(super::network::Fail::Unreachable(_)) => false,
+        Ok((status, body)) if status.is_success() => runs(&body, group).unwrap_or(true),
+        _ => true,
+    }
+}
+
+/// Whether a [`GROUPS_PATH`] answer names `group`. `None`: it is not one.
+fn runs(body: &[u8], group: usize) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let groups = v.get("groups")?.as_array()?;
+    Some(groups.iter().any(|g| g.as_u64() == Some(group as u64)))
+}
+
 /// The source addresses a standby last reached on the source's base port. A
 /// standby holds the source's link token, not its Raft token, so it cannot
 /// ask what a base port serves: it tries ([`link_urls`]).

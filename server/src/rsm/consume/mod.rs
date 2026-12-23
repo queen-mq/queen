@@ -954,6 +954,11 @@ impl Engine {
                 ),
             )));
         }
+        // Another sub-cluster may have taken it back while this node was down.
+        if self.owners.unconfirmed(&k) {
+            let refused = crate::rsm::planner::moving::waits_for_the_catalog(&k.namespace);
+            return Ok(Some(refused));
+        }
         let judged = judged_by(
             k,
             |k| self.owners.applied_state(k),

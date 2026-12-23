@@ -22,6 +22,8 @@ use super::asking::Asking;
 use super::remote::RemoteGroup;
 use super::GroupRouter;
 
+mod take_back;
+
 /// What a node of a sub-cluster knows of the cluster.
 pub struct ClusterView {
     /// This node, as it reports itself.
@@ -70,6 +72,23 @@ pub struct ClusterView {
     /// Whether the next report asks for the whole catalog, and not only for what
     /// is above this node's copy of it ([`GroupRouter::report_once`]).
     whole: std::sync::atomic::AtomicBool,
+    /// What this node remembers of the take-backs that go on, by the id of
+    /// their steps (`take_back.rs`).
+    take_backs: Mutex<HashMap<String, take_back::Known>>,
+    /// How long the nodes of a lost sub-cluster have to be silent, once the
+    /// catalog shuts it out, before a namespace of it is served elsewhere (ms).
+    /// A node that runs learns it from the catalog's answer to its report: that
+    /// is every 5 s, and every 20 s at worst, while members of the catalog are
+    /// down. As long as a node may be silent before it counts as not reporting.
+    #[doc(hidden)]
+    pub shut_out_wait_ms: std::sync::atomic::AtomicU64,
+    /// Tests: the bytes of a page of rows whose indexes a take-back builds
+    /// again (0: as a move's pages).
+    #[doc(hidden)]
+    pub take_back_page_bytes: std::sync::atomic::AtomicUsize,
+    /// Tests: the driver of a take-back dies after so many pages (0: never).
+    #[doc(hidden)]
+    pub take_back_dies_after: std::sync::atomic::AtomicUsize,
 }
 
 /// See [`ClusterView::test_move_groups`].
@@ -122,6 +141,12 @@ impl ClusterView {
             test_driver_died: tokio::sync::Notify::new(),
             test_move_groups: Mutex::new(None),
             stale_move_us: std::sync::atomic::AtomicI64::new(STALE_MOVE_US),
+            take_backs: Mutex::new(HashMap::new()),
+            shut_out_wait_ms: std::sync::atomic::AtomicU64::new(
+                cat::overview::NOT_REPORTING_US as u64 / 1000,
+            ),
+            take_back_page_bytes: Default::default(),
+            take_back_dies_after: Default::default(),
         }
     }
 
@@ -426,6 +451,10 @@ impl GroupRouter {
     /// This router on a node of sub-clusters ([`ClusterView`]): its table
     /// is made from the view's copy now and on every change.
     pub fn with_cluster(mut self, view: ClusterView) -> GroupRouter {
+        // Before this node answers anybody: what another sub-cluster may have
+        // taken back while it was down waits for its first answered report.
+        self.group(self.local_sub_cluster())
+            .wait_for_take_backs(&view.copy());
         self.cluster = Some(Arc::new(view));
         self.refresh_table();
         self
@@ -692,9 +721,13 @@ impl GroupRouter {
         if answered > 0 {
             let me = self.local_sub_cluster();
             let local = self.group(me);
-            if local.restore_held() {
+            // What another sub-cluster took back from this one goes first: the
+            // restore check judges by the rows that say so.
+            let obeyed = self.obey_take_backs(&view).await;
+            if local.restore_held() && obeyed {
                 let copy = view.copy();
-                let moves: Vec<cat::MoveRow> = copy.moves.values().cloned().collect();
+                let taken = copy.take_backs.values().map(cat::TakeBackRow::as_move);
+                let moves: Vec<cat::MoveRow> = copy.moves.values().cloned().chain(taken).collect();
                 // The group's rows through its members: its leader may be
                 // another node; each node releases its own hold.
                 let ops = self.move_groups(&view, &copy, "", me, me).source;
@@ -710,7 +743,7 @@ impl GroupRouter {
                 );
                 match checked.await {
                     Ok(c) => {
-                        tracing::warn!(target: "rsm", away = ?c.away, held = ?c.held, elsewhere = ?c.elsewhere, "cluster: the restore check is done; namespaces that left are marked, namespaces that came after the restore stay frozen")
+                        tracing::warn!(target: "rsm", away = ?c.away, held = ?c.held, elsewhere = ?c.elsewhere, names_written = c.written, names_removed = c.removed, "cluster: the restore check is done; namespaces that left are marked, namespaces that came after the restore stay frozen, and the list of queues says what the other sub-clusters have")
                     }
                     Err(e) => {
                         tracing::warn!(target: "rsm", code = %e.code, error = %e.message, "cluster: the restore check failed; the group stays held, again at the next report")
@@ -736,23 +769,53 @@ impl GroupRouter {
 
     /// Report every [`cat::REPORT_EVERY`] for as long as the router lives;
     /// once a minute, write the advice where this node's catalog leads.
+    ///
+    /// The moves and the take-backs have tasks of their own: ending a move can
+    /// wait 30 s for a group that does not answer, and a node whose reports stop
+    /// looks lost. Until 2026-12-23 the leader of the catalog sent none
+    /// meanwhile.
     pub fn spawn_reporter(self: &Arc<Self>) {
         if self.cluster.is_none() {
             return;
         }
         let me = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut n = 0u64;
             loop {
                 let Some(r) = me.upgrade() else { return };
                 r.report_once().await;
+                // Namespaces are not served here before the catalog has answered:
+                // it is asked again at once.
+                let waits = r.group(r.local_sub_cluster()).waits_for_take_backs();
+                drop(r);
+                let pause = if waits {
+                    Duration::from_secs(1)
+                } else {
+                    cat::REPORT_EVERY
+                };
+                tokio::time::sleep(pause).await;
+            }
+        });
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut n = 0u64;
+            loop {
+                let Some(r) = me.upgrade() else { return };
                 r.supervise_moves().await;
+                r.note_kept_copies().await;
                 n += 1;
                 if n % 12 == 0 {
                     r.advise_once().await;
                 }
                 drop(r);
                 tokio::time::sleep(cat::REPORT_EVERY).await;
+            }
+        });
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(r) = me.upgrade() else { return };
+                r.take_backs_go_on().await;
             }
         });
     }
@@ -1337,6 +1400,10 @@ impl GroupRouter {
             }
             ("POST", ["moves", id, "cancel"]) => self.cancel_move(id).await,
             ("POST", ["moves", id, "undo"]) => self.undo_move(id).await,
+            ("POST", ["moves", id, "take-back"]) => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                self.take_back_move(id, body["acceptLoss"] == true).await
+            }
             ("POST", ["moves", id, "release"]) => self.release_after_restore(id).await,
             ("GET", ["homes"]) => self.list_homes().await,
             ("POST", ["homes", "move"]) => {
@@ -2162,6 +2229,10 @@ impl GroupRouter {
                 Value::Null,
             ));
         }
+        let taken = if home { "" } else { ns };
+        if let Some(t) = take_back::under_way(&copy, tenant, taken) {
+            return Ok(take_back::wait_for_its_end(t, "start this move"));
+        }
         // Mutual exclusion: a home move cannot overlap any other move of the
         // same tenant (running, or within its keep time, unless this is an
         // undo of that very home move), and no namespace move of `tenant` may
@@ -2178,6 +2249,12 @@ impl GroupRouter {
             }
         }) {
             let until = match m.keep_until_us {
+                _ if m.ended() && m.unconfirmed_us.is_some() => format!(
+                    "keeps the copy it left past its time, because sub-cluster {} does not say \
+                     that it has the namespace: bring that sub-cluster back, or, when it is lost \
+                     for good, take the move back with POST /api/v1/cluster/moves/{}/take-back",
+                    m.to, m.id
+                ),
                 Some(k) if m.ended() => format!(
                     "keeps the copy it left, for an undo, until {}: this move can start then",
                     cat::overview::iso(k)
@@ -2237,6 +2314,7 @@ impl GroupRouter {
             undoes: undoes.as_ref().map(|u| u.id.clone()),
             skip_consumed,
             home,
+            unconfirmed_us: None,
         };
         let w = CatalogWrite {
             key: cat::move_key(&id),
@@ -2469,12 +2547,17 @@ impl GroupRouter {
     /// `POST /api/v1/cluster/moves/<id>/release`: a person's decision after
     /// a restore (rule 4). The move's target was restored from before the
     /// move took the namespace, so it holds it frozen; this serves what it
-    /// holds there, older than what it served before the restore.
+    /// holds there, older than what it served before the restore. A tenant's
+    /// home first says where the other namespaces live now
+    /// ([`GroupRouter::correct_held_home`]).
     async fn release_after_restore(&self, id: &str) -> Result<ApiOut, RsmError> {
-        use crate::rsm::moving::{MoveOp, MoveOut, MoveReq, MoveSpec, OwnerState};
+        use crate::rsm::moving::{MoveOp, MoveOut, MoveReq, MoveSpec};
         let view = self.cluster.clone().expect("checked");
         let copy = view.copy();
-        let Some(m) = copy.moves.get(id).cloned() else {
+        // A take-back is a move too: the lost sub-cluster's, back to the source.
+        let taken_back = copy.take_backs.values().find(|t| t.id() == id);
+        let m = copy.moves.get(id).cloned();
+        let Some(m) = m.or_else(|| taken_back.map(cat::TakeBackRow::as_move)) else {
             return Ok(refusal(
                 404,
                 "unknown_move",
@@ -2498,11 +2581,9 @@ impl GroupRouter {
                 }
             }
         };
-        let held = owner_in(groups.target.clone()).await?.is_some_and(|o| {
-            o.move_id.as_deref() == Some(m.id.as_str())
-                && o.state == Some(OwnerState::Frozen)
-                && o.deadline_us.is_none()
-        });
+        let row = owner_in(groups.target.clone()).await?;
+        let ours = row.filter(|o| o.move_id.as_deref() == Some(m.id.as_str()));
+        let held = ours.is_some_and(|o| o.held_after_restore());
         if !held {
             return Ok(refusal(
                 409,
@@ -2514,10 +2595,17 @@ impl GroupRouter {
                 Value::Null,
             ));
         }
+        if m.namespace.is_empty() {
+            let refused = self.correct_held_home(&view, &*groups.target, &m).await?;
+            if let Some(refused) = refused {
+                return Ok(refused);
+            }
+        }
         // Released at the highest version the other groups know, the move's:
         // the source judges by it whether the target has the namespace, and
-        // the tenant's default group whether a later move is later.
-        let mut version = 0;
+        // the tenant's default group whether a later move is later. The catalog
+        // knows a take-back's.
+        let mut version = taken_back.map_or(0, |t| t.version);
         for g in [&groups.home, &groups.source] {
             if let Ok(Some(o)) = owner_in(g.clone()).await {
                 version = version.max(o.version);
@@ -2557,6 +2645,18 @@ impl GroupRouter {
                 Value::Null,
             ));
         };
+        if let Some(t) = copy.take_backs.get(id) {
+            return Ok(refusal(
+                409,
+                "taken_back",
+                format!(
+                    "this move was taken back from sub-cluster {}, which was lost: sub-cluster {} \
+                     serves the namespace from the copy it kept, and there is nothing to undo",
+                    t.from, t.to
+                ),
+                json!({"move": id}),
+            ));
+        }
         let kept = m.step == "keeping" && m.keep_until_us.is_some_and(|k| wall_us() < k);
         if !kept {
             return Ok(refusal(
@@ -2708,13 +2808,8 @@ impl GroupRouter {
                 Value::Null,
             ));
         };
-        let tctx = ReqCtx::new(&ctx.tenant, Deadline::after(Duration::from_secs(10)));
-        let _ = self.reload_catalog(&tctx).await;
-        if self.namespace_group(&tctx, ns).await == target {
-            return Ok(ApiOut::json(
-                200,
-                &json!({"namespace": ns, "subCluster": target, "group": target}).to_string(),
-            ));
+        if let Some(out) = self.place_where_it_lives(&ctx.tenant, ns, target).await? {
+            return Ok(out);
         }
         let out = self
             .start_move(&ctx.tenant, ns, target, None, skip_consumed, false)
@@ -2727,6 +2822,114 @@ impl GroupRouter {
             202,
             &json!({"move": started["id"], "subCluster": target}).to_string(),
         ))
+    }
+
+    /// The answer to placing namespace `ns` of `tenant` in sub-cluster
+    /// `target` when it lives there already, `None` when it lives elsewhere: a
+    /// move brings it then.
+    ///
+    /// A `200` says that a row of its own in the tenant's catalog places it
+    /// there: a move of the tenant's home leaves it. One that lives there as a
+    /// part of the home gets that row here. Until 2026-12-23 the answer was
+    /// `200` and nothing was written: the home moved later and took the
+    /// namespace along.
+    ///
+    /// A move that is about to take it away refuses the call. One that starts
+    /// after the moves were read finds the row, or is called off by it
+    /// (`Planner::plan_place_here`).
+    async fn place_where_it_lives(
+        &self,
+        tenant: &str,
+        ns: &str,
+        target: usize,
+    ) -> Result<Option<ApiOut>, RsmError> {
+        let tctx = ReqCtx::new(tenant, Deadline::after(Duration::from_secs(10)));
+        for _ in 0..super::nsroute::REROUTES {
+            let rows = match self.ask_catalog(ClusterReq::Rows { since: 0 }).await? {
+                ClusterOut::Rows(out) => out.rows,
+                other => return Err(RsmError::Internal(format!("rows: {other:?}"))),
+            };
+            let mut copy = cat::CatalogCopy::default();
+            copy.apply(&rows);
+            let Some((at, placed)) = self.lives_in(&tctx, ns).await else {
+                return Ok(Some(refusal(
+                    503,
+                    "unavailable",
+                    format!(
+                        "where namespace {ns:?} lives could not be read: send the call again in 5 \
+                         seconds"
+                    ),
+                    Value::Null,
+                )));
+            };
+            if at != target {
+                return Ok(None);
+            }
+            if let Some(t) = take_back::under_way(&copy, tenant, ns) {
+                let refused = take_back::wait_for_its_end(t, "send this call again");
+                return Ok(Some(refused));
+            }
+            // A move of the home leaves a namespace that has its own row.
+            if let Some(m) = copy.moves.values().find(|m| {
+                m.tenant == tenant
+                    && !m.ended()
+                    && m.to != target
+                    && (m.namespace == ns || (m.home && !placed))
+            }) {
+                let what = if m.home {
+                    format!("tenant {tenant:?}'s home, and namespace {ns:?} with it,")
+                } else {
+                    format!("namespace {ns:?}")
+                };
+                return Ok(Some(refusal(
+                    409,
+                    "move_running",
+                    format!(
+                        "move {} is taking {what} from sub-cluster {} to sub-cluster {}: to keep \
+                         the namespace where it is, cancel the move (POST \
+                         /api/v1/cluster/moves/{}/cancel). Send this call again once the move has \
+                         ended",
+                        m.id, m.from, m.to, m.id
+                    ),
+                    json!({"move": m.id, "subCluster": target}),
+                )));
+            }
+            if !placed {
+                match self.place_here(&tctx, ns, target).await {
+                    Ok(true) => {}
+                    // It left meanwhile: where it lives now is read again.
+                    Ok(false) => continue,
+                    Err(e) => {
+                        return Ok(Some(refusal(
+                            503,
+                            e.code(),
+                            format!(
+                                "namespace {ns:?} lives in sub-cluster {target} as a part of its \
+                                 tenant's home, and placing it there was not confirmed ({e}): \
+                                 send the call again, it is written once"
+                            ),
+                            Value::Null,
+                        )))
+                    }
+                }
+            }
+            return Ok(Some(ApiOut::json(
+                200,
+                &json!({
+                    "namespace": ns,
+                    "subCluster": target,
+                    "group": target,
+                    "declared": true,
+                })
+                .to_string(),
+            )));
+        }
+        Ok(Some(refusal(
+            503,
+            "unavailable",
+            format!("namespace {ns:?} is changing sub-clusters: send the call again in 5 seconds"),
+            Value::Null,
+        )))
     }
 
     /// The active sub-cluster with the most room: the one whose busiest node
@@ -2919,8 +3122,10 @@ impl GroupRouter {
         for r in &out.rows {
             let id = r.key.strip_prefix("move/");
             // Nobody drives it: its driver said why it stopped before the end,
-            // or its row stopped changing.
+            // or its row stopped changing. One that is taken back is ended by
+            // the take-back: its target is lost, and has no answer to wait for.
             let m = match id.and_then(|id| copy.moves.get(id)) {
+                Some(m) if copy.take_backs.contains_key(&m.id) => continue,
                 Some(m) if !m.ended() && (m.error.is_some() || now - m.updated_us > stale) => m,
                 _ => continue,
             };

@@ -5385,6 +5385,11 @@ mod tests {
             ),
             (Method::POST, "/api/v1/cluster/moves/m-1/cancel", ""),
             (Method::POST, "/api/v1/cluster/moves/m-1/undo", ""),
+            (
+                Method::POST,
+                "/api/v1/cluster/moves/m-1/take-back",
+                r#"{"acceptLoss":true}"#,
+            ),
             (Method::POST, "/api/v1/cluster/moves/m-1/release", ""),
             (Method::GET, "/api/v1/cluster/advice", ""),
             (Method::POST, "/api/v1/cluster/advice/a-1/start", ""),

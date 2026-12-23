@@ -1568,6 +1568,30 @@ pub trait Rsm: Send + Sync {
     /// The check is done: the hold is over.
     fn release_restore_hold(&self) {}
 
+    /// As this node starts, `copy` being the catalog as the node saved it:
+    /// from now on it does not serve the namespaces that another sub-cluster
+    /// may have taken back while the node was down
+    /// ([`crate::rsm::catalog::TakeBackRow`]), until the catalog has answered
+    /// it ([`Rsm::take_backs_left`]; local groups only).
+    fn wait_for_take_backs(&self, _copy: &crate::rsm::catalog::CatalogCopy) {}
+
+    /// The catalog has answered this node, and `copy` is what it says: the
+    /// take-backs from this group that the group's own rows do not know yet.
+    /// The node serves none of those namespaces from now on, and again all the
+    /// others that waited for this answer (local groups only).
+    fn take_backs_left(
+        &self,
+        _copy: &crate::rsm::catalog::CatalogCopy,
+    ) -> Vec<crate::rsm::catalog::TakeBackRow> {
+        Vec::new()
+    }
+
+    /// Whether this node waits for the catalog before it serves some namespace
+    /// ([`Rsm::wait_for_take_backs`]; local groups only).
+    fn waits_for_take_backs(&self) -> bool {
+        false
+    }
+
     /// How many namespaces are arriving, frozen and moved in this group
     /// (local groups only).
     fn owner_counts(&self) -> [(&'static str, u64); 3] {
