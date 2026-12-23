@@ -207,3 +207,54 @@ func TestASubClusterIsTheClustersTemplateUnderItsOwnNameAndNumber(t *testing.T) 
 		t.Fatalf("service %s selects %v", svc.Name, svc.Spec.Selector)
 	}
 }
+
+// On the machine's network the host name is the machine's, and the broker
+// takes its node id from HOSTNAME: without the pod's name there it does not
+// start. The peers are cluster names: without the cluster's DNS it never
+// finds them.
+func TestAPodOnTheMachinesNetworkKeepsItsNameAndTheClustersDNS(t *testing.T) {
+	qc := &queenv1.QueenCluster{ObjectMeta: metav1.ObjectMeta{Name: "queen", Namespace: "queen"},
+		Spec: queenv1.QueenClusterSpec{Version: "2.13.0", SecretName: "queen",
+			SubClusters: []queenv1.SubClusterSpec{{Number: 1, Replicas: 3}}}}
+	setDefaults(qc)
+	hostname := func(tmpl corev1.PodTemplateSpec) string {
+		path := ""
+		for _, e := range tmpl.Spec.Containers[0].Env {
+			if e.Name == "HOSTNAME" && e.ValueFrom != nil && e.ValueFrom.FieldRef != nil {
+				path = e.ValueFrom.FieldRef.FieldPath
+			}
+		}
+		return path
+	}
+	templates := func() map[string]corev1.PodTemplateSpec {
+		return map[string]corev1.PodTemplateSpec{
+			"the cluster":   podTemplate(qc, 3),
+			"a sub-cluster": subStatefulSet(qc, qc.Spec.SubClusters[0], 3).Spec.Template,
+		}
+	}
+
+	// Unset, the template is what it was before the setting existed: anything
+	// more in it restarts the pods of every running cluster.
+	before := templates()
+	for what, tmpl := range before {
+		if tmpl.Spec.HostNetwork || tmpl.Spec.DNSPolicy != "" || hostname(tmpl) != "" {
+			t.Fatalf("%s, without hostNetwork: %v, DNS %q, HOSTNAME from %q", what, tmpl.Spec.HostNetwork, tmpl.Spec.DNSPolicy, hostname(tmpl))
+		}
+	}
+
+	qc.Spec.HostNetwork = true
+	for what, tmpl := range templates() {
+		if !tmpl.Spec.HostNetwork {
+			t.Fatalf("%s is not on the machine's network", what)
+		}
+		if tmpl.Spec.DNSPolicy != corev1.DNSClusterFirstWithHostNet {
+			t.Fatalf("%s: DNS policy %q", what, tmpl.Spec.DNSPolicy)
+		}
+		if p := hostname(tmpl); p != "metadata.name" {
+			t.Fatalf("%s: HOSTNAME from %q", what, p)
+		}
+		if tmpl.Annotations[hashAnnotation] == before[what].Annotations[hashAnnotation] {
+			t.Fatalf("%s: a pod on the pod network must count as running an old template", what)
+		}
+	}
+}

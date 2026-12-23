@@ -238,6 +238,16 @@ func podTemplate(qc *queenv1.QueenCluster, pods int) corev1.PodTemplateSpec {
 		{Name: "QUEEN_SERVER_ID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
 		{Name: "QUEEN_LOG_JSON", Value: "true"},
 	}
+	// Left out when unset: a field more in the template is another config hash,
+	// and a restart of every running cluster's pods.
+	var dns corev1.DNSPolicy
+	if spec.HostNetwork {
+		// On the machine's network a pod has the machine's host name, and the
+		// node id comes from the pod's. The peers are cluster names, which the
+		// machine's own DNS does not know.
+		env = append(env, corev1.EnvVar{Name: "HOSTNAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}})
+		dns = corev1.DNSClusterFirstWithHostNet
+	}
 	// A cluster made of sub-clusters: these pods are sub-cluster 0 and hold
 	// the catalog.
 	if madeOfSubClusters(qc) {
@@ -315,6 +325,8 @@ func podTemplate(qc *queenv1.QueenCluster, pods int) corev1.PodTemplateSpec {
 			PriorityClassName:             spec.PriorityClassName,
 			NodeSelector:                  spec.NodeSelector,
 			Tolerations:                   spec.Tolerations,
+			HostNetwork:                   spec.HostNetwork,
+			DNSPolicy:                     dns,
 			SecurityContext: &corev1.PodSecurityContext{
 				RunAsNonRoot:   ptr.To(true),
 				RunAsUser:      ptr.To(int64(65532)),

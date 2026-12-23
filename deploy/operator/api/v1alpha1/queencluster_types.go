@@ -71,6 +71,15 @@ type QueenClusterSpec struct {
 	Tolerations       []corev1.Toleration `json:"tolerations,omitempty"`
 	PriorityClassName string              `json:"priorityClassName,omitempty"`
 
+	// Run the pods, those of every sub-cluster included, on their machine's
+	// own network instead of the pod network, which costs CPU and a part of
+	// the throughput at a high load. Every port of the pod is then open on
+	// the machine's address, network policies mostly do not apply to it, and
+	// one machine takes one pod: a second one that wants the same ports stays
+	// Pending. The namespace's Pod Security level must allow host networking.
+	// Changing it restarts the pods, one at a time.
+	HostNetwork bool `json:"hostNetwork,omitempty"`
+
 	Proxy ProxySpec `json:"proxy,omitempty"`
 	Kafka KafkaSpec `json:"kafka,omitempty"`
 
