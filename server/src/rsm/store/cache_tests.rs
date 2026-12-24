@@ -745,11 +745,12 @@ fn warm_session_reopens_snapshot_after_a_cut_settles_and_never_caches_stale_rows
         },
     )
     .expect("warm");
-    assert!(
-        AFTER_MISS_READ.with(|h| h.borrow().is_none()),
-        "hook ran"
+    assert!(AFTER_MISS_READ.with(|h| h.borrow().is_none()), "hook ran");
+    assert_eq!(
+        seen_b.as_deref(),
+        Some(&b"b2"[..]),
+        "WarmTxn reopened after settle"
     );
-    assert_eq!(seen_b.as_deref(), Some(&b"b2"[..]), "WarmTxn reopened after settle");
     assert!(
         s.peek(Keyspace::Cursors, &a).flatten().as_deref() != Some(&b"a1"[..]),
         "stale a1 must never be cached"

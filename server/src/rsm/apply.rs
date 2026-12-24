@@ -2080,10 +2080,7 @@ impl<'s, S: Store> Applier<'s, S> {
     /// apply shards execute, so followers (which skip `intake::warm`) keep high
     /// disk queue depth instead of stalling on 4 shard threads at QD=4.
     fn prewarm_run(&mut self, effects: &[Effect]) {
-        if self.store.cache_whole()
-            || self.cfg.apply_warm_threads == 0
-            || self.run.all.len() < 4
-        {
+        if self.store.cache_whole() || self.cfg.apply_warm_threads == 0 || self.run.all.len() < 4 {
             return;
         }
         let mut cold: Vec<(Pid, bool)> = Vec::new();
@@ -2499,10 +2496,8 @@ impl<'s, S: Store> Applier<'s, S> {
                         crate::rsm::effect::VERSION_10,
                     )
                 {
-                    self.writes.set_counter(
-                        &keys::counter_queue(tenant, queue, Counter::Retained),
-                        0,
-                    )?;
+                    self.writes
+                        .set_counter(&keys::counter_queue(tenant, queue, Counter::Retained), 0)?;
                 }
                 // B41: the append path's cached delay (and group list) of the
                 // queue is stale.
@@ -2637,8 +2632,7 @@ impl<'s, S: Store> Applier<'s, S> {
                             )
                         {
                             if let Some(p) = self.writes.partition(*pid)? {
-                                let part_retained =
-                                    (p.last_offset + 1 - p.log_start as i64).max(0);
+                                let part_retained = (p.last_offset + 1 - p.log_start as i64).max(0);
                                 self.record_queue_eviction(&p.tenant, &p.queue, part_retained)?;
                             }
                         }
@@ -3043,9 +3037,11 @@ impl<'s, S: Store> Applier<'s, S> {
                     if pids.len() <= INHERIT_BACKFILL_MAX {
                         let mut exact: i64 = 0;
                         for pid in pids {
-                            if self.writes.garbage(pid)?.is_some_and(|g| {
-                                !matches!(g.scope, GarbageScope::Group { .. })
-                            }) {
+                            if self
+                                .writes
+                                .garbage(pid)?
+                                .is_some_and(|g| !matches!(g.scope, GarbageScope::Group { .. }))
+                            {
                                 continue;
                             }
                             let Some(p) = self.writes.partition(pid)? else {
@@ -4684,8 +4680,8 @@ pub(crate) fn run<S: Store>(
         if let Some(write_dur) = settled_write {
             if let Some(floor) = next_checkpoint_floor(now, write_dur, durable_period_ms) {
                 next_durable_earliest = floor;
-                last_durable = durable_grid(clock, now, durable_period_ms, durable_phase_ms)
-                    .unwrap_or(now);
+                last_durable =
+                    durable_grid(clock, now, durable_period_ms, durable_phase_ms).unwrap_or(now);
             }
         }
         if now >= next_durable_earliest

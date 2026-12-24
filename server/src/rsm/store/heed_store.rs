@@ -527,9 +527,12 @@ impl<'s> WarmTxn<'s> {
         match t.probe(key, |v| self.store.logical(ks, key, v).map(RamVal::from)) {
             Probe::Hit(Ok(v)) => return Ok(Some(v)),
             Probe::Hit(Err(m)) => {
-                return Err(self
-                    .store
-                    .corrupt_found(integrity::mismatch_error(ks, key, m, "by a read")));
+                return Err(self.store.corrupt_found(integrity::mismatch_error(
+                    ks,
+                    key,
+                    m,
+                    "by a read",
+                )));
             }
             Probe::Gone => return Ok(None),
             Probe::Miss if !self.store.is_partial(ks) || self.store.is_complete(ks) => {
@@ -547,11 +550,7 @@ impl<'s> WarmTxn<'s> {
             // Drop any older transaction before opening a new one.
             self.txn = None;
             let tag = self.store.settled.load(Ordering::Acquire);
-            let txn = self
-                .store
-                .env
-                .read_txn()
-                .map_err(|e| err(self.store, e))?;
+            let txn = self.store.env.read_txn().map_err(|e| err(self.store, e))?;
             self.txn = Some((tag, txn));
         }
         let (seen, txn) = self.txn.as_ref().expect("opened above");
@@ -2148,7 +2147,10 @@ impl HeedStore {
         if self.madv_random.load(Ordering::Acquire) {
             return;
         }
-        let _g = self.madv_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _g = self
+            .madv_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.madv_random.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -2177,7 +2179,10 @@ impl HeedStore {
 
     #[cfg(target_os = "linux")]
     fn end_sequential_hint(&self) {
-        let _g = self.madv_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _g = self
+            .madv_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.seq_scans.fetch_sub(1, Ordering::AcqRel) == 1
             && self.madv_random.load(Ordering::Acquire)
         {
@@ -2193,7 +2198,10 @@ impl HeedStore {
     pub fn sequential_hint(&self) -> SeqHintGuard<'_> {
         #[cfg(target_os = "linux")]
         {
-            let _g = self.madv_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _g = self
+                .madv_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if self.seq_scans.fetch_add(1, Ordering::AcqRel) == 0
                 && self.madv_random.load(Ordering::Acquire)
             {

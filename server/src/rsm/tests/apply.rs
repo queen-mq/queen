@@ -3524,10 +3524,7 @@ fn all_group_at_version_10_inherits_backlog_in_o1_without_reading_cold_partition
     // partitions). At VERSION_10+, `Counter::Retained` answers in O(1) without
     // touching cold partition rows, and stays exact across appends, watermarks,
     // direct PartitionDelete, and chunked GarbageAdd + DeleteChunk.
-    let dir = std::env::temp_dir().join(format!(
-        "queen-apply-o1-inherit-{}",
-        std::process::id(),
-    ));
+    let dir = std::env::temp_dir().join(format!("queen-apply-o1-inherit-{}", std::process::id(),));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("dir");
     let store = Arc::new(
@@ -3650,7 +3647,9 @@ fn all_group_at_version_10_inherits_backlog_in_o1_without_reading_cold_partition
     assert!(!store.cache_whole(), "cache evicted");
     for pid in [1u64, 2, 5, 6] {
         assert!(
-            store.peek(Keyspace::Partitions, &keys::pid_key(pid)).is_none(),
+            store
+                .peek(Keyspace::Partitions, &keys::pid_key(pid))
+                .is_none(),
             "pid {pid} must be cold on disk before GroupUpsert"
         );
     }
@@ -3675,7 +3674,9 @@ fn all_group_at_version_10_inherits_backlog_in_o1_without_reading_cold_partition
     // Surviving partitions must STILL be cold (never touched by inherit_backlog).
     for pid in [1u64, 2, 5, 6] {
         assert!(
-            store.peek(Keyspace::Partitions, &keys::pid_key(pid)).is_none(),
+            store
+                .peek(Keyspace::Partitions, &keys::pid_key(pid))
+                .is_none(),
             "O(1) inherit_backlog must not read cold partition pid {pid}"
         );
     }
@@ -3946,8 +3947,12 @@ fn upgraded_queue_with_pre_existing_retention_inherits_exact_backlog_and_backfil
     .expect("watermark post-backfill");
     a.durable_point().expect("durable");
     store.trim_cache();
-    assert!(store.peek(Keyspace::Partitions, &keys::pid_key(1)).is_none());
-    assert!(store.peek(Keyspace::Partitions, &keys::pid_key(2)).is_none());
+    assert!(store
+        .peek(Keyspace::Partitions, &keys::pid_key(1))
+        .is_none());
+    assert!(store
+        .peek(Keyspace::Partitions, &keys::pid_key(2))
+        .is_none());
 
     a.apply(
         &Build::new(BASE_US + 70, 3, 80)
@@ -3963,11 +3968,15 @@ fn upgraded_queue_with_pre_existing_retention_inherits_exact_backlog_and_backfil
     a.commit().expect("commit g2");
 
     assert!(
-        store.peek(Keyspace::Partitions, &keys::pid_key(1)).is_none(),
+        store
+            .peek(Keyspace::Partitions, &keys::pid_key(1))
+            .is_none(),
         "second all-group registration must stay O(1) without reading cold partitions"
     );
     assert!(
-        store.peek(Keyspace::Partitions, &keys::pid_key(2)).is_none(),
+        store
+            .peek(Keyspace::Partitions, &keys::pid_key(2))
+            .is_none(),
         "second all-group registration must stay O(1) without reading cold partitions"
     );
     store
@@ -3997,10 +4006,8 @@ fn sharded_apply_with_prewarm_on_cached_store_matches_one_thread() {
     // on a partial Phase 5 store must produce the exact same state & counters
     // as single-threaded apply with caching off.
     let run = |tag: &str, cache_bytes: u64, shards: usize, warm_threads: usize| {
-        let dir = std::env::temp_dir().join(format!(
-            "queen-apply-prewarm-{tag}-{}",
-            std::process::id(),
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("queen-apply-prewarm-{tag}-{}", std::process::id(),));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let store = Arc::new(
@@ -4071,13 +4078,10 @@ fn sharded_apply_with_prewarm_on_cached_store_matches_one_thread() {
                     let bytes = r.partition_counter(pid, Counter::RetainedBytes)?;
                     summary.push((pid, p.last_offset, pushed, bytes));
                 }
-                let q_pushed = r.counter_at(&keys::counter_queue(TENANT, QUEUE, Counter::Pushed))?;
-                let g_pend = r.counter_at(&keys::counter_group(
-                    TENANT,
-                    QUEUE,
-                    "g1",
-                    Counter::Pending,
-                ))?;
+                let q_pushed =
+                    r.counter_at(&keys::counter_queue(TENANT, QUEUE, Counter::Pushed))?;
+                let g_pend =
+                    r.counter_at(&keys::counter_group(TENANT, QUEUE, "g1", Counter::Pending))?;
                 Ok((summary, q_pushed, g_pend))
             })
             .expect("read");
@@ -4579,9 +4583,15 @@ fn adaptive_checkpoint_spacing_adds_bounded_breathing_gap_only_when_slow() {
     use crate::rsm::apply::next_checkpoint_floor;
     let now = std::time::Instant::now();
     // Fast checkpoint (< durable_every_ms): no extra delay.
-    assert_eq!(next_checkpoint_floor(now, Duration::from_millis(80), 250), None);
+    assert_eq!(
+        next_checkpoint_floor(now, Duration::from_millis(80), 250),
+        None
+    );
     // Disabled period (0): no extra delay.
-    assert_eq!(next_checkpoint_floor(now, Duration::from_millis(500), 0), None);
+    assert_eq!(
+        next_checkpoint_floor(now, Duration::from_millis(500), 0),
+        None
+    );
     // Slow checkpoint (>= durable_every_ms): breathing gap equals write_dur.
     assert_eq!(
         next_checkpoint_floor(now, Duration::from_millis(650), 250),
