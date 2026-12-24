@@ -1086,3 +1086,90 @@ fn drop_cost_at_one_million_parts() {
     );
     assert_eq!(h.e.engine_stats().unloaded_total, per_shard as u64);
 }
+
+/// Read and ack about half of 400 partitions as a new group far behind, then let
+/// the idle window end: what the leader still holds.
+fn parts_after_half_was_read(
+    tag: &str,
+    only_in_the_log: bool,
+) -> (usize, usize, super::unload::EngineStats) {
+    use super::state::{lock, shard_of};
+    const N: usize = 400;
+    let mut h = H::with(tag, unloading());
+    h.queue("q", qcfg());
+    let mut txn_of: HashMap<u64, String> = HashMap::new();
+    for i in 0..N {
+        let t = format!("m{i}");
+        let pid = h.push("q", &format!("p{i}"), &[&t]);
+        txn_of.insert(pid, t);
+    }
+    let mut read = 0;
+    let mut first = true;
+    while read < N / 2 {
+        let claims = h.wildcard("q", "g", "w1");
+        assert!(!claims.is_empty(), "there is more to read");
+        for c in &claims {
+            let t = txn_of[&c.pid].clone();
+            let r = h.ack(c.pid, "q", "g", &c.worker, &[(t.as_str(), AckStatus::Ok)]);
+            assert!(r.lease_released, "{r:?}");
+            read += 1;
+        }
+        if first && only_in_the_log {
+            // The group is loaded: from here on its partitions' first frames
+            // have no row any more, as on a queue whose rows were swept.
+            for pid in txn_of.keys() {
+                let mut sh = lock(&h.e.shards[shard_of(*pid)]);
+                sh.pids.get_mut(pid).expect("a loaded partition").rows_start = 1;
+            }
+        }
+        first = false;
+    }
+    h.checkpoint();
+    for _ in 0..3 {
+        h.advance(IDLE + 5_000_000);
+        ticks(&mut h, 5);
+    }
+    let s = h.e.engine_stats();
+    // Nothing is lost by it: the rest is read, each message once.
+    while read < N {
+        let claims = h.wildcard("q", "g", "w1");
+        assert!(!claims.is_empty(), "the rest is still there: {read} of {N}");
+        for c in &claims {
+            let t = txn_of[&c.pid].clone();
+            let r = h.ack(c.pid, "q", "g", &c.worker, &[(t.as_str(), AckStatus::Ok)]);
+            assert!(r.lease_released, "{r:?}");
+            read += 1;
+        }
+    }
+    assert_eq!(read, N, "each message once");
+    assert!(h.wildcard("q", "g", "w1").is_empty(), "nothing comes back");
+    (N, read, s)
+}
+
+#[test]
+fn a_part_read_from_rows_goes_while_the_group_is_still_behind() {
+    if aggressive_unload() {
+        return;
+    }
+    let (_, _, s) = parts_after_half_was_read("unload-behind-rows", false);
+    println!("FROM ROWS {s:?}");
+    assert_eq!(s.parts, 0, "{s:?}");
+}
+
+/// A group far behind reads partitions whose messages are only in the queue
+/// log: such a part goes back to the end of the ready list before it is
+/// claimed, and its slot there is reached only once everything before it was
+/// read. The part must not wait for that.
+#[test]
+fn a_part_read_from_the_queue_log_goes_while_the_group_is_still_behind() {
+    if aggressive_unload() {
+        return;
+    }
+    let (_, _, s) = parts_after_half_was_read("unload-behind-log", true);
+    println!("FROM THE LOG {s:?}");
+    assert!(
+        s.cold_claims_total > 0,
+        "the read went through the queue log: {s:?}"
+    );
+    assert_eq!(s.parts, 0, "{s:?}");
+}

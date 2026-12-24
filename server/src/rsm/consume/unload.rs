@@ -192,9 +192,13 @@ pub struct EngineStats {
 /// as far as the part itself tells: no lease, no hold, no reservation, nothing
 /// queued, waiting or owed, every change durable. (A heap timer still pending
 /// is no reason to stay: without a lease and without a hold it is the expiry
-/// of a lease already acked, and a timer finding no part does nothing.)
+/// of a lease already acked, and a timer finding no part does nothing. Nor is
+/// a stale slot in the ready list, [`Part::ready_stale`]: a part read from the
+/// queue log goes to the back of the list before it is claimed, and in a group
+/// 100 million partitions behind the walk reached that slot an hour later. The
+/// slot stays without a part, and the walk drops it.)
 fn holds_nothing(p: &Part) -> bool {
-    !p.queued && in_its_row(p)
+    (!p.queued || p.ready_stale) && in_its_row(p)
 }
 
 /// [`holds_nothing`], whatever its place in the ready list.
@@ -380,7 +384,7 @@ pub(crate) fn idle_due_within(
         gs.cold.insert(pid);
         return true;
     }
-    if p.queued {
+    if p.queued && !p.ready_stale {
         // Still waiting in the list, not long enough: looked at again a window
         // after it was queued. (Changed while in the list: a claim by name
         // left it stale, and the walk takes it out; it is filed again when it
