@@ -956,6 +956,9 @@ impl Engine {
                         claimed += 1;
                     }
                 }
+                if let Some(gs) = guard.groups.get_mut(&g.id) {
+                    super::unload::give_back(gs);
+                }
             }
             if walk.cold.is_empty() {
                 // The pass ended on the budget, the width, or the last

@@ -175,6 +175,7 @@ impl StoreBuilder<TypeConfig, LogStore, TestSm, Guard> for QlogStoreBuilder {
             poison: Arc::new(Mutex::new(None)),
             cache_cap: 1 << 30,
             cluster_version: None,
+            warm: crate::rsm::replicator::local::QlogWarm::none(),
         })
         .map_err(|e| StorageError::write(TypeConfig::err_from_error(&e)))?;
         // Detached: the writer exits once the suite drops the store.
@@ -598,4 +599,88 @@ fn a_killed_raft_node_reopens_with_every_acknowledged_entry() {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Calling `stop_and_flush(&self)` during shutdown must flush the final LMDB
+/// checkpoint durably (`durable_index == applied_index`) even when another
+/// strong `Arc<RaftReplicator>` clone is still alive (e.g. a lingering task),
+/// and a subsequent `Drop` must be a clean no-op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_and_flush_persists_final_checkpoint_even_while_arc_is_pinned() {
+    let dir = scratch("stop-and-flush");
+    let make_cfg = |d: &Path| {
+        let mut cfg = OpenConfig::new(1, d.to_path_buf());
+        // Huge checkpoint period so periodic checkpoints do NOT fire during
+        // our 15 proposals — only the final shutdown checkpoint advances durable.
+        cfg.apply_cfg.durable_every_ms = 3_600_000;
+        cfg
+    };
+
+    let repl = Arc::new(open_raft(&dir, make_cfg(&dir)));
+    let pinned = repl.clone();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for i in 0..15u64 {
+        let mut e = crate::rsm::entry::Entry::noop();
+        e.now_us = BASE_US + (i as i64) * 1_000;
+        let bytes = encode_entry(&e).expect("encode");
+        repl.propose(bytes.into(), deadline).await.expect("propose");
+    }
+
+    let store = repl.store_for_test();
+    let (applied_before, durable_before) = store
+        .read(|r| Ok((r.applied_index()?, r.durable_index()?)))
+        .expect("read before flush");
+    assert!(applied_before >= 15, "applied={applied_before}");
+    assert!(
+        durable_before < applied_before,
+        "durable ({durable_before}) should still lag applied ({applied_before}) before flush"
+    );
+
+    // Flush via `&self` while `pinned` keeps the Arc strong count at 2.
+    let repl_for_flush = repl.clone();
+    tokio::task::spawn_blocking(move || repl_for_flush.stop_and_flush())
+        .await
+        .expect("join")
+        .expect("stop_and_flush");
+
+    let (applied_after, durable_after) = store
+        .read(|r| Ok((r.applied_index()?, r.durable_index()?)))
+        .expect("read after flush");
+    assert_eq!(
+        durable_after, applied_after,
+        "final checkpoint must land durably while another Arc clone is held"
+    );
+
+    // Second call is idempotent; dropping both Arcs must also be a clean no-op.
+    let pinned_again = pinned.clone();
+    tokio::task::spawn_blocking(move || pinned_again.stop_and_flush())
+        .await
+        .expect("join2")
+        .expect("second stop_and_flush");
+    drop(pinned);
+    drop(repl);
+    let store = Arc::try_unwrap(store).unwrap_or_else(|_| panic!("store still shared"));
+    store.close();
+
+    // Reopen: the store starts at the flushed durable checkpoint (openraft
+    // may also append one blank entry when electing the new term's leader).
+    let dir_reopen = dir.clone();
+    let cfg_reopen = make_cfg(&dir_reopen);
+    let reopened = tokio::task::spawn_blocking(move || open_raft(&dir_reopen, cfg_reopen))
+        .await
+        .expect("reopen");
+    let (re_applied, re_durable) = reopened
+        .store_for_test()
+        .read(|r| Ok((r.applied_index()?, r.durable_index()?)))
+        .expect("read reopened");
+    assert_eq!(re_durable, applied_after);
+    assert!(re_applied >= applied_after);
+    let (_stats, store2) = tokio::task::spawn_blocking(move || reopened.shutdown())
+        .await
+        .expect("shutdown join")
+        .expect("shutdown");
+    let store2 = Arc::try_unwrap(store2).unwrap_or_else(|_| panic!("store2 shared"));
+    store2.close();
+    let _ = std::fs::remove_dir_all(&dir);
 }

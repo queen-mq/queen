@@ -141,7 +141,7 @@ use super::integrity::{
 pub(crate) use super::ram::RamKey;
 use super::ram::{
     range_is_walkable, Arena, DirtyMap, EvictPos, Evicted, PooledBuf, Probe, RamTable, RamVal,
-    RepackPos, Repacked, ScanBuf, ROW_OVERHEAD,
+    RepackPos, Repacked, ScanBuf, DIRTY_ENTRY_OVERHEAD, ROW_OVERHEAD,
 };
 use super::sigbus::{self, MapWatch};
 use super::{
@@ -175,6 +175,9 @@ thread_local! {
     /// Pin 2. True while this thread is inside [`HeedStore::read`]: a nested
     /// read is refused before it begins ([`StoreError::NestedRead`]).
     static READ_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// Per-thread sampling counter for updating [`HeedStore::avg_val`] and
+    /// [`HeedStore::cache_over_cap`] with near-zero hot-path overhead.
+    static CACHE_SAMPLE_TICK: Cell<u16> = const { Cell::new(0) };
 }
 
 /// Sets the thread's "a read is open" flag and clears it on the way out,
@@ -413,6 +416,14 @@ pub struct HeedStore {
     /// [`StoreOpts::cache_bytes`] (0: no limit), changed at runtime by
     /// [`HeedStore::set_cache_budget`].
     cache_budget: AtomicU64,
+    /// Per-keyspace EMA of stored value length (bytes), updated from writes,
+    /// fills, and eviction sweeps so [`HeedStore::cache_used`] reflects real
+    /// value sizes before the first eviction sweep.
+    avg_val: Vec<AtomicU64>,
+    /// True when this store's process-wide cache usage exceeds its effective
+    /// budget (for budgets ≥ 1 MiB); checked on cold misses so scans stop
+    /// filling clean rows while a slow checkpoint or eviction is catching up.
+    cache_over_cap: AtomicBool,
     /// The eviction sweeps ([`HeedStore::trim_cache`]).
     evictor: Mutex<Evictor>,
     /// This store's share of the process's cache budget.
@@ -566,27 +577,83 @@ impl<'s> WarmTxn<'s> {
             return Ok(None);
         };
         let logical = RamVal::from(self.store.open_value(ks, key, stored)?);
-        let val = RamVal::from(stored);
+        let stored_len = stored.len();
         #[cfg(test)]
         run_hook(&AFTER_MISS_READ);
-        t.fill(key, val, || {
-            self.store.settled.load(Ordering::Acquire) == seen
-        });
+        if self.store.should_fill_cache() {
+            let val = RamVal::from(stored);
+            if t.fill(key, val, || {
+                self.store.settled.load(Ordering::Acquire) == seen
+            }) {
+                self.store.note_cached_val(ks, stored_len);
+            }
+        }
         Ok(Some(logical))
     }
 }
 
-/// Where the eviction sweeps are: one position per keyspace slot, the next
-/// keyspace to sweep, and each cached table's mean value size (a dense or
-/// prefixed table keeps no byte count): from the load, then from the sweeps.
+/// Where the eviction sweeps are: one position per keyspace slot and the next
+/// keyspace to sweep.
 struct Evictor {
     pos: Vec<EvictPos>,
     next: usize,
-    avg_val: Vec<u64>,
 }
 
 /// A cached keyspace's mean value size before anything measured it.
-const DEFAULT_AVG_VAL: u64 = 64;
+const DEFAULT_AVG_VAL: u64 = 128;
+
+/// Maximum number of `sync_file_range` barriers [`HeedStore::flush_in_steps`]
+/// issues per checkpoint. On small stores (≤ 2 GiB at the default 8 MiB step)
+/// every step stays 8 MiB; on 100 GiB stores with scattered dirty leaves this
+/// avoids >12,000 sequential QD=1 disk barriers per checkpoint.
+const MAX_FLUSH_STEPS: u64 = 256;
+
+/// Step size [`HeedStore::flush_in_steps`] uses for a `data.mdb` of `len`
+/// bytes given `QUEEN_RAFT_CHECKPOINT_FLUSH_STEP_MB` (`step` bytes).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn effective_flush_step(step: u64, len: u64) -> u64 {
+    if step == 0 || len == 0 {
+        return step;
+    }
+    step.max(len.div_ceil(MAX_FLUSH_STEPS))
+}
+
+/// Effective store-cache budget given the configured `budget` (`0` = unlimited),
+/// all open stores' estimated cache bytes `all_used`, the process's `rss` and
+/// `limit` (`0` = guard off), `level` (`LEVEL_OK`/`LEVEL_SOFT`/`LEVEL_HARD`),
+/// and `soft_pct` (default 70).
+///
+/// Below `LEVEL_SOFT`, the cache shrinks smoothly once non-cache anonymous
+/// memory plus the cache would approach 5 percentage points below `soft_pct`
+/// (e.g. 65% = 52 GiB on an 80 GiB node), preserving OS page cache for
+/// `data.mdb`. At `LEVEL_SOFT` it drops to at most a quarter of `budget` (and
+/// never above remaining room); at `LEVEL_HARD` it drops to 1 byte so every
+/// clean row is evicted immediately.
+pub(crate) fn effective_cache_budget_for(
+    budget: u64,
+    all_used: u64,
+    rss: u64,
+    limit: u64,
+    level: u8,
+    soft_pct: u64,
+) -> u64 {
+    if budget == 0 || limit == 0 {
+        return budget;
+    }
+    if level >= crate::memguard::LEVEL_HARD {
+        return 1;
+    }
+    let target_pct = soft_pct.saturating_sub(5).max(1);
+    let target = (u128::from(limit) * u128::from(target_pct) / 100) as u64;
+    let non_cache = rss.saturating_sub(all_used);
+    let room = target.saturating_sub(non_cache);
+    let floor = (64u64 << 20).min(budget).max(1);
+    if level >= crate::memguard::LEVEL_SOFT {
+        let soft_cap = (budget / 4).max(floor);
+        return room.min(soft_cap).max(1);
+    }
+    room.min(budget).max(floor)
+}
 
 /// Where a miss gets its LMDB snapshot: a FRESH read transaction for each,
 /// which sees every commit before it, so the row it reads is current
@@ -972,12 +1039,13 @@ impl HeedStore {
             evictor: Mutex::new(Evictor {
                 pos: (0..partial.len()).map(|_| EvictPos::default()).collect(),
                 next: 0,
-                avg_val,
             }),
             partial,
             complete,
             settled: AtomicU64::new(0),
             cache_budget: AtomicU64::new(opts.cache_bytes),
+            avg_val: avg_val.into_iter().map(AtomicU64::new).collect(),
+            cache_over_cap: AtomicBool::new(false),
             cache_slot: CacheSlot::new(),
             #[cfg(target_os = "linux")]
             map_range,
@@ -1217,6 +1285,7 @@ impl HeedStore {
         // the table's lock.
         let replaced = t.put(key, val, &sum[..n]);
         drop(replaced);
+        self.note_cached_val(ks, val.len() + n);
     }
 
     /// `upsert_raw` into a RAM table: under the row's write lock, `f` gets the
@@ -1281,6 +1350,10 @@ impl HeedStore {
         drop(u.replaced);
         if let Some(m) = bad {
             return Err(self.corrupt_found(integrity::mismatch_error(ks, key, m, "by a read")));
+        }
+        if let Some(n) = written {
+            let stored = n + if self.checksummed { CHECKSUM_LEN } else { 0 };
+            self.note_cached_val(ks, stored);
         }
         Ok((u.existed, written))
     }
@@ -1905,15 +1978,25 @@ impl HeedStore {
     #[cfg(target_os = "linux")]
     fn flush_in_steps(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
+        if crate::rsm::facade::warm::is_shutting_down() {
+            return Ok(());
+        }
         let step = *CKPT_FLUSH_STEP;
         if step == 0 {
             return Ok(());
         }
         let file = std::fs::File::open(self.dir.join("data.mdb"))?;
         let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let step = effective_flush_step(step, len);
         let fd = file.as_raw_fd();
         let mut off = 0u64;
         while off < len {
+            if crate::rsm::facade::warm::is_shutting_down() {
+                return Ok(());
+            }
             let n = step.min(len - off);
             // SAFETY: a plain system call on a descriptor this function holds
             // open; it takes no pointer.
@@ -2014,9 +2097,14 @@ impl HeedStore {
         };
         #[cfg(test)]
         run_hook(&AFTER_MISS_READ);
-        t.fill(key, v.clone(), || {
-            self.settled.load(Ordering::Acquire) == seen
-        });
+        if self.should_fill_cache() {
+            let stored_len = v.len();
+            if t.fill(key, v.clone(), || {
+                self.settled.load(Ordering::Acquire) == seen
+            }) {
+                self.note_cached_val(ks, stored_len);
+            }
+        }
         Ok(Some(v))
     }
 
@@ -2103,8 +2191,9 @@ impl HeedStore {
 
     /// What the cached keyspaces' rows hold in RAM: a tree's value bytes as
     /// it counts them, a dense or prefixed table's rows times their mean
-    /// value, plus [`ROW_OVERHEAD`] a row.
-    fn cache_used(&self, avg_val: &[u64]) -> u64 {
+    /// value, plus [`ROW_OVERHEAD`] a row and [`DIRTY_ENTRY_OVERHEAD`] per
+    /// pending (dirty/flying) map entry.
+    fn cache_used(&self) -> u64 {
         let mut used = 0u64;
         for ks in Keyspace::ALL {
             if !self.is_partial(ks) {
@@ -2114,11 +2203,92 @@ impl HeedStore {
             let rows = t.len() as u64;
             let values = match t {
                 RamTable::Tree(_) => t.value_bytes(),
-                _ => rows * avg_val[ks.slot()],
+                _ => rows * self.avg_val[ks.slot()].load(Ordering::Relaxed),
             };
-            used += values + rows * ROW_OVERHEAD;
+            let pending = t.pending_len() as u64;
+            used += values + rows * ROW_OVERHEAD + pending * DIRTY_ENTRY_OVERHEAD;
         }
         used
+    }
+
+    #[inline]
+    fn should_fill_cache(&self) -> bool {
+        if crate::memguard::under_pressure() {
+            return false;
+        }
+        !self.cache_over_cap.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn update_avg_val(&self, slot: usize, sample: u64) {
+        let prev = self.avg_val[slot].load(Ordering::Relaxed);
+        let next = (prev * 3 + sample.max(1)) / 4;
+        self.avg_val[slot].store(next.max(1), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn note_cached_val(&self, ks: Keyspace, stored_len: usize) {
+        if !self.is_partial(ks) {
+            return;
+        }
+        let tick = CACHE_SAMPLE_TICK.with(|c| {
+            let n = c.get().wrapping_add(1);
+            c.set(n);
+            n
+        });
+        if (tick & 0xFF) == 0 {
+            self.update_avg_val(ks.slot(), stored_len as u64);
+        }
+        if (tick & 0x0FFF) == 0 {
+            self.refresh_cache_over_cap();
+        }
+    }
+
+    fn effective_cache_budget(&self, all_used: u64) -> u64 {
+        let budget = self.cache_budget.load(Ordering::Relaxed);
+        effective_cache_budget_for(
+            budget,
+            all_used,
+            crate::memguard::rss_bytes(),
+            crate::memguard::limit_bytes(),
+            crate::memguard::level(),
+            crate::memguard::soft_pct(),
+        )
+    }
+
+    #[inline]
+    fn set_over_cap(&self, all_used: u64, eff_budget: u64) {
+        // Only bypass fills for production-sized budgets (≥ 1 MiB) so tiny
+        // test budgets like `1` or `4_096` still exercise the fill path.
+        let over = eff_budget >= (1 << 20) && all_used > eff_budget;
+        self.cache_over_cap.store(over, Ordering::Relaxed);
+    }
+
+    fn refresh_cache_over_cap(&self) {
+        let budget = self.cache_budget.load(Ordering::Relaxed);
+        if budget == 0 {
+            self.cache_over_cap.store(false, Ordering::Relaxed);
+            return;
+        }
+        let used = self.cache_used();
+        let all = self.cache_slot.report(used);
+        let eff = self.effective_cache_budget(all);
+        self.set_over_cap(all, eff);
+    }
+
+    /// Whether this store's cache exceeds its current effective budget (taking
+    /// `memguard` pressure into account) and should be trimmed.
+    pub fn cache_needs_trim(&self) -> bool {
+        let budget = self.cache_budget.load(Ordering::Relaxed);
+        if budget == 0 || self.check_poison().is_err() {
+            self.cache_over_cap.store(false, Ordering::Relaxed);
+            return false;
+        }
+        let used = self.cache_used();
+        let all = self.cache_slot.report(used);
+        let eff = self.effective_cache_budget(all);
+        self.set_over_cap(all, eff);
+        used > 0 && all > eff
     }
 
     /// Phase 5: every cached keyspace holds every row (each table loaded whole
@@ -2264,6 +2434,57 @@ impl HeedStore {
         }
     }
 
+    /// Resolve `pid -> queue_id` for a batch of partitions and pre-load their
+    /// rows (plus `Counter::RetainedBytes` when `with_counters` is true) into
+    /// the Phase 5 cache in one short LMDB read transaction (`WarmTxn`).
+    pub fn resolve_qids_and_warm(
+        &self,
+        items: &[(crate::rsm::effect::Pid, bool)],
+    ) -> Result<Vec<(crate::rsm::effect::Pid, Option<u64>)>> {
+        use super::keys::{self, Counter};
+        use super::rows;
+        use super::typed::TypedReads;
+        use crate::rsm::qlog::set::QLogSet;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.cache_whole() || self.ram(Keyspace::Partitions).is_none() {
+            return self.read(|r| {
+                let mut out = Vec::with_capacity(items.len());
+                for &(pid, _) in items {
+                    let qid = r
+                        .partition(pid)?
+                        .map(|p| QLogSet::queue_id_of(&p.tenant, &p.queue));
+                    out.push((pid, qid));
+                }
+                Ok(out)
+            });
+        }
+        self.check_poison()?;
+        let mut wt = WarmTxn::new(self);
+        let mut out = Vec::with_capacity(items.len());
+        for &(pid, with_counters) in items {
+            let pk = keys::pid_key(pid);
+            let qid = match wt.load_into(Keyspace::Partitions, &pk)? {
+                Some(v) => {
+                    let (tenant, queue) =
+                        rows::partition_tenant_queue(&v).map_err(|e| StoreError::Corrupt {
+                            keyspace: Keyspace::Partitions.name(),
+                            detail: format!("partition row for pid {pid}: {e}"),
+                        })?;
+                    Some(QLogSet::queue_id_of(tenant, queue))
+                }
+                None => None,
+            };
+            if with_counters && qid.is_some() {
+                let ck = keys::counter_partition_key(pid, Counter::RetainedBytes);
+                let _ = wt.load_into(Keyspace::Counters, &ck);
+            }
+            out.push((pid, qid));
+        }
+        Ok(out)
+    }
+
     /// A read of `key` that never leaves RAM: `Some(row or none)` when RAM
     /// can answer, `None` when only LMDB can (a cached keyspace's miss). The
     /// logical bytes.
@@ -2282,41 +2503,45 @@ impl HeedStore {
 
     /// The cache's budget now (0: none) and what its rows hold, estimated.
     pub fn cache_usage(&self) -> (u64, u64) {
-        let ev = self.evictor.lock().unwrap_or_else(PoisonError::into_inner);
-        (
-            self.cache_budget.load(Ordering::Relaxed),
-            self.cache_used(&ev.avg_val),
-        )
+        (self.cache_budget.load(Ordering::Relaxed), self.cache_used())
     }
 
     /// Change the cache's budget (0: none). The next [`HeedStore::trim_cache`]
     /// applies it.
     pub fn set_cache_budget(&self, bytes: u64) {
         self.cache_budget.store(bytes, Ordering::Relaxed);
+        if bytes == 0 {
+            self.cache_over_cap.store(false, Ordering::Relaxed);
+        }
     }
 
-    /// Bring the cached keyspaces back under their budget, down to 90% of it
-    /// so the next point does not sweep again: a stripe (or a run of a tree)
-    /// of each cached table in turn, dropping the rows LMDB holds as they are,
-    /// until enough is gone or every table was swept once. The budget is the
-    /// process's: with several stores open, each trims in proportion to what
-    /// it holds. Returns what went.
+    /// Bring the cached keyspaces back under their effective budget (which
+    /// shrinks under `memguard` pressure), down to 90% of it so the next point
+    /// does not sweep again: a stripe (or a run of a tree) of each cached table
+    /// in turn, dropping the rows LMDB holds as they are, until enough is gone
+    /// or every table was swept once. The budget is the process's: with several
+    /// stores open, each trims in proportion to what it holds. Returns what
+    /// went.
     pub fn trim_cache(&self) -> Evicted {
         let mut total = Evicted::default();
-        let budget = self.cache_budget.load(Ordering::Relaxed);
-        if budget == 0 || self.check_poison().is_err() {
+        let raw_budget = self.cache_budget.load(Ordering::Relaxed);
+        if raw_budget == 0 || self.check_poison().is_err() {
+            self.cache_over_cap.store(false, Ordering::Relaxed);
             return total;
         }
         let mut guard = self.evictor.lock().unwrap_or_else(PoisonError::into_inner);
         let ev = &mut *guard;
-        let used = self.cache_used(&ev.avg_val);
+        let used = self.cache_used();
         let all = self.cache_slot.report(used);
+        let budget = self.effective_cache_budget(all);
         if all <= budget || used == 0 {
+            self.set_over_cap(all, budget);
             return total;
         }
         // This store's share of the budget, as its share of what is held.
         let share = (u128::from(used) * u128::from(budget) / u128::from(all)) as u64;
-        let want = used.saturating_sub(share / 10 * 9);
+        let target_keep = share / 10 * 9;
+        let mut want = used.saturating_sub(target_keep);
         let slots: Vec<usize> = Keyspace::ALL
             .iter()
             .filter(|ks| self.is_partial(**ks))
@@ -2326,7 +2551,16 @@ impl HeedStore {
             return total;
         }
         let mut lapped = vec![false; slots.len()];
-        while total.bytes + total.rows * ROW_OVERHEAD < want && lapped.iter().any(|l| !l) {
+        while lapped.iter().any(|l| !l) {
+            if total.bytes + total.rows * ROW_OVERHEAD >= want {
+                // `avg_val` may have been refined upward during the sweep; only
+                // stop once estimated usage is genuinely at or below target.
+                let now_used = self.cache_used();
+                if now_used <= target_keep {
+                    break;
+                }
+                want = total.bytes + total.rows * ROW_OVERHEAD + (now_used - target_keep);
+            }
             let i = ev.next % slots.len();
             ev.next = ev.next.wrapping_add(1);
             if lapped[i] {
@@ -2343,7 +2577,7 @@ impl HeedStore {
             // One stripe, or one run of a tree: the tables take turns.
             t.evict(&mut ev.pos[slot], 1, &mut one);
             if let Some(avg) = one.bytes.checked_div(one.rows) {
-                ev.avg_val[slot] = (ev.avg_val[slot] * 3 + avg.max(1)) / 4;
+                self.update_avg_val(slot, avg);
             }
             lapped[i] = one.lap;
             total.rows += one.rows;
@@ -2351,7 +2585,10 @@ impl HeedStore {
             total.walked += one.walked;
         }
         StoreMetrics::inc(&self.metrics.cache_evicted_rows, total.rows);
-        self.cache_slot.report(self.cache_used(&ev.avg_val));
+        let after = self.cache_used();
+        let all_after = self.cache_slot.report(after);
+        let eff_after = self.effective_cache_budget(all_after);
+        self.set_over_cap(all_after, eff_after);
         #[cfg(target_os = "linux")]
         if total.rows > 0 {
             self.enable_madv_random();
@@ -2544,6 +2781,13 @@ impl Store for HeedStore {
 
     fn warm_apply_pids(&self, items: &[(crate::rsm::effect::Pid, bool)]) {
         HeedStore::warm_apply_pids(self, items);
+    }
+
+    fn resolve_qids_and_warm(
+        &self,
+        items: &[(crate::rsm::effect::Pid, bool)],
+    ) -> Result<Vec<(crate::rsm::effect::Pid, Option<u64>)>> {
+        HeedStore::resolve_qids_and_warm(self, items)
     }
 }
 

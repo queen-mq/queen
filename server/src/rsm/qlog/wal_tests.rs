@@ -1806,6 +1806,7 @@ async fn read_range_case(elide: bool) {
             } else {
                 ElideGate::never()
             },
+            warm: crate::rsm::replicator::local::QlogWarm::none(),
         };
         let mut items: Vec<GroupItem> = entries
             .iter()
@@ -1872,6 +1873,7 @@ async fn read_range_case(elide: bool) {
             poison: Arc::new(std::sync::Mutex::new(None)),
             cache_cap: 64 << 20,
             cluster_version: None,
+            warm: crate::rsm::replicator::local::QlogWarm::none(),
         })
     };
     let check = |got: &[REntry], upto: u64| {
@@ -1922,6 +1924,7 @@ async fn read_range_case(elide: bool) {
             poison: Arc::new(std::sync::Mutex::new(None)),
             cache_cap: 64 << 20,
             cluster_version: None,
+            warm: crate::rsm::replicator::local::QlogWarm::none(),
         })
         .expect("open the log store");
         assert_eq!(opened.recovered, n);
@@ -2007,6 +2010,7 @@ fn a_queues_delete_that_raft_cuts_leaves_its_partitions_routes() {
         lookup: Arc::new(|_| Ok(None)),
         layout: EntryLayout::Stub,
         elide: ElideGate::never(),
+        warm: crate::rsm::replicator::local::QlogWarm::none(),
     };
     let item = |seq: u64, e: &Entry| GroupItem {
         seq,
@@ -2181,5 +2185,135 @@ async fn a_replicator_refuses_a_queue_log_cut_inside_applied_records() {
             e.to_string().contains("acknowledged records are missing"),
             "{e}"
         ),
+    }
+}
+
+/// On a restarted follower with a partial RAM cache, `QlogWrite::write_group_nosync`
+/// resolves every cold `pid -> queue_id` in parallel via `QlogWarm` and warms
+/// both `Keyspace::Partitions` and `Counter::RetainedBytes` in RAM — never
+/// falling back to serial one-by-one `lookup` calls.
+#[test]
+fn qlog_write_prewarms_cold_partition_routes_and_cache_in_parallel() {
+    use crate::rsm::replicator::local::{ElideGate, GroupBody, GroupItem, QlogWarm, QlogWrite};
+    use crate::rsm::store::{keys, rows, HeedStore, Keyspace, Store, StoreOpts, Writes};
+
+    let td = TmpDir::new("qlog-prewarm");
+    let store = Arc::new(
+        HeedStore::open(
+            &td.path().join("store"),
+            &StoreOpts {
+                map_bytes: Some(64 << 20),
+                cache_bytes: 1,
+                ..Default::default()
+            },
+        )
+        .expect("open partial-cache store"),
+    );
+    let n = 16u64;
+    {
+        let mut w = store.write().expect("write");
+        for pid in 1..=n {
+            let queue = if pid % 2 == 0 { QA } else { QB };
+            let row = rows::PartitionRow {
+                uuid: [pid as u8; 16],
+                tenant: TENANT.to_string(),
+                queue: queue.to_string(),
+                partition: format!("p{pid}"),
+                last_offset: -1,
+                log_start: 0,
+                txns_start: 0,
+                last_write_at_us: BASE_US,
+                oldest_live_at_us: None,
+                created_at_us: BASE_US,
+                last_created_at_us: BASE_US,
+                rows_start: 0,
+                unrowed_bytes: 0,
+            };
+            w.put_raw(
+                Keyspace::Partitions,
+                &keys::pid_key(pid),
+                &rows::partition_encode(&row),
+            )
+            .expect("put partition");
+            w.put_raw(
+                Keyspace::Counters,
+                &keys::counter_partition_key(pid, keys::Counter::RetainedBytes),
+                &0i64.to_le_bytes(),
+            )
+            .expect("put counter");
+        }
+        w.durable_commit().expect("durable commit");
+    }
+    while store.trim_cache().rows > 0 {}
+    assert!(!store.cache_whole(), "store must be in partial-cache mode");
+    for pid in 1..=n {
+        assert!(
+            !store.is_cached(Keyspace::Partitions, &keys::pid_key(pid)),
+            "partition {pid} starts cold"
+        );
+        assert!(
+            !store.is_cached(
+                Keyspace::Counters,
+                &keys::counter_partition_key(pid, keys::Counter::RetainedBytes)
+            ),
+            "counter {pid} starts cold"
+        );
+    }
+    // Give the cache room to retain the rows that `prewarm_qids` loads.
+    store.set_cache_budget(64 << 20);
+
+    let mut set = QLogSet::new(td.path().join("qlog"), QLogOptions::testing(1 << 20));
+    set.reopen_all().unwrap();
+    let mut w = QlogWrite {
+        set,
+        pid_qid: HashMap::new(),
+        // Panic if the serial fallback is ever touched for our cold pids.
+        lookup: Arc::new(|pid| panic!("serial lookup must not run for pre-warmed pid {pid}")),
+        layout: EntryLayout::Stub,
+        elide: ElideGate::never(),
+        warm: QlogWarm::from_store(store.clone(), 4),
+    };
+    let mut g = Gen::new();
+    for pid in 1..=n {
+        g.last.insert(pid, -1);
+    }
+    let mut items: Vec<GroupItem> = (1..=n)
+        .map(|pid| {
+            let mut e = g.begin();
+            g.push(&mut e, pid, 1);
+            GroupItem {
+                seq: pid,
+                term: 1,
+                body: GroupBody::Entry {
+                    entry: Arc::new(e),
+                    pre: Vec::new(),
+                    z: None,
+                    pf: None,
+                },
+            }
+        })
+        .collect();
+
+    w.write_group(&mut items).expect("write group");
+
+    assert_eq!(w.pid_qid.len(), n as usize);
+    for pid in 1..=n {
+        let queue = if pid % 2 == 0 { QA } else { QB };
+        assert_eq!(
+            w.pid_qid.get(&pid).copied(),
+            Some(QLogSet::queue_id_of(TENANT, queue)),
+            "resolved qid for pid {pid}"
+        );
+        assert!(
+            store.is_cached(Keyspace::Partitions, &keys::pid_key(pid)),
+            "partition {pid} warmed in Phase 5 cache"
+        );
+        assert!(
+            store.is_cached(
+                Keyspace::Counters,
+                &keys::counter_partition_key(pid, keys::Counter::RetainedBytes)
+            ),
+            "RetainedBytes counter {pid} warmed in Phase 5 cache"
+        );
     }
 }

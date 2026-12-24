@@ -249,12 +249,12 @@ pub(crate) struct Handed {
     at: Instant,
 }
 
-/// Where the feeder task and [`QueenSm::apply`] meet: one hand-over at a time,
-/// strictly in index order, under one async lock.
-struct FeedState {
-    /// The apply thread's sender — its only one: when the state machine goes,
-    /// the apply thread ends.
-    tx: SyncSender<Committed>,
+/// Where the feeder task and [`QueenSm::apply`] share the queue of already
+/// handed-over entries. Held only for quick in-memory updates — NEVER across
+/// `.await` — so [`Feeder::claim`] on entries the feeder already handed over
+/// completes immediately even while the feeder task is waiting in
+/// `wait_written` on a later entry.
+struct HandedQueue {
     /// The openraft index of the next entry to hand over.
     next: u64,
     /// Entries handed over whose apply [`QueenSm::apply`] has not collected
@@ -265,8 +265,16 @@ struct FeedState {
 }
 
 /// Hands committed entries to the apply thread. See the module header.
+///
+/// Lock ordering: [`Self::tx`] is always acquired before [`Self::handed`], and
+/// [`Self::tx`] is NEVER held across [`LogStore::wait_written`].
 pub(crate) struct Feeder {
-    state: tokio::sync::Mutex<FeedState>,
+    /// The apply thread's sender — its only one: when the state machine goes,
+    /// the apply thread ends. Serializes hand-overs in strict index order after
+    /// `wait_written` has returned.
+    tx: tokio::sync::Mutex<SyncSender<Committed>>,
+    /// Short-lived synchronous lock protecting the next index and handed queue.
+    handed: Mutex<HandedQueue>,
     host: Arc<dyn FeedHost>,
     log: LogStore,
     members: Arc<Memberships>,
@@ -284,8 +292,8 @@ impl Feeder {
         members: Arc<Memberships>,
     ) -> Feeder {
         Feeder {
-            state: tokio::sync::Mutex::new(FeedState {
-                tx,
+            tx: tokio::sync::Mutex::new(tx),
+            handed: Mutex::new(HandedQueue {
                 next,
                 handed: VecDeque::new(),
                 failed: None,
@@ -302,49 +310,109 @@ impl Feeder {
     /// or an error ends the step: [`QueenSm::apply`] hands that entry over
     /// itself when openraft gives it, and meets the same error.
     async fn feed_upto(&self, upto: u64) -> io::Result<()> {
-        let mut st = self.state.lock().await;
-        while st.failed.is_none() && st.next <= upto {
-            let end = upto
-                .saturating_add(1)
-                .min(st.next.saturating_add(FEED_CHUNK));
-            let entries = self.log.cached_range(st.next, end);
+        loop {
+            let start = {
+                let q = self.handed.lock().expect("handed");
+                if q.failed.is_some() || q.next > upto {
+                    return Ok(());
+                }
+                q.next
+            };
+            let end = upto.saturating_add(1).min(start.saturating_add(FEED_CHUNK));
+            let entries = self.log.cached_range(start, end);
             if entries.is_empty() {
                 return Ok(());
             }
             for e in &entries {
-                if e.log_id.index != st.next {
-                    return Ok(());
+                let i = e.log_id.index;
+                {
+                    let q = self.handed.lock().expect("handed");
+                    if q.failed.is_some() {
+                        return Ok(());
+                    }
+                    if i < q.next {
+                        continue;
+                    }
+                    if i != q.next {
+                        return Ok(());
+                    }
                 }
-                self.hand_over(&mut st, e).await?;
-                self.ahead
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                AHEAD_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Wait for this node's own queue-log write WITHOUT holding
+                // `self.tx` or `self.handed`, so `claim` can drain already
+                // handed-over entries (and `QueenSm::apply` can evict the log
+                // cache) even while `queen-raft-log` is slow on entry `i`.
+                let waited = self.wait_entry_written(i).await?;
+                let tx = self.tx.lock().await;
+                let handed_now = {
+                    let q = self.handed.lock().expect("handed");
+                    if q.failed.is_some() {
+                        return Ok(());
+                    }
+                    if i < q.next {
+                        false
+                    } else if i != q.next {
+                        return Ok(());
+                    } else {
+                        true
+                    }
+                };
+                if handed_now {
+                    self.hand_over_locked(&tx, e, waited).await?;
+                    drop(tx);
+                    self.ahead
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    AHEAD_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
-        Ok(())
     }
 
-    /// Hand `e` — the entry at `st.next` — to the apply thread: after this
-    /// node's own queue-log write of it (see `log_store::Written`), with its
-    /// waiter registered first. An entry the store already holds (it reopened
-    /// past it) is not sent: the apply thread would skip it without a word.
-    async fn hand_over(&self, st: &mut FeedState, e: &REntry) -> io::Result<()> {
-        let i = e.log_id.index;
-        debug_assert_eq!(i, st.next);
-        let index = rsm_index(i);
-        if index <= self.host.applied_index() {
-            st.next = i + 1;
-            return Ok(());
+    /// Wait until this node's queue logs hold `i`, returning `(t_commit, t_written)`
+    /// when a wait was needed (or `None` when the store already holds `i`).
+    async fn wait_entry_written(&self, i: u64) -> io::Result<Option<(Instant, Instant)>> {
+        if rsm_index(i) <= self.host.applied_index() {
+            return Ok(None);
         }
         let t_commit = Instant::now();
+        // Never ahead of this node's own queue logs.
+        self.log.wait_written(i).await?;
+        let t_written = Instant::now();
+        Ok(Some((t_commit, t_written)))
+    }
+
+    /// Hand `e` — the entry at `q.next` — to the apply thread while holding
+    /// `tx` (never holding `self.handed` across `.await`). An entry the store
+    /// already holds (it reopened past it) is not sent: the apply thread would
+    /// skip it without a word.
+    async fn hand_over_locked(
+        &self,
+        tx: &SyncSender<Committed>,
+        e: &REntry,
+        waited: Option<(Instant, Instant)>,
+    ) -> io::Result<()> {
+        let i = e.log_id.index;
+        let index = rsm_index(i);
+        if index <= self.host.applied_index() {
+            let mut q = self.handed.lock().expect("handed");
+            debug_assert_eq!(i, q.next);
+            q.next = i + 1;
+            return Ok(());
+        }
+        let (t_commit, t_written) = match waited {
+            Some(ts) => ts,
+            None => {
+                // Should only happen if `applied_index` check raced (it never
+                // moves backwards), but keep the contract airtight.
+                let t_c = Instant::now();
+                self.log.wait_written(i).await?;
+                (t_c, Instant::now())
+            }
+        };
         if let EntryPayload::Normal(app) = &e.payload {
             if let Some(p) = app.proposed_at() {
                 STAGES.add(0, t_commit.duration_since(p));
             }
         }
-        // Never ahead of this node's own queue logs.
-        self.log.wait_written(i).await?;
-        let t_written = Instant::now();
         STAGES.add(1, t_written.duration_since(t_commit));
         let entry: Arc<Entry> = match &e.payload {
             // Set by the log writer right after its write: shared, no decode.
@@ -357,56 +425,93 @@ impl Feeder {
             }
         };
         STAGES.add(2, t_written.elapsed());
-        let (tx, rx) = oneshot::channel();
-        self.host.register(index, tx);
+        let (wtx, rx) = oneshot::channel();
+        self.host.register(index, wtx);
         let c = Committed {
             index,
             term: term_of(&e.log_id),
             entry,
         };
-        if let Err(err) = send(&st.tx, c).await {
+        if let Err(err) = send(tx, c).await {
             self.host.unregister(index);
-            st.failed = Some(err.to_string());
+            self.handed.lock().expect("handed").failed = Some(err.to_string());
             return Err(err);
         }
-        st.handed.push_back(Handed {
+        let mut q = self.handed.lock().expect("handed");
+        debug_assert_eq!(i, q.next);
+        q.handed.push_back(Handed {
             index,
             applied: rx,
             at: Instant::now(),
         });
-        st.next = i + 1;
+        q.next = i + 1;
         Ok(())
+    }
+
+    /// Pop the [`Handed`] entry for RSM `index` from `q`, dropping any older
+    /// uncollected entry with a warning.
+    fn pop_handed(q: &mut HandedQueue, index: u64) -> Option<Handed> {
+        // Every handed entry is collected in order; one below `index` would
+        // mean openraft skipped an entry, which it never does.
+        while q.handed.front().is_some_and(|h| h.index < index) {
+            let h = q.handed.pop_front().expect("front");
+            tracing::warn!(target: "rsm", index = h.index, "raft apply: a handed entry was never collected");
+        }
+        match q.handed.front() {
+            Some(h) if h.index == index => q.handed.pop_front(),
+            _ => None,
+        }
     }
 
     /// For [`QueenSm::apply`]: make sure `e` is handed over (in order), and
     /// take what tells when it is applied — `None` when the store already
     /// held it.
     async fn claim(&self, e: &REntry) -> io::Result<Option<Handed>> {
-        let mut st = self.state.lock().await;
         let i = e.log_id.index;
-        if i >= st.next {
-            if let Some(why) = &st.failed {
+        let index = rsm_index(i);
+        // Fast path: already handed over by the feeder task. No async lock, so
+        // this never blocks behind a slow `wait_written` or channel send on a
+        // later entry.
+        {
+            let mut q = self.handed.lock().expect("handed");
+            if i < q.next {
+                return Ok(Self::pop_handed(&mut q, index));
+            }
+            if let Some(why) = &q.failed {
                 return Err(io::Error::other(why.clone()));
             }
-            if i != st.next {
+            if i != q.next {
                 return Err(io::Error::other(format!(
                     "openraft applies entry {i}, but the next entry for the apply thread is {}",
-                    st.next
+                    q.next
                 )));
             }
-            self.hand_over(&mut st, e).await?;
         }
-        let index = rsm_index(i);
-        // Every handed entry is collected in order; one below `index` would
-        // mean openraft skipped an entry, which it never does.
-        while st.handed.front().is_some_and(|h| h.index < index) {
-            let h = st.handed.pop_front().expect("front");
-            tracing::warn!(target: "rsm", index = h.index, "raft apply: a handed entry was never collected");
+        // Slow path: `i == q.next`, not yet handed over. Wait for the queue-log
+        // write without holding `self.tx`, then serialize the hand-over.
+        let waited = self.wait_entry_written(i).await?;
+        let tx = self.tx.lock().await;
+        let need_handover = {
+            let mut q = self.handed.lock().expect("handed");
+            if i < q.next {
+                return Ok(Self::pop_handed(&mut q, index));
+            }
+            if let Some(why) = &q.failed {
+                return Err(io::Error::other(why.clone()));
+            }
+            if i != q.next {
+                return Err(io::Error::other(format!(
+                    "openraft applies entry {i}, but the next entry for the apply thread is {}",
+                    q.next
+                )));
+            }
+            true
+        };
+        if need_handover {
+            self.hand_over_locked(&tx, e, waited).await?;
         }
-        Ok(match st.handed.front() {
-            Some(h) if h.index == index => st.handed.pop_front(),
-            _ => None,
-        })
+        let mut q = self.handed.lock().expect("handed");
+        Ok(Self::pop_handed(&mut q, index))
     }
 }
 
@@ -450,15 +555,17 @@ async fn run_feeder(feeder: Weak<Feeder>, mut committed: watch::Receiver<(u64, u
 }
 
 /// Collect every entry at the front of `waiting` already applied, answering
-/// its responder.
+/// its responder. Returns `(answered_count, highest_openraft_index_answered)`.
 fn answer_applied(
-    waiting: &mut VecDeque<(Option<ApplyResponder<TypeConfig>>, Option<Handed>)>,
-) -> io::Result<()> {
-    while let Some((_, handed)) = waiting.front_mut() {
+    waiting: &mut VecDeque<(u64, Option<ApplyResponder<TypeConfig>>, Option<Handed>)>,
+) -> io::Result<(usize, Option<u64>)> {
+    let mut answered = 0usize;
+    let mut done: Option<u64> = None;
+    while let Some((_, _, handed)) = waiting.front_mut() {
         if let Some(h) = handed {
             match h.applied.try_recv() {
                 Ok(_) => STAGES.add(3, h.at.elapsed()),
-                Err(oneshot::error::TryRecvError::Empty) => return Ok(()),
+                Err(oneshot::error::TryRecvError::Empty) => return Ok((answered, done)),
                 Err(oneshot::error::TryRecvError::Closed) => {
                     return Err(io::Error::other(
                         "the apply thread stopped before applying an entry",
@@ -466,12 +573,14 @@ fn answer_applied(
                 }
             }
         }
-        let (responder, _) = waiting.pop_front().expect("front");
+        let (idx, responder, _) = waiting.pop_front().expect("front");
         if let Some(r) = responder {
             r.send(());
         }
+        answered += 1;
+        done = Some(idx);
     }
-    Ok(())
+    Ok((answered, done))
 }
 
 /// openraft's [`RaftStateMachine`] over the apply thread.
@@ -559,16 +668,36 @@ impl<S: Store + 'static> RaftStateMachine<TypeConfig> for QueenSm<S> {
     where
         Strm: Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>> + Unpin + OptionalSend,
     {
-        let mut waiting: VecDeque<(Option<ApplyResponder<TypeConfig>>, Option<Handed>)> =
+        // Evict applied entries from the log's in-memory cache periodically
+        // during large streams too, not only once the whole stream finishes:
+        // otherwise a multi-thousand-entry apply stream retains every entry in
+        // `LogStore::mem.cache` until its last entry lands.
+        const EVICT_EVERY: usize = 64;
+        let mut waiting: VecDeque<(u64, Option<ApplyResponder<TypeConfig>>, Option<Handed>)> =
             VecDeque::new();
         let mut last: Option<u64> = None;
+        let mut last_done: Option<u64> = None;
+        let mut evicted_upto: Option<u64> = None;
+        let mut answered_since_evict: usize = 0;
         while let Some((entry, responder)) = entries.try_next().await? {
+            let idx = entry.log_id.index;
             let handed = self.feeder.claim(&entry).await?;
-            waiting.push_back((responder, handed));
-            last = Some(entry.log_id.index);
-            answer_applied(&mut waiting)?;
+            waiting.push_back((idx, responder, handed));
+            last = Some(idx);
+            let (n, done) = answer_applied(&mut waiting)?;
+            answered_since_evict += n;
+            if let Some(d) = done {
+                last_done = Some(d);
+            }
+            if answered_since_evict >= EVICT_EVERY {
+                if let Some(d) = last_done {
+                    self.log.evict(d, self.shared.replicated());
+                    evicted_upto = Some(d);
+                    answered_since_evict = 0;
+                }
+            }
         }
-        for (responder, handed) in waiting {
+        for (idx, responder, handed) in waiting {
             if let Some(h) = handed {
                 h.applied.await.map_err(|_| {
                     io::Error::other("the apply thread stopped before applying an entry")
@@ -578,11 +707,19 @@ impl<S: Store + 'static> RaftStateMachine<TypeConfig> for QueenSm<S> {
             if let Some(r) = responder {
                 r.send(());
             }
+            answered_since_evict += 1;
+            if answered_since_evict >= EVICT_EVERY {
+                self.log.evict(idx, self.shared.replicated());
+                evicted_upto = Some(idx);
+                answered_since_evict = 0;
+            }
         }
         // Applied here, so no longer needed in memory once every live follower
         // has it too.
         if let Some(l) = last {
-            self.log.evict(l, self.shared.replicated());
+            if evicted_upto.is_none_or(|e| e < l) {
+                self.log.evict(l, self.shared.replicated());
+            }
         }
         Ok(())
     }
@@ -787,6 +924,7 @@ mod tests {
             poison: Arc::new(Mutex::new(None)),
             cache_cap: 1 << 30,
             cluster_version: None,
+            warm: super::super::super::local::QlogWarm::none(),
         })
         .expect("open the log");
         // Detached: the writer exits once every clone of the store is gone.
@@ -1019,6 +1157,153 @@ mod tests {
         l.save_committed(Some(log_id(2, 7))).await.unwrap();
         assert_eq!(*rx.borrow(), (8, 2));
         drop((l, log));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_does_not_block_while_feeder_waits_for_a_later_write() {
+        use std::sync::{Condvar, Mutex as StdMutex};
+
+        use super::super::types::AppEntry;
+        use crate::rsm::effect::Effect;
+        use crate::rsm::entry::Entry;
+
+        let dir = scratch("claim-no-starve");
+        // Gate `queen-raft-log`'s lookup on pid 999 so entry 5 stays in the
+        // log cache while `wait_written(5)` blocks.
+        let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let gate_lookup = gate.clone();
+        let opened = LogStore::open(OpenCfg {
+            qlog_root: dir.join("qlog"),
+            qopts: QLogOptions::testing(1 << 20),
+            state_dir: dir.join("raft"),
+            lookup: Arc::new(move |pid| {
+                if pid == 999 {
+                    let (lock, cv) = &*gate_lookup;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true; // entered lookup
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                    return Ok(Some(42));
+                }
+                Ok(None)
+            }),
+            durable_index: 0,
+            applied: None,
+            qlog_durable_index: 0,
+            qlog_tail: Box::new(|_| Ok(None)),
+            poison: Arc::new(Mutex::new(None)),
+            cache_cap: 1 << 30,
+            cluster_version: None,
+            warm: super::super::super::local::QlogWarm::none(),
+        })
+        .expect("open the log");
+        let writer = opened.writer;
+        let log = opened.store;
+
+        let host = Arc::new(Host::default());
+        let (f, rx) = feeder(&dir, &log, 0, host.clone(), 64);
+        let task = tokio::spawn(run_feeder(Arc::downgrade(&f), log.subscribe_committed()));
+
+        // 1. Append and commit entries 0..5 so the feeder hands them all over.
+        let first = blanks(1, 0, 5);
+        append(&log, first.clone()).await;
+        log.clone()
+            .save_committed(Some(log_id(1, 4)))
+            .await
+            .expect("save committed 4");
+        for want in 1..=5u64 {
+            let c = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("feeder hands over 0..5");
+            assert_eq!(c.index, want);
+            apply_one(&host, &c);
+        }
+
+        // 2. Append entry 5 (referencing pid 999), which enters `mem.cache`
+        //    immediately while `queen-raft-log` blocks inside `lookup(999)`.
+        let mut blocked = Entry::noop();
+        blocked
+            .add_command(
+                [1u8; 16],
+                crate::rsm::entry::Outcome::Empty,
+                vec![Effect::PartitionDelete { pid: 999 }],
+            )
+            .expect("add command");
+        let e5 = REntry {
+            log_id: log_id(1, 5),
+            payload: EntryPayload::Normal(AppEntry::proposed(Arc::new(blocked), Vec::new())),
+        };
+        let (tx5, rx5) = TypeConfig::oneshot();
+        log.clone()
+            .append(vec![e5.clone()], IOFlushed::signal(tx5))
+            .await
+            .expect("append e5");
+        // Wait until `queen-raft-log` is actually blocked on lookup(999).
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                let (s, res) = cv.wait_timeout(st, Duration::from_secs(5)).unwrap();
+                st = s;
+                assert!(!res.timed_out(), "log writer never reached lookup(999)");
+            }
+        }
+        // Commit entry 5: `run_feeder` wakes and parks in `wait_written(5)`.
+        log.clone()
+            .save_committed(Some(log_id(1, 5)))
+            .await
+            .expect("save committed 5");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 3. While `run_feeder` is blocked in `wait_written(5)`, `claim` on
+        //    already-handed entries 0..5 must complete immediately (previously
+        //    deadlocked on `Feeder::state` until entry 5 finished writing).
+        for e in &first {
+            let h = tokio::time::timeout(Duration::from_millis(500), f.claim(e))
+                .await
+                .expect("claim must not block behind feeder wait_written")
+                .expect("claim ok")
+                .expect("handed");
+            assert_eq!(h.index, rsm_index(e.log_id.index));
+            within("apply", h.applied).await.expect("applied");
+        }
+
+        // 4. Release the gate: entry 5 writes, feeder hands it over, claim succeeds.
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        within("flush e5", rx5)
+            .await
+            .expect("flush5")
+            .expect("flushed5");
+        let c5 = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("entry 5 handed over");
+        assert_eq!(c5.index, 6);
+        host.applied.fetch_max(c5.index, Ordering::AcqRel);
+        if let Some(tx) = host.waiters.lock().unwrap().remove(&c5.index) {
+            let _ = tx.send(AppliedAt {
+                index: c5.index,
+                term: c5.term,
+            });
+        }
+        let h5 = within("claim e5", f.claim(&e5))
+            .await
+            .expect("claim e5")
+            .expect("handed e5");
+        within("apply e5", h5.applied).await.expect("applied e5");
+
+        task.abort();
+        let _ = within("feeder task", task).await;
+        drop(f);
+        log.close();
+        drop(log);
+        writer.join().expect("writer");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

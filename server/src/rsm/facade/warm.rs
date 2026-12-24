@@ -31,7 +31,7 @@ pub(crate) fn begin_shutdown() {
     SHUTTING_DOWN.store(true, Ordering::Release);
 }
 
-fn is_shutting_down() -> bool {
+pub(crate) fn is_shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::Acquire)
 }
 

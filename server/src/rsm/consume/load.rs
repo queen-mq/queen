@@ -1081,6 +1081,10 @@ fn over_queue(weak: &std::sync::Weak<Engine>, g: &Group, gen: u64, f: OnPids<'_>
         Ok(pids.is_empty() || f(&me, &pids)?)
     };
     let work = || loop {
+        if crate::rsm::facade::warm::is_shutting_down() {
+            *lock(&next) = None;
+            return;
+        }
         let more = match step() {
             Ok(more) => more,
             Err(e) => {

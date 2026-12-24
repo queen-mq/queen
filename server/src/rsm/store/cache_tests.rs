@@ -782,3 +782,118 @@ fn parse_proc_maps_skips_anonymous_vmas_and_finds_data_mdb() {
         None
     );
 }
+
+#[test]
+fn effective_cache_budget_shrinks_under_memory_pressure_and_keeps_full_budget_when_plenty() {
+    use super::heed_store::effective_cache_budget_for;
+    use crate::memguard::{LEVEL_HARD, LEVEL_OK, LEVEL_SOFT};
+
+    let gib = 1u64 << 30;
+    let limit = 80 * gib;
+    let budget = 24 * gib;
+
+    // Unlimited or guard off: configured budget unchanged.
+    assert_eq!(
+        effective_cache_budget_for(0, 10 * gib, 70 * gib, limit, LEVEL_HARD, 70),
+        0
+    );
+    assert_eq!(
+        effective_cache_budget_for(budget, 10 * gib, 70 * gib, 0, LEVEL_HARD, 70),
+        budget
+    );
+
+    // Follower or healthy leader: plenty of room below 65% target (52 GiB) -> full 24 GiB.
+    assert_eq!(
+        effective_cache_budget_for(budget, 5 * gib, 12 * gib, limit, LEVEL_OK, 70),
+        budget
+    );
+    assert_eq!(
+        effective_cache_budget_for(budget, 10 * gib, 25 * gib, limit, LEVEL_OK, 70),
+        budget
+    );
+
+    // Leader with 34 GiB non-cache (sh.pids + gs.parts + gs.cold/ready):
+    // target = 52 GiB -> room = 18 GiB -> cache shrinks smoothly to 18 GiB.
+    assert_eq!(
+        effective_cache_budget_for(budget, 20 * gib, 54 * gib, limit, LEVEL_OK, 70),
+        18 * gib
+    );
+
+    // Non-cache exceeds 52 GiB while still under soft (56 GiB): drops to 64 MiB floor.
+    assert_eq!(
+        effective_cache_budget_for(budget, 2 * gib, 55 * gib, limit, LEVEL_OK, 70),
+        64 << 20
+    );
+
+    // LEVEL_SOFT: capped at budget/4 (6 GiB) or remaining room, whichever is smaller.
+    assert_eq!(
+        effective_cache_budget_for(budget, 20 * gib, 56 * gib, limit, LEVEL_SOFT, 70),
+        6 * gib
+    );
+    assert_eq!(
+        effective_cache_budget_for(budget, 4 * gib, 56 * gib, limit, LEVEL_SOFT, 70),
+        1
+    );
+
+    // LEVEL_HARD: drops to 1 byte so every clean row is evicted immediately.
+    assert_eq!(
+        effective_cache_budget_for(budget, 24 * gib, 64 * gib, limit, LEVEL_HARD, 70),
+        1
+    );
+}
+
+#[test]
+fn effective_flush_step_preserves_small_step_and_caps_barriers_on_large_files() {
+    use super::heed_store::effective_flush_step;
+
+    let mib = 1u64 << 20;
+    let gib = 1u64 << 30;
+    let step = 8 * mib;
+
+    // 0 = disabled, small files (<= 2 GiB) keep exact 8 MiB step.
+    assert_eq!(effective_flush_step(0, 100 * gib), 0);
+    assert_eq!(effective_flush_step(step, 512 * mib), step);
+    assert_eq!(effective_flush_step(step, 2 * gib), step);
+
+    // 95 GiB data.mdb: capped at <= 256 steps instead of ~12,000 barriers.
+    let len = 95 * gib;
+    let eff = effective_flush_step(step, len);
+    assert!(eff > step, "large file must widen flush step: {eff}");
+    assert!(
+        len.div_ceil(eff) <= 256,
+        "barriers must be capped at 256, got {}",
+        len.div_ceil(eff)
+    );
+}
+
+#[test]
+fn cache_used_counts_dirty_overhead_and_updates_avg_val_before_first_eviction() {
+    let dir = tmp("cache-accounting");
+    let s = HeedStore::open(&dir, &opts(64 << 20)).expect("open");
+    {
+        let mut w = s.write().expect("write");
+        let big = vec![b'a'; 512];
+        for pid in 1..=600u64 {
+            let k = keys::cursors(pid, "fix");
+            w.put_raw(Keyspace::Cursors, &k, &big).expect("put");
+        }
+        let (_, used_dirty) = s.cache_usage();
+        // 600 rows * (~500 B value + 160 B row overhead + 80 B dirty overhead) > 300 KiB.
+        assert!(
+            used_dirty >= 300_000,
+            "cache_used must reflect real value length + row + dirty overhead before eviction, got {used_dirty}"
+        );
+        w.durable_commit().expect("durable");
+        let (_, used_clean) = s.cache_usage();
+        assert!(
+            used_clean < used_dirty,
+            "settling dirty rows must reduce pending dirty overhead ({used_clean} vs {used_dirty})"
+        );
+    }
+    s.set_cache_budget(1);
+    let ev = s.trim_cache();
+    assert_eq!(ev.rows, 600);
+    assert_eq!(s.cache_usage().1, 0);
+    s.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}

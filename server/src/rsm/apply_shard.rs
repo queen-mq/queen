@@ -1849,7 +1849,7 @@ impl PoolShared {
 /// time: the shard threads of sharded apply. `std` only — the scoped-pool
 /// pattern (a job's borrow is erased, and the scope does not end before the
 /// job has) — so a run pays two wake-ups, not two thread spawns.
-pub(super) struct Pool {
+pub(crate) struct Pool {
     shared: Arc<PoolShared>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -1859,7 +1859,7 @@ impl Pool {
         Self::named(workers, "queen-rsm-apply")
     }
 
-    pub(super) fn named(workers: usize, prefix: &str) -> std::io::Result<Pool> {
+    pub(crate) fn named(workers: usize, prefix: &str) -> std::io::Result<Pool> {
         let shared = Arc::new(PoolShared {
             slots: (0..workers)
                 .map(|_| Slot {
@@ -1890,14 +1890,14 @@ impl Pool {
         Ok(pool)
     }
 
-    pub(super) fn workers(&self) -> usize {
+    pub(crate) fn workers(&self) -> usize {
         self.shared.slots.len()
     }
 
     /// Run `jobs[i]` on worker `i` and `inline` on the calling thread, and
     /// return once every one of them has finished. A panic in a job is
     /// re-raised here, after all of them have finished.
-    pub(super) fn scope(
+    pub(crate) fn scope(
         &mut self,
         jobs: &mut [&mut (dyn FnMut() + Send)],
         inline: &mut dyn FnMut(),

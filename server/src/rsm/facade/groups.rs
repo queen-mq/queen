@@ -1303,6 +1303,11 @@ impl Rsm for GroupRouter {
         .await;
     }
 
+    async fn shutdown_storage(&self) {
+        futures_util::future::join_all(self.table().groups.iter().map(|g| g.shutdown_storage()))
+            .await;
+    }
+
     fn members(&self) -> Option<crate::rsm::replicator::ClusterMembers> {
         self.first_local().members()
     }

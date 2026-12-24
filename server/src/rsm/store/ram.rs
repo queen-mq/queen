@@ -872,10 +872,14 @@ pub(crate) struct Evicted {
 /// Rows a tree's eviction looks at under one hold of its lock.
 const EVICT_CHUNK: usize = 4096;
 
-/// What a cached row costs besides its value's bytes — its key, its slot or
-/// tree entry, the value's reference count — for the cache budget: an
-/// estimate, the same for every container.
-pub(crate) const ROW_OVERHEAD: u64 = 80;
+/// What a cached row costs besides its value's bytes — its key, its `Arc<[u8]>`
+/// header and allocator rounding, its slot/block (or `Slot::Many` heap `Vec`)
+/// and hash-map buckets — for the cache budget.
+pub(crate) const ROW_OVERHEAD: u64 = 160;
+
+/// Additional RAM per pending (dirty or in-flight checkpoint cut) key held in
+/// a stripe's [`DirtyMap`] hash table (`RamKey` + `Option<RamVal>` + load factor).
+pub(crate) const DIRTY_ENTRY_OVERHEAD: u64 = 80;
 
 impl TreeRows {
     fn pending(&self, key: &[u8]) -> bool {
@@ -2046,6 +2050,9 @@ impl DenseTable {
                     }
                 }
             }
+            if blocks.capacity() > (blocks.len() * 4).max(64) {
+                blocks.shrink_to(blocks.len() * 2);
+            }
         }
         let n = (ev.rows - before) as usize;
         *rows -= n;
@@ -2131,6 +2138,19 @@ impl DenseTable {
     fn dirty_len(&self) -> usize {
         let dense: usize = self.stripes.iter().map(|s| rd(&s.0).dirty.len()).sum();
         dense + rd(&self.overflow).dirty.len()
+    }
+
+    fn pending_len(&self) -> usize {
+        let dense: usize = self
+            .stripes
+            .iter()
+            .map(|s| {
+                let st = rd(&s.0);
+                st.dirty.len() + st.flying.as_ref().map_or(0, |m| m.len())
+            })
+            .sum();
+        let ov = rd(&self.overflow);
+        dense + ov.dirty.len() + ov.flying.as_ref().map_or(0, |m| m.len())
     }
 
     /// Where a LOWER bound falls among the dense keys (module header).
@@ -2411,7 +2431,7 @@ fn take_flying<T>(
     if n == 0 {
         return;
     }
-    let fresh = DirtyMap::with_capacity_and_hasher(n, FxBuild::default());
+    let fresh = DirtyMap::with_capacity_and_hasher(n.min(4096), FxBuild::default());
     let mut g = wr(lock);
     let (dirty, flying) = parts(&mut g);
     let taken = Arc::new(std::mem::replace(dirty, fresh));
@@ -2436,7 +2456,7 @@ fn take_one<T>(lock: &RwLock<T>, field: impl Fn(&mut T) -> &mut DirtyMap, out: &
     if n == 0 {
         return;
     }
-    let fresh = DirtyMap::with_capacity_and_hasher(n, FxBuild::default());
+    let fresh = DirtyMap::with_capacity_and_hasher(n.min(4096), FxBuild::default());
     let taken = std::mem::replace(field(&mut wr(lock)), fresh);
     if !taken.is_empty() {
         out.push(taken);
@@ -2955,6 +2975,9 @@ impl PrefixTable {
             groups.remove(&p[..]);
             self.index_set(p, s, false);
         }
+        if !emptied.is_empty() && groups.capacity() > (groups.len() * 4).max(64) {
+            groups.shrink_to(groups.len() * 2);
+        }
         *rows -= (ev.rows - before) as usize;
     }
 
@@ -3016,6 +3039,19 @@ impl PrefixTable {
     fn dirty_len(&self) -> usize {
         let d: usize = self.stripes.iter().map(|s| rd(&s.0).dirty.len()).sum();
         d + rd(&self.overflow).dirty.len()
+    }
+
+    fn pending_len(&self) -> usize {
+        let d: usize = self
+            .stripes
+            .iter()
+            .map(|s| {
+                let st = rd(&s.0);
+                st.dirty.len() + st.flying.as_ref().map_or(0, |m| m.len())
+            })
+            .sum();
+        let ov = rd(&self.overflow);
+        d + ov.dirty.len() + ov.flying.as_ref().map_or(0, |m| m.len())
     }
 
     /// Where a LOWER bound falls among the prefixes (the type header).
@@ -4009,6 +4045,18 @@ impl RamTable {
             RamTable::Tree(t) => rd(&t.rows).dirty.len(),
             RamTable::Dense(t) => t.dirty_len(),
             RamTable::Prefixed(t) => t.dirty_len(),
+        }
+    }
+
+    /// Keys dirty or in an in-flight checkpoint cut (`dirty` + `flying`).
+    pub(crate) fn pending_len(&self) -> usize {
+        match self {
+            RamTable::Tree(t) => {
+                let r = rd(&t.rows);
+                r.dirty.len() + r.flying.as_ref().map_or(0, |m| m.len())
+            }
+            RamTable::Dense(t) => t.pending_len(),
+            RamTable::Prefixed(t) => t.pending_len(),
         }
     }
 

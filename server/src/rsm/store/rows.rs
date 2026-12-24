@@ -420,6 +420,18 @@ pub fn partition_decode(b: &[u8]) -> Result<PartitionRow, CodecError> {
     .to_row())
 }
 
+/// Zero-allocation decode of `(tenant, queue)` from an encoded partition row,
+/// used by [`super::HeedStore::resolve_qids_and_warm`] on the follower log
+/// writer path.
+pub fn partition_tenant_queue(b: &[u8]) -> Result<(&str, &str), CodecError> {
+    let mut r = Reader::new(b);
+    let _v = partition_version(&mut r)?;
+    let _uuid = r.bytes16("uuid")?;
+    let tenant = str_ref(&mut r, "tenant")?;
+    let queue = str_ref(&mut r, "queue")?;
+    Ok((tenant, queue))
+}
+
 /// A length-prefixed string of a row, BORROWED from its bytes (the row codec's
 /// `str`, without the copy).
 fn str_ref<'a>(r: &mut Reader<'a>, f: &'static str) -> Result<&'a str, CodecError> {

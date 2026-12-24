@@ -504,6 +504,9 @@ pub(crate) struct OpenCfg {
     /// The committed cluster version, for the writer's
     /// [`super::super::local::ElideGate`]; `None` never elides.
     pub cluster_version: Option<std::sync::Arc<dyn Fn() -> u32 + Send + Sync>>,
+    /// Parallel cold-partition `pid -> queue_id` lookup and Phase 5 cache
+    /// pre-warmer for the writer's [`QlogWrite`].
+    pub warm: super::super::local::QlogWarm,
 }
 
 /// What [`LogStore::open`] recovered.
@@ -675,6 +678,7 @@ impl LogStore {
                     Some(v) => super::super::local::ElideGate::from_cluster(move || v()),
                     None => super::super::local::ElideGate::never(),
                 },
+                warm: cfg.warm,
             },
             state_dir: cfg.state_dir,
             poison: cfg.poison.clone(),
@@ -2093,6 +2097,7 @@ mod tests {
             poison: Arc::new(Mutex::new(None)),
             cache_cap: 1 << 30,
             cluster_version: None,
+            warm: crate::rsm::replicator::local::QlogWarm::none(),
         })
         .expect("open the log")
     }

@@ -610,6 +610,10 @@ async fn run_raft(cfg: config::Config) {
     // a long drain outlived the peers' hold on handing it back): hand off once
     // more before exiting.
     handoff_rsm.hand_off_leadership(HAND_OFF_WAIT).await;
+    // Explicitly stop Raft and join the apply thread so the final LMDB
+    // checkpoint lands durably BEFORE `rt.shutdown_timeout(5s)` tears down
+    // leftover background tasks (and even if another `Arc` clone is alive).
+    handoff_rsm.shutdown_storage().await;
     tracing::info!(target: "shutdown", "shutdown complete");
 }
 

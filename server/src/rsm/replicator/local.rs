@@ -324,6 +324,61 @@ struct SyncJob {
 /// store read), for the writer's `pid -> queue_id` map miss.
 pub(crate) type PartitionLookup = Arc<dyn Fn(u64) -> io::Result<Option<u64>> + Send + Sync>;
 
+/// Batch-resolve `(pid, warm_append_counters)` to `(pid, Option<queue_id>)`
+/// from the committed partition catalog while warming the Phase 5 cache.
+pub(crate) type PartitionBatchLookup =
+    Arc<dyn Fn(&[(u64, bool)]) -> io::Result<Vec<(u64, Option<u64>)>> + Send + Sync>;
+
+/// Parallel cold-partition `pid -> queue_id` resolver and Phase 5 cache
+/// pre-warmer for [`QlogWrite::write_group_nosync`].
+///
+/// On a restarted follower with a partial RAM cache, `QlogWrite::pid_qid` is
+/// empty; resolving cold `pid`s one at a time on `queen-raft-log` serializes
+/// disk I/O at QD=1. `QlogWarm` collects all missing `pid`s of a group, sorts
+/// them by `pid` for LMDB B-tree locality, and resolves + warms both
+/// `Keyspace::Partitions` and `Counter::RetainedBytes` across a lazy thread
+/// pool so both `queen-raft-log` and the subsequent apply run at high QD.
+pub(crate) struct QlogWarm {
+    batch_lookup: Option<PartitionBatchLookup>,
+    is_partial: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    threads: usize,
+    pool: Option<crate::rsm::apply::shard::Pool>,
+    pool_tried: bool,
+}
+
+impl QlogWarm {
+    /// Disabled (unit tests with synthetic `lookup` closures).
+    pub(crate) fn none() -> QlogWarm {
+        QlogWarm {
+            batch_lookup: None,
+            is_partial: None,
+            threads: 0,
+            pool: None,
+            pool_tried: false,
+        }
+    }
+
+    /// Backed by `store::resolve_qids_and_warm`, spawning up to `threads`
+    /// worker threads lazily only when `!store.cache_whole()`.
+    pub(crate) fn from_store<S: Store + 'static>(store: Arc<S>, threads: usize) -> QlogWarm {
+        let s_lookup = store.clone();
+        let batch_lookup: PartitionBatchLookup = Arc::new(move |items| {
+            s_lookup
+                .resolve_qids_and_warm(items)
+                .map_err(|e| io::Error::other(format!("qlog route: batch partition read: {e}")))
+        });
+        let is_partial: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || !store.cache_whole());
+        QlogWarm {
+            batch_lookup: Some(batch_lookup),
+            is_partial: Some(is_partial),
+            threads,
+            pool: None,
+            pool_tried: false,
+        }
+    }
+}
+
 /// The WRITE side of the queue logs, the only write-ahead log. For every entry
 /// of a group the writer writes each `Append`'s payload record AND the entry's
 /// payload-free entry record into every queue log the entry touches (or the
@@ -352,6 +407,8 @@ pub(crate) struct QlogWrite {
     /// message records in front of it hold
     /// ([`crate::rsm::qlog::record::REC_ENTRY_ELIDED`]).
     pub(crate) elide: ElideGate,
+    /// Parallel batch `pid -> queue_id` lookup and Phase 5 cache pre-warmer.
+    pub(crate) warm: QlogWarm,
 }
 
 /// When the log writer may write [`crate::rsm::qlog::record::REC_ENTRY_ELIDED`]
@@ -411,6 +468,164 @@ impl ElideGate {
 }
 
 impl QlogWrite {
+    /// Batch-resolve every cold `pid` referenced by `items` (missing from
+    /// `self.pid_qid` and not created earlier in this group) in parallel across
+    /// `queen-qlog-warm` threads, populating `self.pid_qid` AND warming both
+    /// `Keyspace::Partitions` and `Counter::RetainedBytes` in the Phase 5 RAM
+    /// cache before the serial routing loop runs.
+    fn prewarm_qids(&mut self, items: &[GroupItem]) -> io::Result<()> {
+        use crate::rsm::effect::Effect;
+        if self.warm.batch_lookup.is_none() {
+            return Ok(());
+        }
+        let mut created: Option<std::collections::HashSet<u64>> = None;
+        let mut missing: Vec<(u64, bool)> = Vec::new();
+        for it in items {
+            let effects: &[Effect] = match &it.body {
+                GroupBody::Entry { entry, .. } | GroupBody::Stored { entry, .. } => {
+                    entry.effects.as_slice()
+                }
+                GroupBody::Raw { .. } => &[],
+            };
+            for eff in effects {
+                match eff {
+                    Effect::PartitionCreate { pid, .. } => {
+                        created.get_or_insert_with(Default::default).insert(*pid);
+                    }
+                    Effect::ImportRows { rows } => {
+                        for (pid, _) in imported_partitions(rows) {
+                            created.get_or_insert_with(Default::default).insert(pid);
+                        }
+                    }
+                    Effect::Append { pid, .. } => {
+                        if !self.pid_qid.contains_key(pid)
+                            && !created.as_ref().is_some_and(|c| c.contains(pid))
+                        {
+                            missing.push((*pid, true));
+                        }
+                    }
+                    Effect::PartitionDelete { pid }
+                    | Effect::CursorSet { pid, .. }
+                    | Effect::CursorDelete { pid, .. }
+                    | Effect::Watermark { pid, .. } => {
+                        if !self.pid_qid.contains_key(pid)
+                            && !created.as_ref().is_some_and(|c| c.contains(pid))
+                        {
+                            missing.push((*pid, false));
+                        }
+                    }
+                    Effect::Noop
+                    | Effect::QueueUpsert { .. }
+                    | Effect::QueueDelete { .. }
+                    | Effect::GroupUpsert { .. }
+                    | Effect::GroupDelete { .. }
+                    | Effect::DlqInsert { .. }
+                    | Effect::DlqDelete { .. }
+                    | Effect::KvPut { .. }
+                    | Effect::KvDelete { .. }
+                    | Effect::TimerUpsert { .. }
+                    | Effect::TimerDelete { .. }
+                    | Effect::TimerBackoff { .. }
+                    | Effect::StreamsQueryUpsert { .. }
+                    | Effect::StreamsStatePut { .. }
+                    | Effect::StreamsStateDelete { .. }
+                    | Effect::TraceAppend { .. }
+                    | Effect::TraceExpire { .. }
+                    | Effect::FlagSet { .. }
+                    | Effect::QuotaSet { .. }
+                    | Effect::EphemeralConfigSet { .. }
+                    | Effect::EphemeralConfigDelete { .. }
+                    | Effect::GarbageAdd { .. }
+                    | Effect::DeleteChunk { .. }
+                    | Effect::RequestIdsExpire { .. }
+                    | Effect::ClusterVersionSet { .. }
+                    | Effect::MembershipNote { .. }
+                    | Effect::TenantPurge { .. }
+                    | Effect::TraceRecord { .. }
+                    | Effect::TraceTrim { .. }
+                    | Effect::CountersRaise { .. }
+                    | Effect::MoveUnindex { .. }
+                    | Effect::MoveDrop { .. } => {}
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // Sort by pid for LMDB B-tree locality and deduplicate, keeping
+        // `with_counters = true` if any effect on that pid is an `Append`.
+        missing.sort_unstable_by_key(|&(pid, _)| pid);
+        let mut write = 0usize;
+        for read in 0..missing.len() {
+            let (pid, wc) = missing[read];
+            if write > 0 && missing[write - 1].0 == pid {
+                missing[write - 1].1 |= wc;
+            } else {
+                missing[write] = (pid, wc);
+                write += 1;
+            }
+        }
+        missing.truncate(write);
+        let Some(bl) = self.warm.batch_lookup.clone() else {
+            return Ok(());
+        };
+        let partial = self.warm.is_partial.as_ref().is_none_or(|f| f());
+        if partial && missing.len() >= 4 && self.warm.threads > 1 {
+            if !self.warm.pool_tried {
+                self.warm.pool_tried = true;
+                match crate::rsm::apply::shard::Pool::named(self.warm.threads, "queen-qlog-warm") {
+                    Ok(p) => self.warm.pool = Some(p),
+                    Err(e) => tracing::warn!(
+                        target: "rsm",
+                        error = %e,
+                        threads = self.warm.threads,
+                        "qlog: could not spawn partition pre-warm threads",
+                    ),
+                }
+            }
+            if let Some(pool) = self.warm.pool.as_mut() {
+                let workers = (pool.workers() + 1).min(missing.len().div_ceil(2));
+                if workers > 1 {
+                    let chunk_len = missing.len().div_ceil(workers);
+                    let mut chunks: Vec<&[(u64, bool)]> = missing.chunks(chunk_len).collect();
+                    let last = chunks.pop().unwrap_or(&[]);
+                    let mut results: Vec<io::Result<Vec<(u64, Option<u64>)>>> =
+                        (0..chunks.len()).map(|_| Ok(Vec::new())).collect();
+                    let mut last_res: io::Result<Vec<(u64, Option<u64>)>> = Ok(Vec::new());
+                    {
+                        let mut jobs: Vec<_> = chunks
+                            .into_iter()
+                            .zip(results.iter_mut())
+                            .map(|(ch, out)| {
+                                let bl = bl.clone();
+                                move || *out = bl(ch)
+                            })
+                            .collect();
+                        let mut refs: Vec<&mut (dyn FnMut() + Send)> = jobs
+                            .iter_mut()
+                            .map(|j| j as &mut (dyn FnMut() + Send))
+                            .collect();
+                        pool.scope(&mut refs, &mut || last_res = bl(last));
+                    }
+                    for res in results.into_iter().chain(std::iter::once(last_res)) {
+                        for (pid, qid) in res? {
+                            if let Some(qid) = qid {
+                                self.pid_qid.insert(pid, qid);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        for (pid, qid) in bl(&missing)? {
+            if let Some(qid) = qid {
+                self.pid_qid.insert(pid, qid);
+            }
+        }
+        Ok(())
+    }
+
     /// Write one group and fsync it, on one thread (tests; a replicator's
     /// syncer does the second half).
     #[cfg(test)]
@@ -442,6 +657,9 @@ impl QlogWrite {
         if let Err(e) = self.set.maybe_idle_pass() {
             tracing::warn!(target: "rsm", error = %e, "qlog idle pass failed");
         }
+        // Resolve cold `pid -> queue_id` routes and warm their Phase 5 cache
+        // rows in parallel before the serial routing loop below.
+        self.prewarm_qids(items)?;
         // The payload-free bytes of every entry — the entry records carry
         // these: encoded from the ORIGINAL entry (its payloads are still in
         // it), or as received (a follower's stored-form entry).
@@ -1330,18 +1548,24 @@ impl OpenConfig {
     }
 }
 
+struct LocalTeardown {
+    /// Kept `Some` until [`LocalReplicator::stop_and_flush`] or `Drop`.
+    writer_join: Option<JoinHandle<()>>,
+    /// Joined between the writer and the apply thread at shutdown.
+    syncer_join: Option<JoinHandle<()>>,
+    apply_join: Option<JoinHandle<apply::Result<ApplyStats>>>,
+}
+
 /// A single-node replicator over a local log and the WP-1.4 apply thread.
 pub struct LocalReplicator<S: Store> {
     shared: Arc<Shared>,
     role_rx: watch::Receiver<Role>,
     /// Proposals and durable-point notices to the writer. Unbounded, so
-    /// `propose` never blocks a tokio worker.
-    cmd_tx: StdSender<Pending>,
-    /// Kept `Some` until [`LocalReplicator::shutdown`] or `Drop`.
-    writer_join: Option<JoinHandle<()>>,
-    /// Joined between the writer and the apply thread at shutdown.
-    syncer_join: Option<JoinHandle<()>>,
-    apply_join: Option<JoinHandle<apply::Result<ApplyStats>>>,
+    /// `propose` never blocks a tokio worker. Taken on shutdown.
+    cmd_tx: Mutex<Option<StdSender<Pending>>>,
+    /// Thread handles drained once on [`LocalReplicator::stop_and_flush`] or
+    /// `Drop`.
+    teardown: Mutex<LocalTeardown>,
     store: Arc<S>,
     /// Reads the SAME live logs the writer appends to: the facade's pop
     /// payloads, the planner's dedup.
@@ -1492,6 +1716,7 @@ impl<S: Store + 'static> LocalReplicator<S> {
             waker,
             qlog_floor: set.recovery_floor_handle(),
         });
+        let qlog_warm_threads = cfg.apply_cfg.apply_warm_threads;
         let apply_join = apply::spawn(
             store.clone(),
             cfg.data_dir,
@@ -1597,6 +1822,7 @@ impl<S: Store + 'static> LocalReplicator<S> {
                         .unwrap_or(crate::rsm::effect::BASELINE_KINDS_VERSION)
                 })
             },
+            warm: QlogWarm::from_store(store.clone(), qlog_warm_threads),
         };
 
         tracing::info!(
@@ -1640,10 +1866,12 @@ impl<S: Store + 'static> LocalReplicator<S> {
         Ok(LocalReplicator {
             shared,
             role_rx,
-            cmd_tx,
-            writer_join: Some(writer_join),
-            syncer_join: Some(syncer_join),
-            apply_join: Some(apply_join),
+            cmd_tx: Mutex::new(Some(cmd_tx)),
+            teardown: Mutex::new(LocalTeardown {
+                writer_join: Some(writer_join),
+                syncer_join: Some(syncer_join),
+                apply_join: Some(apply_join),
+            }),
             store,
             qlog_reader,
         })
@@ -1675,36 +1903,33 @@ impl<S: Store + 'static> LocalReplicator<S> {
     /// the apply thread's stats and the store handle, whose only remaining
     /// reference this is — the caller may `Arc::try_unwrap` it to close the
     /// engine (heed needs an explicit close to reopen in one process).
-    pub fn shutdown(mut self) -> io::Result<(ApplyStats, Arc<S>)> {
-        let stats = self.stop()?;
+    pub fn shutdown(self) -> io::Result<(ApplyStats, Arc<S>)> {
+        let stats = self.stop_and_flush()?;
         Ok((stats, self.store.clone()))
     }
 }
 
 impl<S: Store> LocalReplicator<S> {
-    /// The join half of both shutdown and `Drop`. Independent of `S: 'static`,
-    /// so `Drop` (which cannot add that bound) can call it.
-    fn stop(&mut self) -> io::Result<ApplyStats> {
+    /// Drain and join the writer, syncer, and apply threads so the final store
+    /// checkpoint lands durably on disk. Idempotent and callable via `&self`
+    /// (for SIGTERM shutdown even if background tasks still hold an `Arc`).
+    pub fn stop_and_flush(&self) -> io::Result<ApplyStats> {
+        let mut td = self.teardown.lock().unwrap_or_else(|p| p.into_inner());
         // Dropping the command sender closes the writer's input; it finishes
         // its current group and returns, dropping the job sender.
-        //
-        // Replace the live sender with a fresh, disconnected one so a second
-        // call (Drop after shutdown) is a no-op.
-        let (dead_tx, _dead_rx) = std::sync::mpsc::channel::<Pending>();
-        let cmd_tx = std::mem::replace(&mut self.cmd_tx, dead_tx);
-        drop(cmd_tx);
-        if let Some(j) = self.writer_join.take() {
+        self.cmd_tx.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(j) = td.writer_join.take() {
             j.join()
                 .map_err(|_| io::Error::other("log writer thread panicked"))?;
         }
         // The writer has returned and dropped the job sender; the syncer now
         // drains its remaining groups and drops `apply_tx`, closing the apply
         // channel. Join it before the apply thread (PERF-G).
-        if let Some(j) = self.syncer_join.take() {
+        if let Some(j) = td.syncer_join.take() {
             j.join()
                 .map_err(|_| io::Error::other("log syncer thread panicked"))?;
         }
-        match self.apply_join.take() {
+        match td.apply_join.take() {
             Some(j) => match j.join() {
                 Ok(Ok(stats)) => Ok(stats),
                 Ok(Err(e)) => Err(io::Error::other(format!("apply thread: {e}"))),
@@ -1717,9 +1942,7 @@ impl<S: Store> LocalReplicator<S> {
 
 impl<S: Store> Drop for LocalReplicator<S> {
     fn drop(&mut self) {
-        if self.writer_join.is_some() || self.syncer_join.is_some() || self.apply_join.is_some() {
-            let _ = self.stop();
-        }
+        let _ = self.stop_and_flush();
     }
 }
 
@@ -1886,7 +2109,13 @@ impl<S: Store + 'static> LocalReplicator<S> {
         };
         // Enqueue BEFORE awaiting the deadline, so even a past deadline still
         // puts the entry in flight (I3: a timed-out entry may still commit).
-        if self.cmd_tx.send(pending).is_err() {
+        let sent = self
+            .cmd_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|tx| tx.send(pending).is_ok());
+        if !sent {
             return Err(ProposeError::Fatal("log writer gone".into()));
         }
         self.shared.proposals.fetch_add(1, Ordering::Relaxed);

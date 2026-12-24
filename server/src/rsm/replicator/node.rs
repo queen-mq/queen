@@ -363,6 +363,15 @@ impl<S: Store + 'static> NodeReplicator<S> {
         }
     }
 
+    /// Stop consensus, drain the log writer, and join the apply thread so the
+    /// final checkpoint lands durably on disk. Idempotent and safe via `&self`.
+    pub fn stop_and_flush(&self) -> io::Result<ApplyStats> {
+        match self {
+            NodeReplicator::Local(r) => r.stop_and_flush(),
+            NodeReplicator::Raft(r) => r.stop_and_flush(),
+        }
+    }
+
     /// Stop the node; returns the apply thread's stats and the store handle.
     pub fn shutdown(self) -> io::Result<(ApplyStats, Arc<S>)> {
         match self {

@@ -150,6 +150,7 @@ impl LogWriter {
             lookup: Arc::new(|_| Ok(None)),
             layout: EntryLayout::Copies,
             elide: ElideGate::never(),
+            warm: crate::rsm::replicator::local::QlogWarm::none(),
         })
     }
 

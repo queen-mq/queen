@@ -406,6 +406,14 @@ pub(crate) fn give_back(gs: &mut GroupShard) {
     if gs.parts.capacity() > (len * 4).max(64) {
         gs.parts.shrink_to(len * 2);
     }
+    let cold_len = gs.cold.len();
+    if gs.cold.capacity() > (cold_len * 4).max(64) {
+        gs.cold.shrink_to(cold_len * 2);
+    }
+    let ready_len = gs.ready.len();
+    if gs.ready.capacity() > (ready_len * 4).max(64) {
+        gs.ready.shrink_to(ready_len * 2);
+    }
 }
 
 impl Engine {
@@ -649,5 +657,81 @@ impl Engine {
         }
         self.unload.unloaded.fetch_add(dropped, Ordering::AcqRel);
         dropped
+    }
+}
+
+#[cfg(test)]
+mod give_back_tests {
+    use std::sync::Arc;
+
+    use super::give_back;
+    use crate::rsm::consume::state::{Group, GroupCfg, GroupShard, Load};
+    use crate::rsm::effect::QueueConfig;
+
+    #[test]
+    fn give_back_shrinks_drained_cold_and_ready_containers() {
+        let g = Arc::new(Group::new(
+            1,
+            "t".into(),
+            "q".into(),
+            "fix".into(),
+            GroupCfg {
+                queue: QueueConfig {
+                    id: [0; 16],
+                    namespace: None,
+                    task: None,
+                    priority: 0,
+                    lease_time: 30,
+                    retry_limit: 3,
+                    retry_delay: 0,
+                    ttl: 0,
+                    dead_letter_queue: false,
+                    dlq_after_max_retries: false,
+                    delayed_processing: 0,
+                    window_buffer: 0,
+                    retention_seconds: 0,
+                    completed_retention_seconds: 0,
+                    retention_enabled: false,
+                    encryption_enabled: false,
+                    max_wait_time_seconds: 0,
+                    max_queue_size: 0,
+                    min_pop_wait_time: 0,
+                    dedup_window_seconds: 0,
+                    retention_sink_hold: String::new(),
+                    retention_sink_hold_max_seconds: 0,
+                    created_at_us: 0,
+                    route: None,
+                },
+                meta: None,
+            },
+            Load::Full,
+        ));
+        let mut gs = GroupShard::new(g);
+        for pid in 0..10_000u64 {
+            gs.push_cold(pid);
+        }
+        let cold_peak = gs.cold.capacity();
+        let ready_peak = gs.ready.capacity();
+        assert!(cold_peak >= 10_000);
+        assert!(ready_peak >= 10_000);
+
+        // Drain almost everything, leaving 100 entries (< 25% of capacity).
+        for pid in 0..9_900u64 {
+            gs.forget_cold(pid);
+            gs.ready.pop_front();
+        }
+        give_back(&mut gs);
+        assert!(
+            gs.cold.capacity() < cold_peak / 2,
+            "gs.cold should shrink after drain: {} -> {}",
+            cold_peak,
+            gs.cold.capacity()
+        );
+        assert!(
+            gs.ready.capacity() < ready_peak / 2,
+            "gs.ready should shrink after drain: {} -> {}",
+            ready_peak,
+            gs.ready.capacity()
+        );
     }
 }

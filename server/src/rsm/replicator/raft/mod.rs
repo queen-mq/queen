@@ -1482,24 +1482,31 @@ async fn prefer_step<S: Store + 'static>(
     }
 }
 
-/// The openraft replicator. See the module header.
-pub struct RaftReplicator<S: Store + 'static> {
-    shared: Arc<Shared>,
+/// Thread and runtime handles drained once on [`RaftReplicator::stop_and_flush`]
+/// or `Drop`.
+struct Teardown<S: Store + 'static> {
     raft: Option<RaftHandle<S>>,
     rt: Option<tokio::runtime::Runtime>,
-    role_rx: watch::Receiver<Role>,
-    submit_tx: Option<mpsc::UnboundedSender<Submit>>,
-    log: LogStore,
     writer_join: Option<JoinHandle<()>>,
     apply_join: Option<JoinHandle<apply::Result<ApplyStats>>>,
-    store: Arc<S>,
-    qlog_reader: QLogReader,
     /// Stops the group's own Raft RPC server (a group ≥ 1 with its own port).
     server_stop: Option<oneshot::Sender<()>>,
     /// The group's hold on its node's base Raft port ([`shared_port`]): let
     /// go when the group stops.
     #[cfg(feature = "server")]
     port_hold: Option<shared_port::serve::Hold>,
+}
+
+/// The openraft replicator. See the module header.
+pub struct RaftReplicator<S: Store + 'static> {
+    shared: Arc<Shared>,
+    raft: Option<RaftHandle<S>>,
+    role_rx: watch::Receiver<Role>,
+    submit_tx: Mutex<Option<mpsc::UnboundedSender<Submit>>>,
+    log: LogStore,
+    teardown: Mutex<Teardown<S>>,
+    store: Arc<S>,
+    qlog_reader: QLogReader,
     /// A cluster node's client for its own calls to the leader (prepared
     /// commands, read index), and the cluster token.
     rpc: Option<(network::HttpClient, Option<Arc<str>>)>,
@@ -1675,6 +1682,10 @@ impl<S: Store + 'static> RaftReplicator<S> {
                         .unwrap_or(crate::rsm::effect::BASELINE_KINDS_VERSION)
                 }))
             },
+            warm: super::local::QlogWarm::from_store(
+                store.clone(),
+                cfg.apply_cfg.apply_warm_threads,
+            ),
         })?;
         // The `txns` rows' hash lists the checkpoint left in the queue logs:
         // back before openraft applies the replayed entries or anything reads.
@@ -2296,18 +2307,21 @@ impl<S: Store + 'static> RaftReplicator<S> {
 
         Ok(RaftReplicator {
             shared,
-            raft: Some(raft),
-            rt: Some(rt),
+            raft: Some(raft.clone()),
             role_rx,
-            submit_tx: Some(submit_tx),
+            submit_tx: Mutex::new(Some(submit_tx)),
             log,
-            writer_join,
-            apply_join,
+            teardown: Mutex::new(Teardown {
+                raft: Some(raft),
+                rt: Some(rt),
+                writer_join,
+                apply_join,
+                server_stop,
+                #[cfg(feature = "server")]
+                port_hold,
+            }),
             store,
             qlog_reader: opened.reader,
-            server_stop,
-            #[cfg(feature = "server")]
-            port_hold,
             rpc,
         })
     }
@@ -3060,31 +3074,39 @@ impl<S: Store + 'static> RaftReplicator<S> {
     }
 
     /// Stop the node and return the apply thread's stats and the store handle.
-    pub fn shutdown(mut self) -> io::Result<(ApplyStats, Arc<S>)> {
-        let stats = self.stop()?;
+    pub fn shutdown(self) -> io::Result<(ApplyStats, Arc<S>)> {
+        let stats = self.stop_and_flush()?;
         Ok((stats, self.store.clone()))
     }
 
-    fn stop(&mut self) -> io::Result<ApplyStats> {
-        self.submit_tx.take();
+    /// Stop consensus, close the log writer, and join the apply thread so the
+    /// final checkpoint lands durably on disk. Idempotent and safe via `&self`,
+    /// so SIGTERM shutdown flushes the store even if background tasks still
+    /// hold an `Arc<NodeReplicator>`.
+    pub fn stop_and_flush(&self) -> io::Result<ApplyStats> {
+        let mut td = self.teardown.lock().unwrap_or_else(|p| p.into_inner());
+        self.submit_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         // The base port first: no request of a peer is handed to this
         // group's runtime once it goes.
         #[cfg(feature = "server")]
-        self.port_hold.take();
-        if let Some(stop) = self.server_stop.take() {
+        td.port_hold.take();
+        if let Some(stop) = td.server_stop.take() {
             let _ = stop.send(());
         }
-        if let Some(rt) = self.rt.take() {
-            shutdown_raft(rt, self.raft.take());
+        if let Some(rt) = td.rt.take() {
+            shutdown_raft(rt, td.raft.take());
         }
         // openraft has dropped its log store clones and the state machine (the
         // apply thread's only sender); ours goes too, and the threads drain.
         self.log.close();
-        if let Some(j) = self.writer_join.take() {
+        if let Some(j) = td.writer_join.take() {
             j.join()
                 .map_err(|_| io::Error::other("raft log writer panicked"))?;
         }
-        match self.apply_join.take() {
+        match td.apply_join.take() {
             Some(j) => match j.join() {
                 Ok(Ok(stats)) => Ok(stats),
                 Ok(Err(e)) => Err(io::Error::other(format!("apply thread: {e}"))),
@@ -3133,9 +3155,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
 
 impl<S: Store + 'static> Drop for RaftReplicator<S> {
     fn drop(&mut self) {
-        if self.rt.is_some() || self.writer_join.is_some() || self.apply_join.is_some() {
-            let _ = self.stop();
-        }
+        let _ = self.stop_and_flush();
     }
 }
 
@@ -3445,16 +3465,19 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
             })
             .collect();
         let (responder, rx) = ProgressResponder::<TypeConfig, _>::complete_only();
-        let sent = match self.submit_tx.as_ref() {
-            Some(tx) => tx
-                .send(Submit {
+        let sent = self
+            .submit_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|tx| {
+                tx.send(Submit {
                     app: AppEntry::proposed(planned, pre),
                     responder,
                     pipeline: self.shared.pipeline.load(Ordering::Acquire),
                 })
-                .is_ok(),
-            None => false,
-        };
+                .is_ok()
+            });
         if !sent {
             return Err(ProposeError::Fatal(
                 "the openraft replicator is stopping".into(),

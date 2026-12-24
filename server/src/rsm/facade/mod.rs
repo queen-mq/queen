@@ -1798,6 +1798,12 @@ pub trait Rsm: Send + Sync {
     /// Bounded by `wait`. Nothing to do without a cluster.
     async fn hand_off_leadership(&self, _wait: std::time::Duration) {}
 
+    /// On the way out (SIGTERM), after HTTP/Kafka/S3/PG drain and leadership
+    /// hand-off: explicitly stop consensus, close the log writer, and join the
+    /// apply thread so the final LMDB checkpoint is flushed durably BEFORE the
+    /// process runtime exits (even if background tasks still hold an `Arc`).
+    async fn shutdown_storage(&self) {}
+
     /// Who is in the cluster and when the raft leader last heard from each
     /// member, as this node knows it (`GET /api/v1/raft/liveness`). The
     /// ephemeral placement is computed over it. `None`: no replicator.

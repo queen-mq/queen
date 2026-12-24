@@ -111,7 +111,7 @@ use crate::rsm::store::{
 // once (`QUEEN_RAFT_APPLY_SHARDS`). Its header states why that is still a pure
 // function of (committed state, entry); I2's `deny` above covers it too.
 #[path = "apply_shard.rs"]
-mod shard;
+pub(crate) mod shard;
 use shard::{shard_of, Shard};
 
 // ---------------------------------------------------------------------------

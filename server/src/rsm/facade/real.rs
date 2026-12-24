@@ -460,6 +460,30 @@ fn spawn_leader_commit_probe(repl: &Arc<NodeReplicator<HeedStore>>, lc: Arc<Lead
     });
 }
 
+/// Every second, keep the store's Phase 5 RAM cache within its effective budget
+/// (which shrinks under `memguard` pressure) even while a slow checkpoint write
+/// is in flight or during read-heavy periods with no checkpoints. Holds only a
+/// `Weak` reference so it never pins the store across shutdown.
+fn spawn_store_cache_trim(store: std::sync::Weak<HeedStore>) {
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(1));
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        every.tick().await; // skip the immediate tick at open
+        loop {
+            every.tick().await;
+            if super::warm::is_shutting_down() {
+                break;
+            }
+            let Some(store) = store.upgrade() else {
+                break;
+            };
+            if store.cache_needs_trim() {
+                let _ = tokio::task::spawn_blocking(move || store.trim_cache()).await;
+            }
+        }
+    });
+}
+
 impl RaftFacade {
     /// This node's dedup front (tests: warm followers).
     #[cfg(test)]
@@ -1245,10 +1269,16 @@ impl RaftFacade {
                 let (repl_b, store_b) = (Arc::downgrade(&repl), Arc::downgrade(&store));
                 crate::rsm::dashboard::collector::register_backlog_sampler(Arc::new(
                     move |now_us| {
-                        let (repl, store) = (repl_b.upgrade()?, store_b.upgrade()?);
-                        if !repl.role().is_leader() {
+                        if super::warm::is_shutting_down() {
                             return None;
                         }
+                        // Drop `repl` right after the leader check so this
+                        // collector thread never pins `Arc<NodeReplicator>`
+                        // across a walk or shutdown.
+                        if !repl_b.upgrade().is_some_and(|r| r.role().is_leader()) {
+                            return None;
+                        }
+                        let store = store_b.upgrade()?;
                         // Budgeted: past the exact budget the figures of the
                         // paced background walk (`phase2::stats`), never a
                         // walk of every partition on the collector thread.
@@ -1267,10 +1297,15 @@ impl RaftFacade {
                 let reader_g = reader.clone();
                 crate::rsm::dashboard::collector::register_group_lag_sampler(Arc::new(
                     move |now_us, budget| {
-                        let (repl, store) = (repl_g.upgrade()?, store_g.upgrade()?);
-                        if !repl.role().is_leader() {
+                        if super::warm::is_shutting_down() {
                             return None;
                         }
+                        // Drop `repl` before the cursor walk so shutdown is
+                        // never pinned by a collector tick.
+                        if !repl_g.upgrade().is_some_and(|r| r.role().is_leader()) {
+                            return None;
+                        }
+                        let store = store_g.upgrade()?;
                         let walked = phase2::group_lags_of(&store, &reader_g, now_us, budget);
                         let counted = phase2::group_pending_counters_of(&store);
                         match walked.and_then(|(read, n)| Ok((read, counted?, n))) {
@@ -1475,6 +1510,10 @@ impl RaftFacade {
         // While this node leads: its voters' storage health, for the write
         // gate's quorum verdict (2.12, `rsm/replicator/raft/health.rs`).
         super::gate::spawn_member_health(&repl, gate.clone());
+        // Keep the Phase 5 RAM cache bounded (and responsive to `memguard`
+        // pressure) even while a slow checkpoint write is in flight or during
+        // read-heavy periods with no checkpoints.
+        spawn_store_cache_trim(Arc::downgrade(&store));
 
         tracing::info!(
             target: "rsm",
@@ -7773,6 +7812,79 @@ impl Rsm for RaftFacade {
         }
         self.repl.hand_off_leadership(wait).await;
         self.engine.end_drain();
+    }
+
+    async fn shutdown_storage(&self) {
+        let t0 = std::time::Instant::now();
+        self.deletes.stop_all().await;
+        let repl = self.repl.clone();
+        let store = self.store.clone();
+        let engine = self.engine.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Run teardown on a dedicated OS thread rather than Tokio's blocking
+        // pool, which may still be busy with cold-warm tasks during stop.
+        // Release leader-only consumer state and clean Phase 5 cache rows
+        // BEFORE flushing the final checkpoint so the OS reclaims RAM for
+        // `data.mdb`'s page cache during the last save.
+        let spawned = std::thread::Builder::new()
+            .name("queen-shutdown".into())
+            .spawn(move || {
+                engine.on_step_down();
+                store.set_cache_budget(1);
+                store.trim_cache();
+                let res = repl.stop_and_flush();
+                let (applied, durable) = store
+                    .read(|r| Ok((r.applied_index()?, r.durable_index()?)))
+                    .unwrap_or((0, 0));
+                let _ = tx.send((res, applied, durable));
+            });
+        let done = match spawned {
+            Ok(_) => rx.await.ok(),
+            Err(e) => {
+                tracing::warn!(
+                    target: "shutdown",
+                    error = %e,
+                    "could not spawn queen-shutdown thread; falling back to blocking pool"
+                );
+                let repl = self.repl.clone();
+                let store = self.store.clone();
+                let engine = self.engine.clone();
+                tokio::task::spawn_blocking(move || {
+                    engine.on_step_down();
+                    store.set_cache_budget(1);
+                    store.trim_cache();
+                    let res = repl.stop_and_flush();
+                    let (applied, durable) = store
+                        .read(|r| Ok((r.applied_index()?, r.durable_index()?)))
+                        .unwrap_or((0, 0));
+                    (res, applied, durable)
+                })
+                .await
+                .ok()
+            }
+        };
+        match done {
+            Some((Ok(_), applied, durable)) => tracing::info!(
+                target: "shutdown",
+                ms = t0.elapsed().as_millis() as u64,
+                applied,
+                durable,
+                "storage checkpoint flushed"
+            ),
+            Some((Err(e), applied, durable)) => tracing::warn!(
+                target: "shutdown",
+                ms = t0.elapsed().as_millis() as u64,
+                applied,
+                durable,
+                error = %e,
+                "storage shutdown error"
+            ),
+            None => tracing::warn!(
+                target: "shutdown",
+                ms = t0.elapsed().as_millis() as u64,
+                "storage shutdown worker exited without reporting status"
+            ),
+        }
     }
 
     fn cluster_id(&self) -> Option<String> {

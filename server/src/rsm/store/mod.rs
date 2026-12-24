@@ -1471,6 +1471,31 @@ pub trait Store: Send + Sync {
     /// parallel before sharded apply so followers and crash replays do not
     /// stall on single-threaded cold LMDB reads.
     fn warm_apply_pids(&self, _items: &[(crate::rsm::effect::Pid, bool)]) {}
+
+    /// Phase 5: resolve `pid -> queue_id` for a batch of partitions AND
+    /// pre-load their rows (plus `Counter::RetainedBytes` when `with_counters`
+    /// is true) into the RAM cache using one short LMDB read transaction.
+    /// Called in parallel by [`crate::rsm::replicator::local::QlogWrite`] on
+    /// cold followers so neither the Raft log writer nor the subsequent apply
+    /// stalls on serial QD=1 LMDB reads.
+    fn resolve_qids_and_warm(
+        &self,
+        items: &[(crate::rsm::effect::Pid, bool)],
+    ) -> Result<Vec<(crate::rsm::effect::Pid, Option<u64>)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.read(|r| {
+            let mut out = Vec::with_capacity(items.len());
+            for &(pid, _) in items {
+                let qid = r
+                    .partition(pid)?
+                    .map(|p| crate::rsm::qlog::set::QLogSet::queue_id_of(&p.tenant, &p.queue));
+                out.push((pid, qid));
+            }
+            Ok(out)
+        })
+    }
 }
 
 /// One keyspace's rows in a [`CheckpointCut`]: its dirty sets as they were
