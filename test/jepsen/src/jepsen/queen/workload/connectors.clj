@@ -26,7 +26,8 @@
   the bucket stops growing, then reads every data file (JSONL, zstd). The
   checker rejects an acknowledged push in no file, a record in two files or
   twice, a failed push there, a hole in a partition's offsets below its
-  highest, a record whose payload is not what was pushed."
+  highest, a record whose payload is not what was pushed. With no final read
+  there is nothing to judge: :unknown."
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
@@ -122,13 +123,15 @@
           (recur (:next b) out (inc pages)))))))
 
 (defn- until-stable
-  "Calls f (a count) until it stops changing for quiet-ms, at most max-ms."
+  "Calls f (a count) until it stops changing for quiet-ms, at most max-ms. A
+  call that failed says nothing about the count: the quiet time starts again."
   [f quiet-ms max-ms]
   (let [t0 (System/currentTimeMillis)]
     (loop [last nil, since (System/currentTimeMillis)]
-      (let [n   (try (f) (catch Exception e (warn "while waiting:" (str e)) last))
+      (let [n   (try (f) (catch Exception e (warn "while waiting:" (str e)) ::failed))
             now (System/currentTimeMillis)]
-        (cond (< max-ms (- now t0)) n
+        (cond (< max-ms (- now t0)) (if (= ::failed n) last n)
+              (= ::failed n) (do (Thread/sleep 1000) (recur last now))
               (and (some? n) (= n last) (< quiet-ms (- now since))) n
               (= n last) (do (Thread/sleep 1000) (recur last since))
               :else (do (Thread/sleep 1000) (recur n now)))))))
@@ -394,18 +397,20 @@
                          vec)
             payload (->> recs (remove #(= (:payload %) {:v (some-> (:txn %) (subs 1) parse-long)}))
                          (mapv #(select-keys % [:txn :payload])))]
-        {:valid?          (boolean (and recs (empty? missing) (empty? twice) (empty? pos-dup)
-                                        (empty? bad) (empty? holes) (empty? payload)))
-         :records         (count recs)
-         :files           (count (distinct (map :key recs)))
-         :acknowledged    (count ok)
-         :missing         (take 16 missing)
-         :missing-count   (count missing)
-         :twice           (take 16 twice)
-         :position-twice  (take 16 pos-dup)
-         :failed-written  (take 16 bad)
-         :holes           (take 16 holes)
-         :payload-mismatch (take 16 payload)}))))
+        (if (nil? recs)
+          {:valid? :unknown, :error "no final read of the bucket succeeded", :acknowledged (count ok)}
+          {:valid?          (boolean (and (empty? missing) (empty? twice) (empty? pos-dup)
+                                          (empty? bad) (empty? holes) (empty? payload)))
+           :records         (count recs)
+           :files           (count (distinct (map :key recs)))
+           :acknowledged    (count ok)
+           :missing         (take 16 missing)
+           :missing-count   (count missing)
+           :twice           (take 16 twice)
+           :position-twice  (take 16 pos-dup)
+           :failed-written  (take 16 bad)
+           :holes           (take 16 holes)
+           :payload-mismatch (take 16 payload)})))))
 
 (defn s3sink-workload
   [opts]

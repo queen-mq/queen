@@ -9,6 +9,7 @@
   S3: RustFS on port 9000, bucket jepsen, keys jepsen / jepsen-secret-key,
   path style. The S3 calls here are signed with AWS Signature Version 4."
   (:require [clojure.string :as str]
+            [clojure.tools.logging :refer [warn]]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs])
   (:import (java.net URI URLEncoder)
@@ -99,8 +100,16 @@
      "authorization" (str "AWS4-HMAC-SHA256 Credential=" s3-access "/" scope
                           ", SignedHeaders=" sh ", Signature=" sig)}))
 
-(defn- s3-get-bytes
-  "GET path?query on the S3 server: {:status :body bytes}."
+(def ^:private s3-http
+  "One client for every request: a client of its own per request leaves a
+  connection open at the server each time, and one read of the bucket is a
+  thousand requests."
+  (delay (HttpClient/newHttpClient)))
+
+(def s3-retry-ms "How long one read of the S3 server is tried again." 60000)
+
+(defn- s3-get-once
+  "GET path?query on the S3 server, one time: {:status :body bytes}."
   [test path query]
   (let [ep    (URI/create (s3-endpoint test))
         host  (str (.getHost ep) ":" (.getPort ep))
@@ -110,8 +119,28 @@
         b     (reduce-kv (fn [b k v] (.header b k v))
                          (-> (HttpRequest/newBuilder (URI/create url)) (.timeout (Duration/ofSeconds 30)))
                          hdrs)
-        resp  (.send (HttpClient/newHttpClient) (.build (.GET b)) (HttpResponse$BodyHandlers/ofByteArray))]
+        resp  (.send ^HttpClient @s3-http (.build (.GET b)) (HttpResponse$BodyHandlers/ofByteArray))]
     {:status (.statusCode resp), :body (.body resp)}))
+
+(defn- s3-get-bytes
+  "GET path?query on the S3 server: {:status :body bytes}. The server is the
+  test's own, no fault is meant for it, and the final read must not fall on
+  one bad answer of it (campaign 15: HTTP 500, `please try again`, in 3 of 8
+  s3sink tests). So a 5xx or no answer is tried again each second for
+  `s3-retry-ms`; then the 5xx is returned, or the exception thrown. Any other
+  status is an answer."
+  [test path query]
+  (let [end (+ (System/currentTimeMillis) (long s3-retry-ms))]
+    (loop []
+      (let [r (try (s3-get-once test path query)
+                   (catch java.io.IOException e {:exception e}))]
+        (cond (and (:status r) (< (:status r) 500)) r
+              (< (System/currentTimeMillis) end)    (do (warn "S3 server, trying again:" path
+                                                              (or (:status r) (str (:exception r))))
+                                                        (Thread/sleep 1000)
+                                                        (recur))
+              (:exception r)                        (throw (:exception r))
+              :else                                 r)))))
 
 (defn s3-list
   "Every key under `prefix` in the bucket (ListObjectsV2, paged)."

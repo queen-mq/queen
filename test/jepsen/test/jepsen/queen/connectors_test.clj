@@ -9,7 +9,9 @@
             [jepsen.queen.services :as svc]
             [jepsen.queen.workload.connectors :as w])
   (:import (com.github.luben.zstd ZstdOutputStream)
-           (java.io ByteArrayOutputStream)))
+           (com.sun.net.httpserver HttpHandler HttpServer)
+           (java.io ByteArrayOutputStream)
+           (java.net InetAddress InetSocketAddress)))
 
 (def tm {:name "conn", :start-time (util/local-time), :nodes ["n1"]})
 
@@ -147,3 +149,46 @@
             got    (deref waited 5000 :still-waiting)]
         (future-cancel waited)
         (is (= {"n1" "standby", "n2" "streaming", "n3" nil} got))))))
+
+(defn with-s3-server
+  "Calls f while a real HTTP server on this machine stands in for the S3
+  server and answers the statuses in order, the last one from then on; returns
+  [what f returned or the ex-data it threw, how many requests came]."
+  [statuses f]
+  (let [seen (atom 0)
+        srv  (HttpServer/create (InetSocketAddress. (InetAddress/getLoopbackAddress) 0) 0)]
+    (.createContext srv "/" (reify HttpHandler
+                              (handle [_ x]
+                                (let [n    (dec (swap! seen inc))
+                                      body (.getBytes "<ListBucketResult><Key>queen/a</Key></ListBucketResult>")]
+                                  (.sendResponseHeaders x (nth statuses n (last statuses)) (alength body))
+                                  (with-open [o (.getResponseBody x)] (.write o body))))))
+    (.start srv)
+    (try (with-redefs [svc/s3-endpoint (fn [_] (str "http://127.0.0.1:" (.getPort (.getAddress srv))))]
+           [(try (f) (catch clojure.lang.ExceptionInfo e (ex-data e))) @seen])
+         (finally (.stop srv 0)))))
+
+(deftest s3-server-answers-500
+  ; Campaign 15: one 500 at the only final read, and 14,597 records that were
+  ; all in the bucket counted as missing.
+  (testing "a list and a file are read again after a 500"
+    (is (= [["queen/a"] 3] (with-s3-server [500 503 200] #(svc/s3-list {} "queen/"))))
+    (is (= 2 (second (with-s3-server [500 200] #(svc/s3-get {} "queen/a"))))))
+  (testing "a 404 is an answer, not tried again"
+    (let [[r n] (with-s3-server [404] #(svc/s3-get {} "queen/a"))]
+      (is (= [404 1] [(:status r) n]))))
+  (testing "a server that never recovers ends in an error"
+    (with-redefs [svc/s3-retry-ms 1500]
+      (let [[r n] (with-s3-server [500] #(svc/s3-get {} "queen/a"))]
+        (is (= 500 (:status r)))
+        (is (< 1 n)))))
+  (testing "without a final read the test is not judged"
+    (is (= :unknown (:valid? (s3 (drop-last 2 s3-clean)))))
+    (is (= :unknown (:valid? (s3 (concat (drop-last 2 s3-clean) (pair :read :info nil)))))))
+  (testing "a bucket that was read and is empty is a loss"
+    (is (false? (:valid? (s3 (s3-with [])))))))
+
+(deftest a-failed-count-is-not-quiet
+  (let [calls (atom 0)
+        f     #(case (int (swap! calls inc)) 1 5, (2 3) (throw (ex-info "no answer" {})), 9)]
+    (is (= 9 (#'w/until-stable f 1500 20000)))))
