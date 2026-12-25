@@ -1116,7 +1116,14 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         let r = self.reads();
         let mut pids = Vec::new();
         for p in self.pids_of(k)? {
-            if !r.is_garbage(p).map_err(store_err)? {
+            // Its mark first, then the partition: the delete in chunks goes on
+            // while this reads, and takes a partition's row before its mark.
+            // So one that is still there after no mark was seen has none.
+            // Until 2026-12-25 only the mark was looked at: a partition the
+            // delete finished since it was listed got a new one. The namespace
+            // came back with the same partition ids a moment later, and the
+            // next pass deleted the partition with its messages.
+            if !r.is_garbage(p).map_err(store_err)? && r.has_partition(p).map_err(store_err)? {
                 pids.push(p);
             }
         }

@@ -37,6 +37,7 @@ use super::retry::until_answered;
 
 mod given_names;
 mod home_timers;
+mod kept_copy_goes;
 mod restored_placed;
 mod restored_queues;
 mod seeks;
