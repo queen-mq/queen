@@ -36,7 +36,7 @@ use crate::rsm::owner::{for_each_row, NsKey};
 use super::retry::until_answered;
 
 mod dropped_everywhere;
-mod given_names;
+pub(super) mod given_names;
 mod home_timers;
 mod kept_copy_goes;
 mod restarted_target;
@@ -47,6 +47,7 @@ mod source_writes;
 mod stream_comes_back;
 mod timer_payload;
 mod unplaced;
+mod unread_catalog;
 mod usage;
 
 const TENANT: &str = "acme";

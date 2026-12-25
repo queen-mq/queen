@@ -42,7 +42,7 @@ async fn both_placed(dir: &Path) -> Vec<Arc<RaftFacade>> {
 }
 
 /// Router `r` reads the home's list as it is now.
-async fn reads_the_list(r: &GroupRouter) {
+pub(super) async fn reads_the_list(r: &GroupRouter) {
     done(r, "GET", "/api/v1/namespaces", Value::Null).await;
 }
 
@@ -392,7 +392,7 @@ type Then = Pin<Box<dyn Future<Output = ()> + Send>>;
 type After = dyn Fn(&ApiReq) -> Then + Send + Sync;
 
 /// A group as one router reaches it. It has what a configure and a delete need.
-struct Reached {
+pub(in crate::rsm::tests) struct Reached {
     group: Arc<dyn Rsm>,
     /// Makes each change of the list of names. What it answers is what the
     /// router hears.
@@ -403,11 +403,19 @@ struct Reached {
     /// While it is set, the group is down: no call has an answer before its
     /// time is up.
     down: Arc<AtomicBool>,
+    /// While it is set, the group has no leader for a read of its KV rows, the
+    /// tenant's catalog among them.
+    pub(in crate::rsm::tests) unread: Arc<AtomicBool>,
 }
 
 impl Reached {
     /// Group `group` as it is.
-    fn of(group: &Arc<RaftFacade>) -> Reached {
+    pub(super) fn of(group: &Arc<RaftFacade>) -> Reached {
+        Reached::over(group.clone())
+    }
+
+    /// [`Reached::of`] for a group of any kind.
+    pub(in crate::rsm::tests) fn over(group: Arc<dyn Rsm>) -> Reached {
         fn change(group: Arc<dyn Rsm>, ctx: ReqCtx, op: CatalogOp) -> Changed {
             Box::pin(async move { group.catalog_change(ctx, op).await })
         }
@@ -415,11 +423,21 @@ impl Reached {
             Box::pin(std::future::ready(()))
         }
         Reached {
-            group: group.clone(),
+            group,
             change: Box::new(change),
             after: Box::new(nothing),
             down: Arc::new(AtomicBool::new(false)),
+            unread: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Its changes of the list of names go through `change`.
+    pub(super) fn changing(
+        mut self,
+        change: impl Fn(Arc<dyn Rsm>, ReqCtx, CatalogOp) -> Changed + Send + Sync + 'static,
+    ) -> Reached {
+        self.change = Box::new(change);
+        self
     }
 
     /// The error of a call to a group that is down, once the call's time is up.
@@ -433,7 +451,7 @@ impl Reached {
 }
 
 /// A router that reaches group `g` through `reached`.
-fn router_with(gs: &[Arc<RaftFacade>], g: usize, reached: Reached) -> GroupRouter {
+pub(super) fn router_with(gs: &[Arc<RaftFacade>], g: usize, reached: Reached) -> GroupRouter {
     let mut groups: Vec<Arc<dyn Rsm>> = gs.iter().map(|g| g.clone() as Arc<dyn Rsm>).collect();
     groups[g] = Arc::new(reached);
     GroupRouter::with_namespaces(groups, TENANT_GROUPS, HashMap::new())
@@ -444,11 +462,7 @@ pub(super) fn router_by(
     gs: &[Arc<RaftFacade>],
     change: impl Fn(Arc<dyn Rsm>, ReqCtx, CatalogOp) -> Changed + Send + Sync + 'static,
 ) -> GroupRouter {
-    let home = Reached {
-        change: Box::new(change),
-        ..Reached::of(&gs[0])
-    };
-    router_with(gs, 0, home)
+    router_with(gs, 0, Reached::of(&gs[0]).changing(change))
 }
 
 /// A router that waits for `after` each time group 1 has answered it a call of
@@ -472,6 +486,9 @@ impl Rsm for Reached {
     }
     async fn kv_list(&self, ctx: ReqCtx, req: KvListReq) -> Result<String, KvFailure> {
         self.answers(&ctx).await?;
+        if self.unread.load(Ordering::Relaxed) {
+            return Err(RsmError::NoLeader.into());
+        }
         self.group.kv_list(ctx, req).await
     }
     async fn api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {

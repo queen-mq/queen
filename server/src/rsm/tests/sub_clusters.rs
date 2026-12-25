@@ -816,6 +816,26 @@ async fn a_one_node_sub_cluster_takes_no_part_in_steps_across_namespaces() {
         }
         other => panic!("refused, not {other:?}"),
     }
+
+    // Both queues of this one are in sub-cluster 1, and node 2 has not heard of
+    // the second yet. Until 2026-12-25 its old copy of the list made it a step
+    // across the two sub-clusters, which was refused for good.
+    let (s, b) = api(&*n2.router, "GET", "/api/v1/namespaces", Value::Null).await;
+    assert_eq!(s, 200, "{b}");
+    let body = json!({"queue": "billing.sums", "namespace": "billing"});
+    let (s, b) = api(&*n1.router, "POST", "/api/v1/configure", body).await;
+    assert!(s < 300, "configure billing.sums: {s} {b}");
+    let txn = json!({"operations": [{"type": "push", "items": [
+        {"queue": "billing.orders", "partition": "p0", "payload": {"n": 2}, "transactionId": "x3"},
+        {"queue": "billing.sums", "partition": "p0", "payload": {"n": 2}, "transactionId": "x4"}]}]});
+    let raw = txn.to_string().into_bytes();
+    let txn = |cx| {
+        let raw = raw.clone();
+        n2.router
+            .transaction(cx, crate::rsm::facade::TxnReq { raw })
+    };
+    let out = until_answered(ctx(), txn).await.expect("a transaction");
+    assert!(out.committed, "{}", out.body);
     close(vec![n1, n2, n3, n4]).await;
     let _ = std::fs::remove_dir_all(&root);
 }

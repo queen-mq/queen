@@ -212,7 +212,9 @@ impl GroupRouter {
                         // one of the two: once more, by what it has now.
                         Err(RsmError::Rejected { .. }) if !looked => {
                             looked = true;
-                            way.look_up().await;
+                            if !way.look_up().await {
+                                return Err(lost_its_way());
+                            }
                             continue;
                         }
                         Err(e) => return Ok(catalog_refused(&e)),
@@ -231,7 +233,9 @@ impl GroupRouter {
                                 };
                                 way.cat = self.catalogs.learn(tenant, &at);
                             }
-                            Named::Ephemeral => way.look_up().await,
+                            Named::Ephemeral => {
+                                way.look_up().await;
+                            }
                         }
                     }
                 }
@@ -312,9 +316,7 @@ impl GroupRouter {
     /// Take the row of queue `queue` away, unless the queue is where that row
     /// says.
     async fn free_name(&self, ctx: &ReqCtx, queue: &str) -> Result<(), RsmError> {
-        let Some(cat) = self.read_home(ctx).await else {
-            return Err(lost_its_way());
-        };
+        let cat = self.catalog_now(ctx).await?;
         let Some(ns) = cat.queues.get(queue) else {
             return Ok(());
         };
@@ -387,9 +389,7 @@ impl GroupRouter {
         req: ApiReq,
         queue: &str,
     ) -> Result<ApiOut, RsmError> {
-        let Some(cat) = self.read_home(&ctx).await else {
-            return Err(lost_its_way());
-        };
+        let cat = self.catalog_now(&ctx).await?;
         let out = self
             .routed(
                 &ctx,

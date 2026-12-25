@@ -9,6 +9,7 @@ use crate::rsm::facade::groups::mover::{self, MoveGroups, MoveOptions};
 use crate::rsm::facade::TimersReq;
 use crate::rsm::moving::{MoveOp, MoveReq, MoveSpec, OwnerRow};
 use crate::rsm::planner::catalog::CatalogOp;
+use crate::rsm::tests::moving::given_names::Reached;
 use crate::rsm::tests::moving::rows_of;
 
 /// A second step across namespaces, beside [`OPEN_STEP`].
@@ -35,21 +36,15 @@ async fn placed(n: &Node, ns: &str, at: usize) {
     }
 }
 
-/// Every node says that a row of its own places namespace `ns` in `at`. A node
-/// that cannot read the tenant's catalog now answers from the one it read last,
-/// so each is asked until it says so.
+/// Every node says that a row of its own places namespace `ns` in `at`. Until
+/// 2026-12-25 a node that could not read the tenant's catalog answered from the
+/// one it had read last.
 async fn placed_in(nodes: &[Node], ns: &str, at: usize) {
     let path = format!("/api/v1/namespaces/{ns}");
-    let end = Instant::now() + Duration::from_secs(60);
     for n in nodes {
-        loop {
-            let (s, b) = api(&*n.router, "GET", &path, Value::Null).await;
-            if s == 200 && b["subCluster"] == at && b["declared"] == true {
-                break;
-            }
-            assert!(Instant::now() < end, "{ns} in {at}, node {}: {s} {b}", n.id);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let (s, b) = api(&*n.router, "GET", &path, Value::Null).await;
+        let says = (s, &b["subCluster"], &b["declared"]);
+        assert_eq!(says, (200, &json!(at), &json!(true)), "node {}: {b}", n.id);
     }
 }
 
@@ -598,4 +593,41 @@ async fn a_first_pop_named_after_a_moved_namespace_holds_nothing_up() {
     }
     close(vec![node]).await;
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A move starts where the namespace is now. Node 4 knows `ledger` as a part of
+/// the tenant's home, sub-cluster 0, from before it was placed in 1. While the
+/// home does not let node 4 read the catalog, a move to 0 is to be asked for
+/// again. Until 2026-12-25 it was refused for good, as `ledger` was "already"
+/// in 0; and a move to a third one would have started from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_is_not_started_by_an_old_catalog() {
+    let (root, nodes) = two_sub_clusters("unread-move").await;
+    let r = &*nodes[3].router;
+    let (s, b) = api(r, "GET", "/api/v1/namespaces", Value::Null).await;
+    assert_eq!(s, 200, "{b}");
+    let home = Reached::over(Arc::new(group_through(&nodes, 0)));
+    let unread = home.unread.clone();
+    unread.store(true, Ordering::Relaxed);
+    r.set_group(0, Arc::new(home), false);
+    let (s, b) = place(&nodes[0], "ledger", json!({"group": 1})).await;
+    assert_eq!(s, 200, "{b}");
+
+    let to_the_home = json!({"tenant": TENANT, "namespaces": ["ledger"], "to": 0});
+    let req = ApiReq {
+        method: "POST".into(),
+        path: "/api/v1/cluster/moves".into(),
+        query: None,
+        body: to_the_home.to_string().into_bytes(),
+    };
+    let out = r.api(ctx(), req).await.expect("an answer");
+    assert_eq!(out.status, 503, "{}", out.body);
+
+    unread.store(false, Ordering::Relaxed);
+    let (s, b) = api(r, "POST", "/api/v1/cluster/moves", to_the_home).await;
+    assert_eq!(s, 201, "{b}");
+    let id = b["id"].as_str().expect("an id");
+    ended(&nodes, id, "keeping").await;
+    assert_eq!(move_row(&nodes, id, |_| true).await.from, 1);
+    done(root, nodes).await;
 }

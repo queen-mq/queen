@@ -2242,11 +2242,13 @@ impl GroupRouter {
             ));
         }
         let tctx = ReqCtx::new(tenant, Deadline::after(Duration::from_secs(10)));
-        let _ = self.reload_catalog(&tctx).await;
-        let from = if home {
-            self.default_group(tenant)
-        } else {
-            self.namespace_group(&tctx, ns).await
+        // Read now: by an old copy the move would start where the namespace is
+        // not any more, or be refused for being there already.
+        let cat = self.catalog_now(&tctx).await;
+        let from = match cat {
+            _ if home => self.default_group(tenant),
+            Ok(cat) => self.group_of_ns(&cat, tenant, ns),
+            Err(_) => super::UNKNOWN,
         };
         if from == super::UNKNOWN {
             return Ok(refusal(

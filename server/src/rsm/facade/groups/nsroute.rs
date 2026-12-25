@@ -685,12 +685,16 @@ impl Way<'_> {
     }
 
     /// Read the catalog for this call: the group it names then is the one
-    /// that says what exists. One that cannot be read leaves what it had.
-    async fn look_up(&mut self) {
-        if let Some(cat) = self.router.read_home(&self.ctx).await {
+    /// that says what exists. `false` when it cannot be read: the call keeps
+    /// what it had, and nothing may be refused for good by that.
+    async fn look_up(&mut self) -> bool {
+        let read = self.router.read_home(&self.ctx).await;
+        let found = read.is_some();
+        if let Some(cat) = read {
             self.cat = cat;
             self.ctx.placed_here = true;
         }
+        found
     }
 }
 
@@ -765,6 +769,18 @@ impl GroupRouter {
             }
         }
         None
+    }
+
+    /// `ctx.tenant`'s catalog, read now, for what this node says by itself: a
+    /// refusal, or where a namespace is. When it cannot be read, the call is to
+    /// be sent again.
+    ///
+    /// Until 2026-12-25 the node then went by its old copy, or by none, and
+    /// that was the answer for good. A stream's two queues, one of which this
+    /// node had not heard of yet, were "in two sub-clusters" while the home had
+    /// no leader (Jepsen mv-streams-lz-kill).
+    pub(super) async fn catalog_now(&self, ctx: &ReqCtx) -> Result<Arc<Catalog>, RsmError> {
+        self.read_home(ctx).await.ok_or_else(lost_its_way)
     }
 
     async fn way(&self, ctx: &ReqCtx) -> Way<'_> {
@@ -897,7 +913,9 @@ impl GroupRouter {
                 // The cached catalog may be older than what the call names: a
                 // queue made a moment ago, or moved, read as in two groups.
                 Err(_) if !way.ctx.placed_here => {
-                    way.look_up().await;
+                    if !way.look_up().await {
+                        return Err(lost_its_way().into());
+                    }
                     route(self, &way.cat)?
                 }
                 g => g?,
@@ -1141,9 +1159,7 @@ impl GroupRouter {
     pub(super) async fn ns_kv_usage(&self, ctx: ReqCtx, caps: KvCaps) -> Result<KvUsage, RsmError> {
         // The tenant's catalog is read now: this node's copy of it can be older
         // than a move, and would name the group the namespace left.
-        let Some(cat) = self.read_home(&next_ctx(&ctx)).await else {
-            return Err(RsmError::Retry { leader_hint: None });
-        };
+        let cat = self.catalog_now(&next_ctx(&ctx)).await?;
         let mut numbers: Vec<usize> = cat.namespaces.values().copied().collect();
         numbers.push(self.default_group(&ctx.tenant));
         numbers.sort_unstable();
@@ -2625,7 +2641,7 @@ impl GroupRouter {
         if let Some(&g) = cat.namespaces.get(&ns) {
             return Ok(Some((ns, g)));
         }
-        let cat = self.reload_catalog(&ctx).await;
+        let cat = self.catalog_now(&ctx).await?;
         if let Some(&g) = cat.namespaces.get(&ns) {
             return Ok(Some((ns, g)));
         }
@@ -2663,7 +2679,7 @@ impl GroupRouter {
                 Err(RsmError::Rejected { code, .. })
                     if code == crate::rsm::planner::catalog::CATALOG_CONFLICT =>
                 {
-                    let fresh = self.reload_catalog(&ctx).await;
+                    let fresh = self.catalog_now(&ctx).await?;
                     let g = self.group_of_ns(&fresh, tenant, &ns);
                     return Ok(Some((ns, g)));
                 }
@@ -2679,7 +2695,7 @@ impl GroupRouter {
             Err(RsmError::Rejected { code, .. })
                 if code == crate::rsm::planner::catalog::CATALOG_CONFLICT =>
             {
-                let fresh = self.reload_catalog(&ctx).await;
+                let fresh = self.catalog_now(&ctx).await?;
                 let g = self.group_of_ns(&fresh, tenant, &ns);
                 return Ok(Some((ns, g)));
             }
@@ -3062,7 +3078,7 @@ impl GroupRouter {
         match (req.method.as_str(), name.is_empty()) {
             ("GET", true) => Ok(self.routing_map(&ctx, groups).await),
             ("GET", false) => {
-                let cat = self.reload_catalog(&ctx).await;
+                let cat = self.catalog_now(&ctx).await?;
                 let placed = cat.namespaces.get(&name).copied();
                 let version = cat.versions.get(&name).copied();
                 let named = |m: &HashMap<String, String>| -> Vec<String> {
@@ -3444,7 +3460,7 @@ impl GroupRouter {
                 json!({"code": "bad_request", "error": format!("namespace {ns:?} is not a valid name")}),
             ));
         }
-        let cat = self.reload_catalog(ctx).await;
+        let cat = self.catalog_now(ctx).await?;
         let g = self.group_of_ns(&cat, &tenant, ns);
         let d = self.default_group(&tenant);
         // Where each named thing holds data today.
@@ -5044,8 +5060,18 @@ impl GroupRouter {
     ) -> Result<StepEnd, RsmError> {
         let tenant = ctx.tenant.clone();
         let mut cat = self.catalog(&ctx).await;
+        // Whether `cat` was read for this step. What a step cannot be is
+        // refused only then: by an old copy, objects of one group are of
+        // several.
+        let mut read = false;
         for _ in 0..REROUTES {
-            let parts = self.step_parts(&cat, &tenant, txn, places)?;
+            let parts = match self.step_parts(&cat, &tenant, txn, places) {
+                Err(_) if !read => {
+                    (cat, read) = (self.catalog_now(&ctx).await?, true);
+                    continue;
+                }
+                parts => parts?,
+            };
             if let [(g, _)] = parts.as_slice() {
                 return Ok(StepEnd::OneGroup(*g));
             }
@@ -5066,7 +5092,11 @@ impl GroupRouter {
                     nodes_of,
                     crate::rsm::facade::real::single_node_cross_steps(),
                 ) {
-                    return Err(refused);
+                    if read {
+                        return Err(refused);
+                    }
+                    (cat, read) = (self.catalog_now(&ctx).await?, true);
+                    continue;
                 }
             }
             let step_groups: Vec<u32> = groups.iter().map(|g| *g as u32).collect();
