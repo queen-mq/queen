@@ -47,13 +47,56 @@
   (lazyfs/lazyfs {:dir dir, :cache-size (:lazyfs-cache test "1GB")}))
 
 (defn mounted?
+  "Does the bound node's lazyfs answer? Not when nothing is mounted there, and
+  not when its process has died: that mount is still there, and every access to
+  it says `Transport endpoint is not connected`. A command that could not run
+  is an exception, not a no: a no ends the broker (db/start-node!)."
   [lfs]
-  (try (c/su (c/exec :mountpoint :-q (:dir lfs))) true
-       (catch Exception _ false)))
+  (= "yes" (str/trim (c/su (c/exec :bash :-c (str "mountpoint -q " (:dir lfs)
+                                                  " && echo yes || echo no"))))))
 
 (defn mount!
   [lfs]
   (lazyfs/mount! lfs))
+
+(defn- earlier-log
+  "Where the logs of the lazyfs processes that died are kept."
+  [lfs]
+  (str (:log-file lfs) ".earlier"))
+
+(defn mount-again!
+  "Gives the bound node its data directory back after the lazyfs process died.
+  What was not fsynced went with the process: for the broker, which must be
+  dead already, one more power loss.
+
+  lazyfs crashed in one of the 96 tests that campaign 16 had run with it
+  (rw-w2-lz-kill, 2026-12-25: a segfault on a null lock). A kill then took the
+  dead mount for no lazyfs at all, 9 starts ended on it, and the node was out
+  for the rest of the test."
+  [lfs]
+  (warn "lazyfs has died under" (:dir lfs) "and is mounted again")
+  (c/su
+    ; Never two of them over one directory.
+    (meh (c/exec :pkill :-9 :-x :lazyfs))
+    (meh (c/exec :fusermount :-uz (:dir lfs)))
+    ; The next process empties the log.
+    (meh (c/exec :cat (:log-file lfs) :>> (earlier-log lfs))))
+  (mount! lfs)
+  {:lazyfs-died true})
+
+(defn whole-log!
+  "Writes all that lazyfs logged on the bound node in this test to one file,
+  the processes that died first, and returns its path."
+  [lfs]
+  (let [whole (str (:log-file lfs) ".whole")]
+    (c/su (c/exec :bash :-c (str "cat " (earlier-log lfs) " " (:log-file lfs)
+                                 " 2>/dev/null > " whole "; true")))
+    whole))
+
+(def mount-line
+  "What every lazyfs process logs once: all but the first of a test were
+  mounted because the one before had died."
+  #"running LazyFS")
 
 (defn umount!
   "Unmounts lazyfs, if there is one, and removes its directories. It does not

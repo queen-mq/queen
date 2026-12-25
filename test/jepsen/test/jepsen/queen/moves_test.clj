@@ -7,9 +7,11 @@
             [clojure.test :refer :all]
             [jepsen [checker :as checker]
                     [history :as h]
+                    [nemesis :as nemesis]
                     [store :as store]
                     [util :as util]]
             [jepsen.queen.core :as core]
+            [jepsen.queen.http :as qh]
             [jepsen.queen.moves :as m]
             [jepsen.queen.namespaces :as nsm]))
 
@@ -135,6 +137,27 @@
                                                          (put-op 1 3 4 "jns2" 2)
                                                          (put-op 2 5 6 "jepsen" 0)))))))
       (is (false? (:valid? (m/check-owners t (hist (put-op 0 1 2 "jns2" 1)))))))))
+
+(deftest an-undo-that-is-refused-is-no-move
+  ; Campaign 16, mv-home-kvttl-move-c3 (2026-12-25): the refusal named the move
+  ; in its way. The checker had an undo that nobody made, with that one's end,
+  ; and called every answer after it one of the wrong sub-cluster.
+  (let [undo (fn [answer]
+               (let [state (atom {:current {:id "m-1", :ns "jns1", :plan {:undo? true}
+                                            :started (System/nanoTime)}})
+                     row   {:id "m-1", :step "keeping", :from 1, :to 0, :canUndo true}]
+                 (with-redefs [qh/client       (constantly nil)
+                               nsm/move-status (constantly {:status 200, :body row})
+                               qh/request!     (constantly answer)]
+                   (let [op (nemesis/invoke! (m/move-nemesis nil state) sc-test
+                                             {:process :nemesis, :type :info, :f :poll-move})]
+                     {:in-flight (:id (:current @state))
+                      :undone    (map :id (m/moves-of (hist (nem 5 :poll-move (:value op)))))}))))]
+    (is (= {:in-flight nil, :undone []}
+           (undo {:status 409, :body {:code "move_running", :move "m-2"}})))
+    (is (= {:in-flight "m-3", :undone ["m-3"]}
+           (undo {:status 202, :body {:id "m-3"}}))
+        "one that started is the move in flight, and one of the owner check's")))
 
 (deftest steps
   (testing "a step reached at or past it; an ended move past every step it passed"

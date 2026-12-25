@@ -239,6 +239,24 @@
       (is (= 1 (:count (:phantom-after-clock-jump clock))))
       (is (false? (:valid? none)) "without clock faults it is judged")
       (is (= 1 (:phantom-count none)))))
+  (testing "a counter read may see what such a transaction added, and no more"
+    ; Campaign 16, long-pipeline (2026-12-25): one of them, and 417 reads of
+    ; its counter after it.
+    (let [r (fn [counted]
+              (checker/check
+                (pipeline/checker) (assoc test-map :faults #{:clock})
+                (hist (flat (w5-history
+                              {:extra-enq   [2]
+                               :extra-procs [(proc 4 2 0 "f" :fail :error
+                                                   [:rolled-back {:reason "rejected_ack"}])
+                                             [(inv 2 :read-counters nil)
+                                              (ok 2 :read-counters {0 counted, 1 1})]]
+                               :out         [{:m 0, :k 0, :id "a"} {:m 1, :k 1, :id "c"}
+                                             {:m 2, :k 0, :id "f"}]
+                               :counters    {0 2, 1 1}})))
+                {}))]
+      (is (= [true 0] ((juxt :valid? :bound-violation-count) (r 2))))
+      (is (= [false 1] ((juxt :valid? :bound-violation-count) (r 3))))))
   (testing "under clock faults, a phantom of another refusal is still judged"
     (let [h (flat (w5-history {:extra-enq [2]
                                :extra-procs [(proc 4 2 0 "f" :fail :error
@@ -861,7 +879,17 @@
         (is (false? (qn/full-disk-stop-line? #{:disk-full} (.replace cut "write faile" "write failed: Input/outp")))
             "cut, and another reason")
         (is (false? (qn/full-disk-stop-line? #{:disk-full} (str cut " thread 'x' panicked at src/y.rs:1:1")))
-            "a panic glued on stays a finding"))))
+            "a panic glued on stays a finding"))
+      ; Cut before it came to the reason (campaign 16, diskfull-pipeline, on two
+      ; nodes, 2026-12-25).
+      (doseq [left ["raft log writer poisoned; no" "raft log writer poisoned; node stops"]
+              :let [cut (str "2026-12-25T09:13:05.103117001Z ERROR rsm: " left
+                             "2026-12-25T09:13:26.511320243Z  INFO boot: the data directory has room "
+                             "again: the node starts dir=/opt/queen/data waited_s=21")]]
+        (is (true? (qn/full-disk-stop-line? #{:disk-full} cut)) left)
+        (is (false? (qn/full-disk-stop-line? #{:kill} cut)) "not in a test that fills no disk")
+        (is (false? (qn/full-disk-stop-line? #{:disk-full} (.replace cut left (str left " and more"))))
+            "words that are not the stop line's"))))
   (testing "the restarts are counted, by why"
     (let [r (checker/check
               (qn/fault-summary-checker) test-map

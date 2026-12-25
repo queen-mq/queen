@@ -664,38 +664,66 @@
       {:filled-bytes size
        :left         (str/trim (c/exec :df :-B1 :--output=avail "/opt/queen"))})))
 
+(defn- stop-reasons
+  "Why a node stops when a write of its raft log writer ends in one of the
+  `errors`: the log's write, its fsync or a truncation, or the vote and state
+  file (log_store.rs; campaign 3 met the state write)."
+  [errors]
+  (vec (for [error errors
+             write ["log write" "log fsync" "log truncation" "state write"]]
+         (str "raft " write " failed: " error))))
+
 (def full-disk-stop-reasons
   "Why a node stops when a write of its raft log writer fails for lack of
   space: the stop manage/recovery.mdx describes (\"At 100% it logs `No space
   left on device` and stops\"). Any of the writer's writes can hit the full
-  disk: the log's write, its fsync or a truncation, and the vote and state
-  file (log_store.rs; campaign 3 met the state write)."
-  (mapv #(str "raft " % " failed: No space left on device")
-        ["log write" "log fsync" "log truncation" "state write"]))
+  disk."
+  (stop-reasons ["No space left on device"]))
 
 (def ^:private stop-prefix "raft log writer poisoned; node stops why=")
 
-(def full-disk-stop-line
-  "The whole stop line. \"poisoned\" is the log writer's state here, not a
-  panic and not a poisoned lock."
+(defn- stop-line-of
+  "The whole stop line with one of the `reasons`. \"poisoned\" is the log
+  writer's state here, not a panic and not a poisoned lock."
+  [reasons]
   (re-pattern (str (java.util.regex.Pattern/quote stop-prefix)
-                   "(" (str/join "|" (map #(java.util.regex.Pattern/quote %)
-                                          full-disk-stop-reasons))
+                   "(" (str/join "|" (map #(java.util.regex.Pattern/quote %) reasons))
                    ")")))
+
+(def full-disk-stop-line
+  (stop-line-of full-disk-stop-reasons))
+
+(def dead-lazyfs-stop-line
+  "The stop line of a node whose lazyfs died under it: the write that was on
+  its way is aborted, every later one finds the mount dead. No other file
+  system answers a write with either error."
+  (stop-line-of (stop-reasons ["Transport endpoint is not connected"
+                               "Software caused connection abort"])))
+
+(defn dead-lazyfs-stop-line?
+  "Is `line` of a queen.log the stop of a node that lost its lazyfs? Whether
+  the node did lose it is for the caller to know."
+  [line]
+  (boolean (and (re-find dead-lazyfs-stop-line line)
+                (not (re-find #"panicked at|NA-QLOG-I1" line)))))
 
 (defn- cut-stop-line?
   "The stop line cut short by the full disk it reports: the line goes on, from
   where it was cut, with the next line's timestamp (written once the fault
-  freed the disk), or ends there; what it says of the reason is the start of
-  one of full-disk-stop-reasons. Campaign 3, diskfull-pipeline-fix: `...why=raft
-  log write faile2026-11-15T18:00:00.020016484Z  WARN rsm: raft storage
-  pressure changed ...`."
+  freed the disk), or ends there; what is left of it is the start of the stop
+  line with one of full-disk-stop-reasons. Campaign 3, diskfull-pipeline-fix:
+  `...why=raft log write faile2026-11-15T18:00:00.020016484Z  WARN rsm: raft
+  storage pressure changed ...`. The cut can come before the reason too
+  (campaign 16, diskfull-pipeline: `raft log writer poisoned; no2026-12-25T...`):
+  only a full disk cuts a line."
   [line]
-  (when-let [i (str/index-of line stop-prefix)]
-    (let [tail (subs line (+ i (count stop-prefix)))
+  ; Cut before `poison` it is no line that the panic checker looks at.
+  (when-let [i (str/index-of line "raft log writer poison")]
+    (let [tail (subs line i)
           m    (re-matcher #"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}" tail)
           said (if (.find m) (subs tail 0 (.start m)) tail)]
-      (boolean (some #(and (str/starts-with? % said) (not= % said)) full-disk-stop-reasons)))))
+      (boolean (some #(and (str/starts-with? % said) (not= % said))
+                     (map #(str stop-prefix %) full-disk-stop-reasons))))))
 
 (defn full-disk-stop-line?
   "Is `line` of a queen.log the stop a full disk causes, in a test whose

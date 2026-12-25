@@ -465,12 +465,20 @@
       (throw (ex-info (str node ": " why) {:type ::stuck, :node node}))
       (keyword out))))
 
+(declare lazyfs kill-node!)
+
 (defn start-node!
   "Starts run.sh unless queen already runs here, or run.sh is about to start
   it again (start-script). --standby-seed: a node of the standby stays down
   until the failover nemesis seeds the standby, whichever fault would start
-  it before (a start of the kill nemesis, a restart, an upgrade)."
+  it before (a start of the kill nemesis, a restart, an upgrade).
+
+  With --lazyfs, a node whose lazyfs has died gets it back first, and a broker
+  that still runs there ends: it has stopped, its files are gone."
   [test node]
+  (when-let [lfs (lazyfs test)]
+    (when-not (qlazyfs/mounted? lfs)
+      (kill-node! test node)))
   (c/su
     (if (and (:standby-seed test) (standby? test node) (not (seed-started?))
              (not (running?)))
@@ -496,13 +504,15 @@
   "kill -9 run.sh and every queen process, and wait until they are gone
   (kill-script); an exception when they are not. With --lazyfs the kill is a
   power loss: lazyfs then forgets every write the node had not fsynced, which
-  must not happen under a broker that still runs."
+  must not happen under a broker that still runs. A lazyfs that has died has
+  forgotten them already: it is mounted again."
   [test node]
   (c/su (script-answer node (c/exec :bash :-c (kill-script node-process))))
   (if-let [lfs (lazyfs test)]
-    (if (qlazyfs/mounted? lfs)
-      {:killed true, :power-loss (qlazyfs/power-loss! lfs)}
-      :killed)
+    {:killed     true
+     :power-loss (if (qlazyfs/mounted? lfs)
+                   (qlazyfs/power-loss! lfs)
+                   (qlazyfs/mount-again! lfs))}
     :killed))
 
 (def hog-file     "/opt/queen-hog")
@@ -850,13 +860,13 @@
                             "ls -laR " data-dir " > " ls-file " 2>&1; true"))))
     ; The final cache usage goes into lazyfs.log, for the lazyfs checker.
     (when-let [lfs (lazyfs test)]
-      (when (qlazyfs/mounted? lfs)
-        (meh (qlazyfs/usage! lfs))))
+      (meh (when (qlazyfs/mounted? lfs)
+             (qlazyfs/usage! lfs))))
     (cond-> {log-file   "queen.log"
              ls-file    "data-ls.txt"
              state-file "raft-state.json"
              run-sh     "run.sh"}
-      (lazyfs test) (assoc (:log-file (lazyfs test)) "lazyfs.log")
+      (lazyfs test) (assoc (qlazyfs/whole-log! (lazyfs test)) "lazyfs.log")
       ; W19: the SDK runners' JSON lines and logs.
       (= :feedstream (:workload test)) (merge (runners/log-files))))
 

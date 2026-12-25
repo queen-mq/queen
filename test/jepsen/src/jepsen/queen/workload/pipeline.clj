@@ -276,6 +276,12 @@
                                        (= "rejected_ack" (get-in ph [:error 1 :reason]))))
                 at-clock (filterv retried? phantom)
                 phantom  (vec (remove retried? phantom))
+                ; What at-clock lists did commit, and a counter read may see it.
+                ; Until 2026-12-25 it was no part of the bounds in 5: one such
+                ; transaction made each later read of its counter wrong
+                ; (campaign 16, long-pipeline: 417 reads).
+                at-clock-ids (set (map (comp :id :out) at-clock))
+                may-have?    #(or (#{:ok :info} (:type %)) (at-clock-ids (:id (:value %))))
                 missing  (->> procs
                               (filter #(and (= :ok (:type %)) (<= (:time %) end-inv)))
                               (remove #(out-ids (:id (:value %))))
@@ -302,7 +308,7 @@
                                                 lower (count (filter #(and (= :ok (:type %))
                                                                            (< (:time %) (:time inv)))
                                                                      ps))
-                                                upper (count (filter #(and (#{:ok :info} (:type %))
+                                                upper (count (filter #(and (may-have? %)
                                                                            (< (::inv-time %) (:time rd)))
                                                                      ps))]
                                           :when (not (<= lower v upper))]

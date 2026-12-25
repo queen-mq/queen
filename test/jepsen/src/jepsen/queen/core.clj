@@ -15,6 +15,7 @@
             [jepsen.tests.kafka :as kafka]
             [jepsen.queen [db :as db]
                           [http :as qh]
+                          [lazyfs :as qlazyfs]
                           [moves :as moves]
                           [namespaces :as nsm]
                           [nemesis :as qn]
@@ -142,10 +143,21 @@
                                  history)
                        opts)))))
 
+(defn lazyfs-deaths
+  "How often the lazyfs of `node` died in the test: once before every mount but
+  the first. The kill that comes before the logs are collected mounts it again
+  too."
+  [test node]
+  (let [log (store/path test node "lazyfs.log")]
+    (if (.exists log)
+      (max 0 (dec (count (re-seq qlazyfs/mount-line (slurp log)))))
+      0)))
+
 (defn lazyfs-checker
   "With --lazyfs: every node's lazyfs.log must show the cache never full (a
   full cache writes straight through and the power losses lose nothing), and
-  says how many power losses actually dropped un-fsynced bytes."
+  says how many power losses actually dropped un-fsynced bytes. :deaths counts
+  the crashes of lazyfs itself: a power loss that no fault asked for."
   []
   (reify checker/Checker
     (check [this test history opts]
@@ -176,7 +188,8 @@
                                :clears        (count (filter #(re-find #"cache is cleared" %)
                                                              lines))
                                :lossy-clears  (count (filter pos? losses))
-                               :lost-bytes    (reduce + 0 losses)}])))
+                               :lost-bytes    (reduce + 0 losses)
+                               :deaths        (lazyfs-deaths test node)}])))
               worst (reduce max 0.0 (map :max-usage-pct (vals per-node)))]
           {:valid?        (and (= (count per-node) (count (:nodes test)))
                                (< worst 99.0))
@@ -230,7 +243,10 @@
   A second exception, with --nemesis disk-full only: the line of a node that
   stops because its raft log could not be written for lack of space
   (qn/full-disk-stop-line?). It says \"poisoned\" of the log writer, and it is
-  the stop the docs promise at 100%, not a panic."
+  the stop the docs promise at 100%, not a panic.
+
+  A third, with --lazyfs only: the same stop of a node whose lazyfs died
+  (lazyfs-deaths): it lost its disk, and stopping is all it can do."
   []
   (reify checker/Checker
     (check [this test history opts]
@@ -257,8 +273,12 @@
                                   (doall (filter #(re-find stop-line %)
                                                  (line-seq r))))]
                        {:node node, :line line})
-            excused? (fn [m] (or (refused? m)
-                                 (qn/full-disk-stop-line? (:faults test) (:line m))))
+            lost-disk? (memoize (fn [node]
+                                  (and (:lazyfs test) (pos? (lazyfs-deaths test node)))))
+            excused? (fn [{:keys [node line] :as m}]
+                       (or (refused? m)
+                           (qn/full-disk-stop-line? (:faults test) line)
+                           (and (qn/dead-lazyfs-stop-line? line) (lost-disk? node))))
             {excused true, matches false} (group-by (comp boolean excused?) found)]
         {:valid?  (empty? matches)
          :count   (count matches)

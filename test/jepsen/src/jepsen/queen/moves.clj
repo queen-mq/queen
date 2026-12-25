@@ -106,6 +106,16 @@
   "What a move of the tenant's home names as its namespace."
   "")
 
+(defn started-id
+  "The id of the move that a call started, off the call's answer, or nil when
+  it started none. A refusal can name a move too: the one that is in the way
+  (409 move_running). Until 2026-12-25 an undo refused so was taken for that
+  move, and the owner check went by an undo that nobody made (campaign 16,
+  mv-home-kvttl-move-c3)."
+  [r]
+  (when (some-> r :status long #{200 201 202})
+    (or (get-in r [:body :id]) (get-in r [:body :move]))))
+
 (defn- start!
   "Starts a move of a random movable namespace, or of the tenant's home
   (--move-home), to another sub-cluster. Back
@@ -146,8 +156,7 @@
                                                   (str (qh/broker-url node) "/api/v1/cluster/moves/"
                                                        (:id prev) "/undo")
                                                   nil 10000)))))
-            id (when (some-> r :status long #{200 201 202})
-                 (or (get-in r [:body :id]) (get-in r [:body :move])))]
+            id (started-id r)]
         (if id
           (cond-> {:id id, :ns ns, :from from, :to to, :via via}
             (and skip? (not= via :undo)) (assoc :skipConsumed true)
@@ -252,9 +261,8 @@
                             (let [r (any-node test #(answer
                                                       (fn [] (qh/request! @http :post
                                                                           (str (qh/broker-url %) "/api/v1/cluster/moves/" id "/undo")
-                                                                          nil 10000))))
-                                  uid (or (get-in r [:body :id]) (get-in r [:body :move]))]
-                              {:status (:status r), :id uid}))
+                                                                          nil 10000))))]
+                              {:status (:status r), :id (started-id r)}))
                     stuck (< 180e9 (- (System/nanoTime) (long (:started m))))]
                 (when (and ended (contains? nsm/move-took-steps step))
                   (swap! state assoc-in [:last-took (:ns m)]
