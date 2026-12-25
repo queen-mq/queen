@@ -25,6 +25,7 @@ use crate::rsm::facade::{
 };
 
 mod changes;
+mod cut_off;
 
 async fn close_all(nodes: Vec<Arc<RaftFacade>>, dirs: Vec<PathBuf>) {
     for n in nodes {

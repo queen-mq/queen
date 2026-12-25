@@ -2104,11 +2104,6 @@ fn target_of(req: &ApiReq) -> Target {
     }
 }
 
-/// Whether a route looks for one thing by its id, which any group may have.
-pub(crate) fn finds_by_id(req: &ApiReq) -> bool {
-    matches!(target_of(req), Target::Partition(_) | Target::Search)
-}
-
 /// A delete of a queue itself (`DELETE /api/v1/resources/queues/<q>`), not of
 /// something under it.
 fn is_queue_delete(req: &ApiReq) -> bool {

@@ -85,25 +85,29 @@ impl RaftFacade {
     /// A route's answer. "Not found" is said of the cluster, by a node whose
     /// own copy may be behind: a write is answered before it applies here, and
     /// by other nodes. So the node catches up and looks once more. When it
-    /// cannot, a call that looks for one thing by its id gets that error: the
-    /// router would take a "not found" for the group's word, and until
-    /// 2026-12-23 it answered it to the client while the group that had the
-    /// thing had no leader.
+    /// cannot, that is the answer, and the call is sent again. Until 2026-12-25
+    /// it was so only for a thing looked for by its id: a node that was cut off
+    /// from its cluster said "not found" of whatever the cluster had made since,
+    /// as of a stream's new partition (Jepsen `mv-streams-part`).
     pub(super) async fn api_impl(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
-        let out = self.api_once(ctx.clone(), &req).await?;
-        if out.status != 404 {
-            return Ok(out);
+        let no_such_route = || {
+            let body = json!({"code":"no_such_route","error":"not found","path":req.path});
+            ApiOut::json(404, body.to_string())
+        };
+        match self.api_once(ctx.clone(), &req).await? {
+            None => return Ok(no_such_route()),
+            Some(out) if out.status != 404 => return Ok(out),
+            Some(_) => {}
         }
-        match self.linearizable(&ctx).await {
-            Ok(()) => self.api_once(ctx, &req).await,
-            Err(e) if crate::rsm::facade::groups::nsroute::finds_by_id(&req) => Err(e),
-            Err(_) => Ok(out),
-        }
+        self.linearizable(&ctx).await?;
+        let out = self.api_once(ctx, &req).await?;
+        Ok(out.unwrap_or_else(no_such_route))
     }
 
-    async fn api_once(&self, ctx: ReqCtx, req: &ApiReq) -> Result<ApiOut, RsmError> {
+    /// What this node's own copy says. `None`: there is no such route.
+    async fn api_once(&self, ctx: ReqCtx, req: &ApiReq) -> Result<Option<ApiOut>, RsmError> {
         self.serves_route(&ctx, req).await?;
-        match (req.method.as_str(), req.path.as_str()) {
+        let out = match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/api/v1/configure") => self.api_configure(ctx, &req.body).await,
             ("GET", "/api/v1/resources/queues") => {
                 self.api_list_queues(ctx, req.query.as_deref()).await
@@ -195,16 +199,9 @@ impl RaftFacade {
             }
             ("POST", "/streams/v1/claim") => self.api_streams_claim(ctx, &req.body).await,
             ("POST", "/streams/v1/cycle") => self.api_streams_cycle(ctx, &req.body).await,
-            _ => {
-                if let Some(out) = self.api_dynamic(&ctx, req).await? {
-                    return Ok(out);
-                }
-                Ok(ApiOut::json(
-                    404,
-                    json!({"code":"no_such_route","error":"not found","path":req.path}).to_string(),
-                ))
-            }
-        }
+            _ => return self.api_dynamic(&ctx, req).await,
+        };
+        out.map(Some)
     }
 
     /// [`Self::submit_effects`] for a test that writes state no route writes
