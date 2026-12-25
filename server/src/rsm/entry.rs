@@ -1070,6 +1070,15 @@ impl Entry {
         e
     }
 
+    /// Give back the room that [`Entry::with_capacity`] made and the cycle did
+    /// not use: its commands that were refused, or put off to the next one. An
+    /// entry is kept until every node has it, and the raft log's cache counts
+    /// what it carries only ([`Effect::mem_bytes`]).
+    pub fn fit(&mut self) {
+        self.commands.shrink_to_fit();
+        self.effects.shrink_to_fit();
+    }
+
     /// Append a planned command with its effects, keeping `kinds_version` and
     /// the command's span right. The ONLY way the planner should build an
     /// entry: spans stay contiguous and cover every effect by construction.

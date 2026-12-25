@@ -30,11 +30,13 @@ use crate::rsm::apply::{
     self, state_digest, Applier, Committed as ApplyCommitted, NoNotify, SystemClock,
 };
 use crate::rsm::batcher::{
-    self, Batcher, BatcherConfig, Command, CommandTx, LinkBoot, Reply, Submission,
+    self, plan_cycle_blocking, Batcher, BatcherConfig, Command, CommandTx, KeepCfg, LinkBoot,
+    PlannerState, Reply, Submission,
 };
+use crate::rsm::dedup::DedupFront;
 use crate::rsm::effect::Effect;
 use crate::rsm::entry::{decode_entry, Outcome, PushVerdict};
-use crate::rsm::planner::{EffectsCommand, PushCommand};
+use crate::rsm::planner::{EffectsCommand, PlanConfig, PushCommand};
 use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::fake::{FakeReplicator, Step};
 use crate::rsm::replicator::local::{LocalReplicator, NoWaker, OpenConfig};
@@ -848,6 +850,49 @@ async fn a_request_id_replay_returns_the_recorded_outcome_and_plans_nothing() {
     );
 
     fx.close().await;
+}
+
+/// An entry is made with room for every command that waits, and keeps only what
+/// it uses: here one of a thousand is logged, and the others are sent-again
+/// copies of it. A leader has an entry in memory until every node has it, and
+/// the raft log's cache does not count empty room against its cap. Until
+/// 2026-12-25 each entry kept it: 3.5 MB while 4,096 commands waited, however
+/// few of them it carried.
+#[test]
+fn an_entry_keeps_no_room_for_the_commands_it_does_not_carry() {
+    let dir = scratch("room");
+    let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("store"));
+    for threads in [1, 4] {
+        let batch = vec![push(7, "q", "p0", &["a"]); 1_000];
+        let out = plan_cycle_blocking(
+            &store,
+            &Arc::new(DedupFront::disabled()),
+            &mut PlannerState::default(),
+            KeepCfg {
+                epoch: 0,
+                verify: true,
+                reset_every: 0,
+            },
+            threads,
+            None,
+            Vec::new(),
+            batch,
+            PlanConfig::default(),
+            1_700_000_000_000_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let entry = out.expect("a cycle").entry.expect("an entry");
+        assert_eq!(entry.commands.len(), 1, "{threads} planning threads");
+        let room = (entry.commands.capacity(), entry.effects.capacity());
+        let used = (entry.commands.len(), entry.effects.len());
+        assert_eq!(room, used, "{threads} planning threads");
+    }
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// §10.1: the driver proposes a `RequestIdsExpire` step on its own cadence,

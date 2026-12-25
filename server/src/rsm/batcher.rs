@@ -1905,6 +1905,7 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
         let entry = if entry.commands.is_empty() {
             None
         } else {
+            entry.fit();
             Some(Arc::new(entry))
         };
 
