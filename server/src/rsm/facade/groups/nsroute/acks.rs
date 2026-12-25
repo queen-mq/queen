@@ -227,10 +227,8 @@ impl GroupRouter {
                 }
             }
         }
-        // Not found: it went on from the group that was asked once more, or this
-        // node has just started and may not know every sub-cluster.
-        let knows_all = self.cluster.as_ref().is_none_or(|view| view.heard());
-        found.unsure = !left.is_empty() && (found.unsure || !asks.is_empty() || !knows_all);
+        // Not found: it went on from the group that was asked once more.
+        found.unsure = !left.is_empty() && (found.unsure || !asks.is_empty());
         found
     }
 

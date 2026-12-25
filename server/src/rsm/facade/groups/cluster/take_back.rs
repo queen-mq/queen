@@ -951,8 +951,9 @@ impl GroupRouter {
             }
         } else {
             // The catalog's row, when it is later than all this node knows.
+            let known = view.home_of(&m.tenant).map_or(0, |(_, version)| version);
             let home = match copy.homes.get(&m.tenant) {
-                Some(h) if h.version > view.home_of(&m.tenant).1 => h.sub_cluster,
+                Some(h) if h.version > known => h.sub_cluster,
                 _ => self.default_group(&m.tenant),
             };
             if home == m.to && there.is_empty() {

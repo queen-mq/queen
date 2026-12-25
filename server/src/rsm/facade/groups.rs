@@ -242,6 +242,11 @@ pub fn placement_with(
     }
 }
 
+/// The number that stands for the sub-clusters a node does not know (yet). It
+/// goes for one that is down: its handle reaches nobody, and whoever calls it is
+/// told to send the call again.
+pub(crate) const UNKNOWN: usize = usize::MAX;
+
 /// Several groups behind one [`Rsm`].
 pub struct GroupRouter {
     /// Who answers for each group number, and whether this node runs it:
@@ -259,6 +264,8 @@ pub struct GroupRouter {
     /// Every tenant's namespace catalog as this node last read it
     /// ([`nsroute`]): used only with namespace groups.
     catalogs: Arc<nsroute::Catalogs>,
+    /// The handle of [`UNKNOWN`].
+    unknown: Arc<dyn Rsm>,
     /// Which group had each stream query last.
     queries: streams::Queries,
     /// Steps across namespaces this node ran, by how they ended, and the
@@ -356,6 +363,7 @@ impl GroupRouter {
             notifier,
             overrides,
             catalogs: Default::default(),
+            unknown: Arc::new(remote::RemoteGroup::new(UNKNOWN, Vec::new(), None)),
             queries: Default::default(),
             steps: Default::default(),
             cluster: None,
@@ -374,10 +382,13 @@ impl GroupRouter {
         self.table.load_full()
     }
 
-    /// Group `g`'s handle. A number past the table is a broken caller, as an
-    /// index past a vector was.
+    /// Group `g`'s handle, or [`UNKNOWN`]'s. Another number past the table is a
+    /// broken caller, as an index past a vector was.
     pub(crate) fn group(&self, g: usize) -> Arc<dyn Rsm> {
-        self.table().groups[g].clone()
+        match g {
+            UNKNOWN => self.unknown.clone(),
+            _ => self.table().groups[g].clone(),
+        }
     }
 
     /// Group `g`'s handle, when the table has it.
@@ -431,18 +442,23 @@ impl GroupRouter {
     /// The group number of `tenant`'s default namespace (its home sub-cluster):
     /// honours the highest-versioned home known from either a `WrongGroup`
     /// redirect (`Catalogs`) or the cluster catalog (`CatalogCopy.homes` /
-    /// `default_home`), falling back to static tenant hashing / pins.
+    /// `default_home`), falling back to static tenant hashing / pins without a
+    /// catalog. [`UNKNOWN`] on a node of sub-clusters that has no copy of the
+    /// catalog yet, or no way to the home that the copy names.
+    ///
+    /// Until 2026-12-25 it was sub-cluster 0 then. A node of that one, whose
+    /// copy was lost with the power, so answered for the whole cluster by its
+    /// own rows, until the catalog had answered it: a stream that lives in
+    /// another sub-cluster was "not found" (Jepsen `mv-streams-lz-kill`).
     fn default_group(&self, tenant: &str) -> usize {
         // Nearly every request asks this, often once per item, on every core:
         // the table, the learned homes and the catalog's homes are each read
         // through a snapshot swapped whole on a change, with no lock.
         let n = self.group_count();
-        let learned = self.catalogs.home_of(tenant).filter(|(g, _)| *g < n);
-        let from_cluster = self
-            .cluster
-            .as_ref()
-            .map(|v| v.home_of(tenant))
-            .filter(|(g, _)| *g < n);
+        let reach = |(g, version)| (if g < n { g } else { UNKNOWN }, version);
+        let learned = self.catalogs.home_of(tenant).map(reach);
+        let from_cluster = self.cluster.as_ref().map(|v| v.home_of(tenant));
+        let from_cluster = from_cluster.map(|home| home.map_or((UNKNOWN, 0), reach));
         match (learned, from_cluster) {
             (Some((lg, lv)), Some((cg, cv))) => {
                 if lv >= cv {
@@ -455,6 +471,14 @@ impl GroupRouter {
             (None, Some((cg, _))) => cg,
             (None, None) => group_of(tenant, self.tenant_groups, &self.overrides),
         }
+    }
+
+    /// Whether this node knows every group there is. One of sub-clusters does
+    /// once the catalog has answered it ([`cluster::ClusterView::heard`]): a
+    /// sub-cluster can have joined while it was down. To be read before the
+    /// table, which has them all by then.
+    fn knows_all(&self) -> bool {
+        self.cluster.as_ref().is_none_or(|view| view.heard())
     }
 
     fn pick(&self, tenant: &str) -> Arc<dyn Rsm> {

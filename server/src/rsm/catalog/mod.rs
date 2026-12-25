@@ -18,6 +18,7 @@
 //! Raft log.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -762,12 +763,20 @@ impl CatalogCopy {
         Some(copy)
     }
 
-    /// Write the copy for the next boot (a temporary file, then a rename).
+    /// Write the copy for the next boot: a temporary file, then a rename, and
+    /// both are on the disk when this returns. Until 2026-12-25 they were left to
+    /// the system, and a power loss took the copy with it.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let tmp = path.with_extension("tmp");
         let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, path)
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        match path.parent() {
+            Some(dir) => std::fs::File::open(dir)?.sync_all(),
+            None => Ok(()),
+        }
     }
 }
 

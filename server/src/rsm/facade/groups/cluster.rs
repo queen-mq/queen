@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
+
 use crate::rsm::catalog::{
     self as cat, CatalogCopy, ClusterOut, ClusterReq, NodeReport, NodeRow, PairLoad, ReportIn,
     SubState,
@@ -167,15 +169,15 @@ impl ClusterView {
     }
 
     /// `tenant`'s home as this node's catalog copy records it (its `homes`
-    /// row, else `default_home` at version 0). The router asks it for nearly
-    /// every request: it reads the copy's home index, a snapshot swapped whole
-    /// by each write that changes it, with no lock and no clone.
-    pub fn home_of(&self, tenant: &str) -> (usize, u64) {
+    /// row, else `default_home` at version 0). `None` while the node has no copy
+    /// of the catalog: on its first start, or when the copy on its disk is lost,
+    /// until the catalog has answered it. The router asks it for nearly every
+    /// request: it reads the copy's home index, a snapshot swapped whole by each
+    /// write that changes it, with no lock and no clone.
+    pub fn home_of(&self, tenant: &str) -> Option<(usize, u64)> {
         let ix = self.copy.homes.load();
-        ix.homes
-            .get(tenant)
-            .copied()
-            .unwrap_or((ix.default_home, 0))
+        let home = ix.homes.get(tenant).copied();
+        home.or(ix.default_home.map(|n| (n, 0)))
     }
 
     /// Whether sub-cluster `n` is retired, or `None` when this node's copy of
@@ -187,10 +189,11 @@ impl ClusterView {
     }
 
     /// Whether the catalog has answered this node since it started, and the
-    /// router's table is made from that. Until then a sub-cluster that joined
-    /// while the node was down is not known here.
+    /// router's table is made from that: whoever reads `true` here reads that
+    /// table after it. Until then a sub-cluster that joined while the node was
+    /// down is not known here.
     pub(super) fn heard(&self) -> bool {
-        self.heard.load(std::sync::atomic::Ordering::Relaxed)
+        self.heard.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Each sub-cluster's latest leader node id as learned from catalog
@@ -266,6 +269,24 @@ impl ClusterView {
         for (key, value, version) in written {
             copy.put_limit(&key, value, version);
         }
+    }
+
+    /// Take in the rows of a member's answer to a report. Whether anything
+    /// changed. `anew`: they are the whole catalog, and nothing of the copy
+    /// before stays. A row that this node wrote meanwhile can be missing then,
+    /// for one report: an answer has every row up to its version, so a row that
+    /// is not in it was written after it, above the new copy's version, and the
+    /// next report asks for it.
+    fn take_in(&self, rows: &[cat::CatalogRow], anew: bool) -> bool {
+        let mut copy = self.copy.write().unwrap_or_else(|e| e.into_inner());
+        if !anew {
+            return copy.apply(rows);
+        }
+        let mut now = CatalogCopy::default();
+        now.apply(rows);
+        let changed = *copy != now;
+        *copy = now;
+        changed
     }
 
     /// Take in a row that this node has just written ([`CatalogCopy::note`]).
@@ -650,7 +671,7 @@ impl GroupRouter {
     /// in. How many members answered.
     ///
     /// A report asks for the rows above the version of this node's copy. Three
-    /// ask for the whole catalog, and the copy is made anew from the answers:
+    /// ask for the whole catalog, and the copy is made anew from the first answer:
     /// the node's first one, the one after an answer whose version is below what
     /// this node had, and the one after a round that no member answered.
     ///
@@ -681,12 +702,14 @@ impl GroupRouter {
             });
             view.ask(i, ctx(), req)
         });
-        let answers = futures_util::future::join_all(calls).await;
+        // Taken in as they come: until the first one this node does not know
+        // what there is beside its own sub-cluster, and a member that is down is
+        // waited for as long as the call has.
+        let mut answers: FuturesUnordered<_> = calls.collect();
         let mut answered = 0;
         let mut changed = false;
         let mut went_back = false;
-        let mut anew = CatalogCopy::default();
-        for a in answers {
+        while let Some(a) = answers.next().await {
             let counter = if a.is_ok() {
                 &view.reports_ok
             } else {
@@ -707,27 +730,17 @@ impl GroupRouter {
                         }
                     }
                     went_back |= out.version < have;
-                    if whole {
-                        anew.apply(&out.rows);
-                    } else {
-                        let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
-                        changed |= copy.apply(&out.rows);
+                    if view.take_in(&out.rows, whole && answered == 1) {
+                        changed = true;
+                        self.refresh_table();
                     }
+                    view.heard.store(true, std::sync::atomic::Ordering::Release);
                 }
                 Ok(other) => {
                     tracing::warn!(target: "rsm", answer = ?other, "cluster: a catalog member answered a report with something else")
                 }
                 Err(e) => log_unanswered(&e),
             }
-        }
-        if whole && answered > 0 {
-            // Nothing of the old copy stays. A row that this node wrote meanwhile
-            // can be missing for one report: an answer has every row up to its
-            // version, so a row that is in none was written after them, above
-            // the new copy's version, and the next report asks for it.
-            let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
-            changed = *copy != anew;
-            *copy = anew;
         }
         let again = went_back || answered == 0;
         view.whole
@@ -770,16 +783,16 @@ impl GroupRouter {
                 }
             }
         }
-        if changed {
-            self.refresh_table();
-            if let Some(path) = &view.path {
-                if let Err(e) = view.copy().save(path) {
-                    tracing::warn!(target: "rsm", error = %e, "cluster: the catalog copy could not be written");
-                }
+        if let Some(path) = view.path.clone().filter(|_| changed) {
+            // It waits for the disk.
+            let copy = view.copy();
+            let saved = tokio::task::spawn_blocking(move || copy.save(&path)).await;
+            let saved = saved.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            if let Err(e) = saved {
+                tracing::warn!(target: "rsm", error = %e, "cluster: the catalog copy could not be written");
             }
         }
         if answered > 0 {
-            view.heard.store(true, std::sync::atomic::Ordering::Relaxed);
             view.start_with_leaders().await;
             self.level_limits(&view).await;
         }
@@ -802,9 +815,9 @@ impl GroupRouter {
             loop {
                 let Some(r) = me.upgrade() else { return };
                 r.report_once().await;
-                // Namespaces are not served here before the catalog has answered:
-                // it is asked again at once.
-                let waits = r.group(r.local_sub_cluster()).waits_for_take_backs();
+                // Some calls are not answered here before the catalog has
+                // answered: it is asked again at once.
+                let waits = !r.knows_all() || r.group(r.local_sub_cluster()).waits_for_take_backs();
                 drop(r);
                 let pause = if waits {
                     Duration::from_secs(1)
@@ -1114,7 +1127,6 @@ impl GroupRouter {
     /// within a client's 3 s (Jepsen mv-eph-step, 2026-12-21: 180 s). A
     /// write is sent to one member at a time: sent twice, it may land twice.
     pub(super) async fn ask_catalog(&self, req: ClusterReq) -> Result<ClusterOut, RsmError> {
-        use futures_util::StreamExt;
         let Some(view) = &self.cluster else {
             return Err(RsmError::Rejected {
                 code: "no_catalog".into(),
@@ -2236,6 +2248,15 @@ impl GroupRouter {
         } else {
             self.namespace_group(&tctx, ns).await
         };
+        if from == super::UNKNOWN {
+            return Ok(refusal(
+                503,
+                "unknown_sub_cluster",
+                "this node has not learned yet where the namespace lives; try again in 5 seconds"
+                    .to_string(),
+                Value::Null,
+            ));
+        }
         if from == to {
             return Ok(refusal(
                 409,
@@ -3222,14 +3243,24 @@ mod whole_cluster_tests {
     /// no longer gives (or misses a new one).
     #[test]
     fn the_home_index_follows_every_write_of_the_copy() {
-        let cell = CopyCell::new(two_sub_clusters());
+        let mut copy = two_sub_clusters();
+        copy.subs.insert(
+            0,
+            cat::SubClusterRow {
+                id: 0,
+                state: SubState::Active,
+                created_us: 1,
+                retired_us: None,
+            },
+        );
+        let cell = CopyCell::new(copy);
         let ix = |c: &CopyCell| {
             let i = c.homes.load();
             (i.default_home, i.homes.get("acme").copied())
         };
-        assert_eq!(ix(&cell), (0, None));
+        assert_eq!(ix(&cell), (Some(0), None));
         cell.write().unwrap_or_else(|e| e.into_inner()).default_home = 1;
-        assert_eq!(ix(&cell), (1, None), "a new default home is seen");
+        assert_eq!(ix(&cell), (Some(1), None), "a new default home is seen");
         cell.write()
             .unwrap_or_else(|e| e.into_inner())
             .homes
@@ -3242,12 +3273,15 @@ mod whole_cluster_tests {
                     updated_us: 0,
                 },
             );
-        assert_eq!(ix(&cell), (1, Some((0, 3))), "a new home row is seen");
+        let seen = (Some(1), Some((0, 3)));
+        assert_eq!(ix(&cell), seen, "a new home row is seen");
         cell.write()
             .unwrap_or_else(|e| e.into_inner())
             .homes
             .clear();
-        assert_eq!(ix(&cell), (1, None), "a home row gone is gone");
+        assert_eq!(ix(&cell), (Some(1), None), "a home row gone is gone");
+        let nothing = CopyCell::new(CatalogCopy::default());
+        assert_eq!(ix(&nothing), (None, None), "no copy yet: no home is known");
     }
 
     fn two_sub_clusters() -> CatalogCopy {
@@ -3358,13 +3392,14 @@ struct CopyCell {
 }
 
 /// The homes of a catalog copy: `tenant -> (sub-cluster, version)` for each
-/// `homes` row, and the default home. And its sub-clusters, each with whether
-/// it is retired: one that is not is there only when a call can be sent to it
-/// ([`CatalogCopy::subs_to_ask`]).
+/// `homes` row, and the default home, or `None` of a copy that has nothing: one
+/// of the catalog lists a sub-cluster at least, that of the node that holds it.
+/// And its sub-clusters, each with whether it is retired: one that is not is
+/// there only when a call can be sent to it ([`CatalogCopy::subs_to_ask`]).
 #[derive(Debug, Default, PartialEq)]
 struct HomeIndex {
     homes: std::collections::HashMap<String, (usize, u64)>,
-    default_home: usize,
+    default_home: Option<usize>,
     retired: std::collections::BTreeMap<usize, bool>,
 }
 
@@ -3377,7 +3412,7 @@ impl HomeIndex {
                 .iter()
                 .map(|(t, h)| (t.clone(), (h.sub_cluster, h.version)))
                 .collect(),
-            default_home: copy.default_home,
+            default_home: (!copy.subs.is_empty()).then_some(copy.default_home),
             retired: copy
                 .subs
                 .iter()

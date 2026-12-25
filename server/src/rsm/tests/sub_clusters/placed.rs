@@ -54,7 +54,7 @@ async fn placed_in(nodes: &[Node], ns: &str, at: usize) {
 }
 
 /// Queue `queue` of namespace `ns`, configured through node `n`.
-async fn configured(n: &Node, queue: &str, ns: &str) {
+pub(super) async fn configured(n: &Node, queue: &str, ns: &str) {
     let body = json!({"queue": queue, "namespace": ns});
     let (s, b) = api(&*n.router, "POST", "/api/v1/configure", body).await;
     assert!(s < 300, "configure {queue}: {s} {b}");
@@ -129,7 +129,7 @@ async fn timer(n: &Node, txn: &str, ms: u64) {
 /// Order `k`, pushed and then handled as one step of stream query `query`
 /// through node `n`: its state, its message to the sink and its ack. The
 /// partition's id.
-async fn cycle(n: &Node, query: &str, k: u64) -> String {
+pub(super) async fn cycle(n: &Node, query: &str, k: u64) -> String {
     let (r, via) = (&n.router, format!("order {k} via node {}", n.id));
     assert!(push_order(r, k).await, "{via}");
     let end = Instant::now() + Duration::from_secs(60);
@@ -155,10 +155,24 @@ async fn cycle(n: &Node, query: &str, k: u64) -> String {
     pid
 }
 
-/// Sub-cluster 0 on one node, which is no member of the catalog.
+/// Sub-cluster 0 on one node, which is no member of the catalog. Nobody runs
+/// that: the node goes by the list on its disk, as one that starts again while
+/// the catalog is down.
 async fn one_node(tag: &str) -> (PathBuf, Node) {
     const ONE: &[u64] = &[4];
     let root = scratch(tag);
+    let sub = cat::SubClusterRow {
+        id: 0,
+        state: SubState::Active,
+        created_us: 1,
+        retired_us: None,
+    };
+    let mut list = cat::CatalogCopy::default();
+    list.subs.insert(0, sub);
+    let dir = root.join("node-4");
+    std::fs::create_dir_all(&dir).expect("node dir");
+    list.save(&dir.join("catalog-copy.json"))
+        .expect("the list on the disk");
     let node = open_nodes(&root, &node_ports(), ONE, 0, ONE)
         .await
         .remove(0);

@@ -15,6 +15,7 @@ use serde_json::json;
 use super::super::cluster::ClusterView;
 use super::super::GroupRouter;
 use super::*;
+use crate::namespaces::WrongGroup;
 use crate::rsm::catalog::{
     self as cat, CatalogRow, CatalogWrite, ClusterOut, ClusterReq, NodeRow, ReportOut,
     SubClusterRow, SubState,
@@ -226,16 +227,13 @@ fn router_of(catalog: &[&Member]) -> GroupRouter {
     GroupRouter::with_remote(vec![own], vec![true], 1, HashMap::new()).with_cluster(view)
 }
 
-/// A node learns from its reports who leads each sub-cluster: its first call
-/// goes there. Until 2026-12-23 it went to the sub-cluster's first node,
-/// whatever the reports said, and ended in `Timeout`.
-#[tokio::test]
-async fn a_report_brings_the_leader_that_calls_begin_with() {
-    // Group 1 of a node is reached at the node's port plus one.
-    let ports = free_port_runs(2, 2);
-    let at = |port: u16| format!("127.0.0.1:{port}");
-    let hung = Member::at(&at(ports[0] + 1), body(), true).await;
-    let well = Member::at(&at(ports[1] + 1), body(), false).await;
+fn at(port: u16) -> String {
+    format!("127.0.0.1:{port}")
+}
+
+/// The catalog's answer to a report: there is a sub-cluster 1, on two nodes with
+/// these base ports, and the second one leads it.
+fn a_sub_cluster(ports: &[u16]) -> Answer {
     let sub = SubClusterRow {
         id: 1,
         state: SubState::Active,
@@ -247,7 +245,7 @@ async fn a_report_brings_the_leader_that_calls_begin_with() {
         value,
         version,
     };
-    let said = ReportOut {
+    says(ClusterOut::Report(ReportOut {
         version: 3,
         rows: vec![
             row(cat::sub_key(1), json!(sub), 1),
@@ -256,8 +254,94 @@ async fn a_report_brings_the_leader_that_calls_begin_with() {
         ],
         refused: None,
         leaders: BTreeMap::from([(1, 2)]),
+    }))
+}
+
+/// A node that starts knows the sub-clusters once the first member of the
+/// catalog has answered. Until 2026-12-25 it was once each member had answered,
+/// or had not within 6 s.
+#[tokio::test]
+async fn one_answer_to_a_report_is_enough() {
+    let answer = || a_sub_cluster(&free_port_runs(2, 2));
+    let hung = Member::start(answer(), true).await;
+    let well = Member::start(answer(), false).await;
+    let router = router_of(&[&hung, &well]);
+    let knows = async {
+        while router.group_count() < 2 || !router.knows_all() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     };
-    let catalog = Member::start(says(ClusterOut::Report(said)), false).await;
+    tokio::select! {
+        n = router.report_once() => panic!("{n} answered, one hangs, and it knew nothing before"),
+        () = knows => {}
+    }
+}
+
+fn not_here() -> Answer {
+    Answer::Api {
+        status: 404,
+        body: "{}".into(),
+    }
+}
+
+/// `GET path`, asked of a router whose groups are these members.
+async fn get(groups: &[&Member], path: &str) -> Result<ApiOut, RsmError> {
+    let group =
+        |m: &&Member| -> Arc<dyn Rsm> { Arc::new(RemoteGroup::new(0, vec![m.addr.clone()], None)) };
+    let groups = groups.iter().map(group).collect();
+    let router = GroupRouter::with_namespaces(groups, 1, HashMap::new());
+    let req = ApiReq {
+        method: "GET".into(),
+        path: path.into(),
+        query: None,
+        body: Vec::new(),
+    };
+    router.api(ctx(), req).await
+}
+
+/// A group says that what is looked for is in a sub-cluster that this node does
+/// not know yet, and another group has no such thing: it is not "not found".
+#[tokio::test]
+async fn what_is_in_a_sub_cluster_not_known_yet_is_not_missing() {
+    let there = WrongGroup {
+        group: 2,
+        namespace: Some("billing".into()),
+        queue: None,
+        placed: true,
+        version: Some(3),
+    };
+    let refused = WireErr::Rejected(crate::namespaces::WRONG_GROUP.into(), there.message());
+    let left = Member::start(Answer::Err(refused), false).await;
+    let never = Member::start(not_here(), false).await;
+    let out = get(&[&left, &never], "/api/v1/messages/7/order-1").await;
+    assert!(matches!(out, Err(RsmError::Retry { .. })), "{out:?}");
+    assert_eq!((left.calls(), never.calls()), (1, 1), "each was asked");
+}
+
+/// A consumer group can be in any sub-cluster, and all are asked. While one of
+/// them has no leader, it is not "not found" for the others that do not have it.
+/// Until 2026-12-25 it was.
+#[tokio::test]
+async fn what_a_sub_cluster_that_is_down_may_have_is_not_missing() {
+    let never = Member::start(not_here(), false).await;
+    let down = Member::start(Answer::Err(WireErr::NoLeader), false).await;
+    let group = "/api/v1/consumer-groups/audit";
+    let out = get(&[&never, &down], group).await;
+    assert!(matches!(out, Err(RsmError::Retry { .. })), "{out:?}");
+    let out = get(&[&never, &never], group).await;
+    assert_eq!(out.expect("each says so").status, 404);
+}
+
+/// A node learns from its reports who leads each sub-cluster: its first call
+/// goes there. Until 2026-12-23 it went to the sub-cluster's first node,
+/// whatever the reports said, and ended in `Timeout`.
+#[tokio::test]
+async fn a_report_brings_the_leader_that_calls_begin_with() {
+    // Group 1 of a node is reached at the node's port plus one.
+    let ports = free_port_runs(2, 2);
+    let hung = Member::at(&at(ports[0] + 1), body(), true).await;
+    let well = Member::at(&at(ports[1] + 1), body(), false).await;
+    let catalog = Member::start(a_sub_cluster(&ports), false).await;
     let router = router_of(&[&catalog]);
     assert_eq!(router.report_once().await, 1);
     let out = push(&*router.group(1)).await;

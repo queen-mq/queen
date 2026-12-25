@@ -214,12 +214,12 @@ async fn a_row_from_right_before_a_nodes_own_comes_with_the_next_report() {
             let tenant = format!("{own:?}-{k}");
             write_home(&nodes, &tenant).await;
             let view = n.router.cluster_view().expect("a view");
-            assert_eq!(view.home_of(&tenant), (0, 0), "no report since");
+            assert_eq!(view.home_of(&tenant), Some((0, 0)), "no report since");
             if !writes(n, own, &source).await {
                 continue;
             }
             report_all(&[n]).await;
-            if view.home_of(&tenant) != (0, 1) {
+            if view.home_of(&tenant) != Some((0, 1)) {
                 missed.push(own);
             }
             break;
@@ -327,7 +327,8 @@ async fn every_node_follows_a_catalog_that_came_back_from_a_backup() {
     report_all(&[&nodes[3]]).await;
     let view = nodes[3].router.cluster_view().expect("a view");
     let homes = ["lost-0", "new"].map(|tenant| view.home_of(tenant));
-    assert_eq!(homes, [(0, 0), (0, 1)], "the lost home, and the new one");
+    let want = [Some((0, 0)), Some((0, 1))];
+    assert_eq!(homes, want, "the lost home, and the new one");
     has_the_catalog(&nodes, &nodes[3]).await;
 
     // The catalog is past the version that the two others had.

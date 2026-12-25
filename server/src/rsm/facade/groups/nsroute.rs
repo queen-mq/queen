@@ -62,7 +62,7 @@ use super::super::real::{
     PUSH_BINARY_FRAMES, PUSH_BINARY_MAGIC, PUSH_BINARY_SHORT, PUSH_BINARY_TXN, PUSH_BINARY_ZSTD,
 };
 use super::super::txn_body::{self, FrameGroup, TxnBody};
-use super::GroupRouter;
+use super::{GroupRouter, UNKNOWN};
 
 mod acks;
 mod names;
@@ -695,10 +695,11 @@ impl Way<'_> {
 }
 
 impl GroupRouter {
-    /// Whether this node runs namespace groups: only then is a call placed by
-    /// the objects it names rather than by its tenant.
+    /// Whether this node runs namespace groups, or does not know yet whether it
+    /// does ([`GroupRouter::knows_all`]): only then is a call placed by the
+    /// objects it names rather than by its tenant.
     pub(super) fn namespaces_on(&self) -> bool {
-        self.group_count() > self.tenant_groups
+        !self.knows_all() || self.group_count() > self.tenant_groups
     }
 
     /// `ctx.tenant`'s catalog: the cached copy, read again in the background
@@ -801,13 +802,13 @@ impl GroupRouter {
         self.catalogs.learn_all(&ctx.tenant, placed)
     }
 
+    /// The group that namespace `ns` lives in, or [`UNKNOWN`] when this node has
+    /// no way to it yet: a sub-cluster that has just joined.
     pub(super) fn group_of_ns(&self, cat: &Catalog, tenant: &str, ns: &str) -> usize {
-        match cat.namespaces.get(ns) {
+        match cat.namespaces.get(ns).or_else(|| cat.namespaces.get("")) {
             Some(g) if *g < self.group_count() => *g,
-            _ => match cat.namespaces.get("") {
-                Some(g) if *g < self.group_count() => *g,
-                _ => self.default_group(tenant),
-            },
+            Some(_) => UNKNOWN,
+            None => self.default_group(tenant),
         }
     }
 
@@ -2259,6 +2260,9 @@ impl GroupRouter {
                 left.retain(|h| *h != w.group);
                 if self.in_service(w.group) {
                     left.push_front(w.group);
+                } else if w.group >= self.group_count() {
+                    // It is there, and this node has no way to it yet.
+                    miss = Some(Err(lost_its_way()));
                 }
                 continue;
             }
@@ -2355,11 +2359,14 @@ impl GroupRouter {
     /// reach it is not done. Until 2026-12-23 it was every number of the
     /// router's table, which keeps the sub-clusters that are retired and has a
     /// place for each number up to the last: once one was retired, no consumer
-    /// group could be deleted.
+    /// group could be deleted. [`UNKNOWN`] is among them, at the end, while this
+    /// node may not know them all.
     fn group_order(&self, tenant: &str) -> Vec<usize> {
+        let unknown = (!self.knows_all()).then_some(UNKNOWN);
         let d = self.default_group(tenant);
         std::iter::once(d)
             .chain((0..self.group_count()).filter(|g| *g != d && self.in_service(*g)))
+            .chain(unknown.filter(|g| *g != d))
             .collect()
     }
 
@@ -2544,8 +2551,10 @@ impl GroupRouter {
         if self.is_local(g) {
             return None;
         }
-        let addrs = view.copy().http_addrs_of(g);
-        (!addrs.is_empty()).then_some(addrs)
+        // None, when this node has no way to it yet: the call is then sent to
+        // nobody, and not served. Until 2026-12-25 this node took it for its
+        // own, and what it took in found no consumer.
+        Some(view.copy().http_addrs_of(g))
     }
 
     /// What this node's own sub-cluster's rows say of ephemeral queue
@@ -2601,6 +2610,9 @@ impl GroupRouter {
         tenant: &str,
         bucket: u32,
     ) -> Result<Option<(String, usize)>, RsmError> {
+        if !self.knows_all() {
+            return Err(RsmError::Retry { leader_hint: None });
+        }
         if !self.namespaces_on() || self.group_count() <= 1 {
             return Ok(None);
         }
@@ -2772,6 +2784,8 @@ impl GroupRouter {
                 Ok(joined(s, v))
             }
             _ => match (raw_first, first_error) {
+                // The group that did not answer may have it.
+                (Some(out), Some(e)) if out.status == 404 => Err(e),
                 (Some(out), _) => Ok(out),
                 (None, Some(e)) => Err(e),
                 (None, None) => Ok(ApiOut::json(200, "{}")),
@@ -3037,6 +3051,9 @@ impl GroupRouter {
             };
         }
         let d = self.default_group(&tenant);
+        if d == UNKNOWN {
+            return Err(lost_its_way());
+        }
         let groups = json!({
             "default": d,
             "tenantGroups": self.tenant_groups,
@@ -3226,6 +3243,7 @@ impl GroupRouter {
         qs.sort_by(|a, b| a["queue"].as_str().cmp(&b["queue"].as_str()));
         // By number, so that every node makes the same map.
         let mut order = self.group_order(&ctx.tenant);
+        order.retain(|g| *g != UNKNOWN);
         order.sort_unstable();
         let asks = order.into_iter().map(|g| self.group_route(ctx, g));
         let routes: Vec<Value> = futures_util::future::join_all(asks).await;
