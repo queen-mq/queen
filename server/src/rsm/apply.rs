@@ -3491,9 +3491,10 @@ impl<'s, S: Store> Applier<'s, S> {
         const SEGLOC: u8 = 2;
         const DEDUP: u8 = 3;
         const TXNS: u8 = 4;
-        /// The partition's rows about segment files, which no node keeps any
-        /// more: nothing to sweep.
-        const RETIRED: u8 = 5;
+        /// From cluster version 10 on ([`Applier::sweep_streams`]). Until
+        /// then the byte stands for the partition's rows about segment files,
+        /// which no node keeps any more: nothing to sweep.
+        const STREAMS: u8 = 5;
         const COUNTERS: u8 = 6;
         const DONE: u8 = 7;
 
@@ -3519,7 +3520,7 @@ impl<'s, S: Store> Applier<'s, S> {
                     let prefix = keys::txns_prefix(pid);
                     self.sweep_step(Keyspace::Txns, &prefix, &from, left)?
                 }
-                RETIRED => (0, None),
+                STREAMS => self.sweep_streams(pid, &from, left)?,
                 COUNTERS => {
                     let prefix = keys::counter_partition_prefix(pid);
                     // PERF-D: drop any pending counter delta of this partition
@@ -3569,6 +3570,40 @@ impl<'s, S: Store> Applier<'s, S> {
         let start = if from.is_empty() { prefix } else { from };
         let (n, next) = self.writes.delete_range(ks, start, prefix, limit)?;
         Ok((n, next))
+    }
+
+    /// The state that streams keep on a partition: its open windows. The rows
+    /// sort by query first, so each query that has any is asked for this
+    /// partition's.
+    ///
+    /// Until 2026-12-25 they stayed for good. They took RAM on every node, and
+    /// a namespace that left a sub-cluster while a window was open never came
+    /// back to it: its partitions keep their ids, so the copy had the old
+    /// windows beside its own, and each move called itself off.
+    fn sweep_streams(
+        &mut self,
+        pid: Pid,
+        from: &[u8],
+        limit: usize,
+    ) -> Result<(usize, Option<Vec<u8>>)> {
+        if !crate::rsm::effect::cluster_allows(self.cluster_version, crate::rsm::effect::VERSION_10)
+        {
+            return Ok((0, None));
+        }
+        let mut from = from.to_vec();
+        while let Some(query) = self.writes.next_query_with_state(&from)? {
+            let prefix = keys::streams_state_prefix(&query, pid);
+            let (n, next) = self.sweep_step(Keyspace::StreamsState, &prefix, &[], limit)?;
+            if n > 0 {
+                // The next step looks at the same query again.
+                return Ok((n, Some(next.unwrap_or(prefix))));
+            }
+            match keys::streams_state_after(&query) {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        Ok((0, None))
     }
 
     /// Cursors, with their `leases_by_worker` twins.

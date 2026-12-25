@@ -828,6 +828,13 @@ pub fn streams_query_state_prefix(query_id: &[u8; 16]) -> Vec<u8> {
     query_id.to_vec()
 }
 
+/// Where the state of the queries after `query_id` begins. `None`: no id comes
+/// after it.
+pub fn streams_state_after(query_id: &[u8; 16]) -> Option<Vec<u8>> {
+    let next = u128::from_be_bytes(*query_id).checked_add(1)?;
+    Some(next.to_be_bytes().to_vec())
+}
+
 pub fn streams_state_parts(k: &[u8]) -> Option<([u8; 16], Pid, String)> {
     let query_id = k.get(..16)?.try_into().ok()?;
     let pid = read_u64(k, 16)?;

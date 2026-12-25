@@ -2106,15 +2106,7 @@ pub(crate) fn partition_dead<R: Reads + ?Sized>(
 /// the query rows, so state a query left behind still keeps its partition.
 fn streams_state_on<R: Reads + ?Sized>(r: &R, pid: Pid) -> Result<bool> {
     let mut from: Vec<u8> = Vec::new();
-    loop {
-        let mut query: Option<[u8; 16]> = None;
-        r.scan_raw(Keyspace::StreamsState, &from, &[], 1, &mut |key, _| {
-            query = key.get(..16).and_then(|q| q.try_into().ok());
-            false
-        })?;
-        let Some(query) = query else {
-            return Ok(false);
-        };
+    while let Some(query) = r.next_query_with_state(&from)? {
         let prefix = keys::streams_state_prefix(&query, pid);
         let mut held = false;
         r.scan_raw(Keyspace::StreamsState, &prefix, &prefix, 1, &mut |_, _| {
@@ -2124,10 +2116,10 @@ fn streams_state_on<R: Reads + ?Sized>(r: &R, pid: Pid) -> Result<bool> {
         if held {
             return Ok(true);
         }
-        // The next query id: every key of this one sorts below it.
-        match u128::from_be_bytes(query).checked_add(1) {
-            Some(next) => from = next.to_be_bytes().to_vec(),
-            None => return Ok(false),
+        match keys::streams_state_after(&query) {
+            Some(next) => from = next,
+            None => break,
         }
     }
+    Ok(false)
 }

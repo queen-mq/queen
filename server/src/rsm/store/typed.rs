@@ -723,6 +723,17 @@ pub trait TypedReads: Reads {
         )
     }
 
+    /// The first stream query that has state, from key `from` of the state on.
+    /// It is read from the state itself: a query may have left some behind.
+    fn next_query_with_state(&self, from: &[u8]) -> Result<Option<[u8; 16]>> {
+        let mut query = None;
+        self.scan_raw(Keyspace::StreamsState, from, &[], 1, &mut |key, _| {
+            query = key.get(..16).and_then(|id| id.try_into().ok());
+            false
+        })?;
+        Ok(query)
+    }
+
     fn scan_streams_queries(
         &self,
         tenant: &str,

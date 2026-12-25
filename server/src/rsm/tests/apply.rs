@@ -3225,6 +3225,127 @@ fn a_group_chunk_in_flight_does_not_drop_a_queue_delete_s_marker() {
     );
 }
 
+/// Two partitions with open windows of two streams, at cluster `version`; the
+/// first partition is then deleted in chunks of `limit` rows. The state that
+/// is left, as `(stream, partition, key)`.
+fn state_left_by_a_delete(version: u16, limit: u32) -> Vec<(u8, Pid, String)> {
+    let node = Node::new("delete-state");
+    let (mut a, _) = Applier::open(
+        node.store(),
+        node.path(),
+        cfg(),
+        Arc::new(crate::rsm::apply::NoNotify),
+    )
+    .expect("open");
+    let mut index = 0u64;
+    let mut at = |a: &mut Applier<'_, HeedStore>, effects: Vec<Effect>| {
+        index += 1;
+        // The next partition gets this id.
+        let pid = if index == 1 { 1 } else { 3 };
+        a.apply(
+            &Build::new(BASE_US + index as i64, pid, index * 100)
+                .cmd(effects)
+                .at(index, 1),
+        )
+        .expect("apply");
+        a.commit().expect("commit");
+    };
+    let mut setup = vec![
+        Effect::ClusterVersionSet {
+            version: u32::from(version),
+        },
+        Effect::QueueUpsert {
+            tenant: TENANT.into(),
+            queue: QUEUE.into(),
+            cfg: queue_config(BASE_US),
+        },
+    ];
+    for pid in [1, 2] {
+        setup.push(Effect::PartitionCreate {
+            pid,
+            tenant: TENANT.into(),
+            queue: QUEUE.into(),
+            partition: format!("p{pid}"),
+            uuid: [pid as u8; 16],
+            created_at_us: BASE_US,
+        });
+    }
+    // The last id there is, too: no stream comes after it.
+    for stream in [7, u8::MAX] {
+        for pid in [1, 2] {
+            for window in 0..5 {
+                setup.push(Effect::StreamsStatePut {
+                    query_id: [stream; 16],
+                    pid,
+                    key: format!("w{window}"),
+                    value: b"{}".to_vec(),
+                    updated_at_us: BASE_US,
+                });
+            }
+        }
+    }
+    at(&mut a, setup);
+    at(
+        &mut a,
+        vec![Effect::GarbageAdd {
+            pids: vec![1],
+            scope: GarbageScope::Queue,
+            deleted_at_us: BASE_US,
+        }],
+    );
+    let garbage = || node.store().read(|r| r.count(Keyspace::Garbage));
+    for _ in 0..40 {
+        if garbage().expect("read") == 0 {
+            break;
+        }
+        at(
+            &mut a,
+            vec![Effect::DeleteChunk {
+                pids: vec![1],
+                scope: GarbageScope::Queue,
+                resume: Vec::new(),
+                limit,
+            }],
+        );
+    }
+    assert_eq!(garbage().expect("read"), 0, "the chunks finished");
+    let mut left = Vec::new();
+    node.store()
+        .read(|r| {
+            assert!(r.partition(1)?.is_none() && r.partition(2)?.is_some());
+            r.scan_raw(Keyspace::StreamsState, &[], &[], usize::MAX, &mut |k, _| {
+                let (stream, pid, key) = keys::streams_state_parts(k).expect("a key");
+                left.push((stream[0], pid, key));
+                true
+            })
+        })
+        .expect("read");
+    left
+}
+
+/// The windows that streams have open on a partition go with the partition,
+/// whatever a chunk's limit, and those on others stay. Until 2026-12-25 they
+/// all stayed. A cluster with a node of an older release still keeps them all:
+/// every node has to hold the same rows.
+#[test]
+fn a_deleted_partition_takes_the_state_of_its_streams_with_it() {
+    use crate::rsm::effect::{VERSION_10, VERSION_9};
+    let of = |pids: &[Pid]| {
+        let mut all = Vec::new();
+        for stream in [7, u8::MAX] {
+            for pid in pids {
+                all.extend((0..5).map(|w| (stream, *pid, format!("w{w}"))));
+            }
+        }
+        all
+    };
+    for limit in [1, 3, 5, 1000] {
+        let left = state_left_by_a_delete(VERSION_10, limit);
+        assert_eq!(left, of(&[2]), "chunks of {limit}");
+    }
+    assert_eq!(state_left_by_a_delete(VERSION_9, 3), of(&[1, 2]));
+}
+
 /// `(queue dlq_count, tenant dlq_count, queue retained bytes)` — the gauges a
 /// name reuse can corrupt.
 fn node_counters(node: &Node) -> (i64, i64, i64) {
