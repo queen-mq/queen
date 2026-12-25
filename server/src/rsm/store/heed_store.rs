@@ -3853,9 +3853,8 @@ impl super::Writes for HeedWrite<'_> {
             return Err(format_row_refused());
         }
         let store = self.store;
-        if store.watches.on() {
-            store.watches.note(&*self, ks, key, Some(val));
-        }
+        // Held until the row has landed.
+        let _noted = (store.watches.on()).then(|| store.watches.note(&*self, ks, key, Some(val)));
         let n = (key.len() + val.len()) as u64;
         if let Some(t) = store.ram(ks) {
             self.usable()?;
@@ -3902,7 +3901,7 @@ impl super::Writes for HeedWrite<'_> {
             StoreMetrics::inc(&store.metrics.logical_bytes, (key.len() + n) as u64);
             if store.watches.on() {
                 let now = super::Reads::get_raw(&*self, ks, key)?.map(<[u8]>::to_vec);
-                store.watches.note(&*self, ks, key, now.as_deref());
+                drop(store.watches.note(&*self, ks, key, now.as_deref()));
             }
         }
         Ok(existed)
@@ -3915,9 +3914,8 @@ impl super::Writes for HeedWrite<'_> {
             return Err(format_row_refused());
         }
         let store = self.store;
-        if store.watches.on() {
-            store.watches.note(&*self, ks, key, None);
-        }
+        // Held until the row is gone.
+        let _noted = (store.watches.on()).then(|| store.watches.note(&*self, ks, key, None));
         let had = if let Some(t) = store.ram(ks) {
             self.usable()?;
             // The removed value is freed here, outside the table's lock.
@@ -4255,11 +4253,10 @@ impl super::Writes for ShardWrite<'_> {
             return Err(format_row_refused());
         }
         let t = self.table(ks)?;
-        if self.store.watches.on() {
-            let store = self.store;
-            store.watches.note(&*self, ks, key, Some(val));
-        }
-        self.store.ram_put(t, ks, key, val);
+        let store = self.store;
+        // Held until the row has landed.
+        let _noted = (store.watches.on()).then(|| store.watches.note(&*self, ks, key, Some(val)));
+        store.ram_put(t, ks, key, val);
         self.rows_put += 1;
         self.logical_bytes += (key.len() + val.len()) as u64;
         Ok(())
@@ -4282,7 +4279,7 @@ impl super::Writes for ShardWrite<'_> {
             self.logical_bytes += (key.len() + n) as u64;
             if store.watches.on() {
                 let now = super::Reads::get_raw(&*self, ks, key)?.map(<[u8]>::to_vec);
-                store.watches.note(&*self, ks, key, now.as_deref());
+                drop(store.watches.note(&*self, ks, key, now.as_deref()));
             }
         }
         Ok(existed)
@@ -4295,12 +4292,11 @@ impl super::Writes for ShardWrite<'_> {
             return Err(format_row_refused());
         }
         let t = self.table(ks)?;
-        if self.store.watches.on() {
-            let store = self.store;
-            store.watches.note(&*self, ks, key, None);
-        }
+        let store = self.store;
+        // Held until the row is gone.
+        let _noted = (store.watches.on()).then(|| store.watches.note(&*self, ks, key, None));
         // The removed value is freed here, outside the table's lock.
-        let had = self.store.table_remove(t, ks, key)?;
+        let had = store.table_remove(t, ks, key)?;
         if had {
             self.rows_deleted += 1;
         }

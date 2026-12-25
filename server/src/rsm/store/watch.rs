@@ -5,10 +5,12 @@
 //! Every write of the store's write handles asks [`WriteWatches::on`]: one
 //! atomic load while nothing is followed. While a watch is registered, each
 //! write is shown to it before it lands (a delete included), so the watch can
-//! read the row as it was; a read-modify-write is shown after.
+//! read the row as it was; a read-modify-write is shown after. Nobody reads
+//! what a watch collected between a write shown and the same write landed
+//! ([`Noted`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use super::{Keyspace, Reads};
 
@@ -26,6 +28,15 @@ pub trait WriteWatch: Send {
     fn as_any(&mut self) -> &mut dyn std::any::Any;
 }
 
+/// A write that was shown to the watches. The writer keeps it until the write
+/// has landed: until then nobody takes what the watches collected
+/// ([`WriteWatches::with`]). Who takes a key reads its row next. Taken before
+/// the row landed, it was read as it was, and no watch told of the write
+/// again: a move's target kept the old row, and the move was called off when
+/// the two sides were compared (2026-12-25).
+#[must_use = "held until the write has landed"]
+pub struct Noted<'a>(#[allow(dead_code)] MutexGuard<'a, Vec<Box<dyn WriteWatch>>>);
+
 /// The store's list of watches.
 #[derive(Default)]
 pub struct WriteWatches {
@@ -40,12 +51,19 @@ impl WriteWatches {
         self.on.load(Ordering::Acquire)
     }
 
-    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Box<dyn WriteWatch>>> {
+    fn list(&self) -> MutexGuard<'_, Vec<Box<dyn WriteWatch>>> {
         self.list.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Show a write to every watch.
-    pub fn note(&self, r: &dyn Reads, ks: Keyspace, key: &[u8], new: Option<&[u8]>) {
+    /// Show a write to every watch. The caller lets go of the answer once the
+    /// write has landed.
+    pub fn note<'a>(
+        &'a self,
+        r: &dyn Reads,
+        ks: Keyspace,
+        key: &[u8],
+        new: Option<&[u8]>,
+    ) -> Noted<'a> {
         let mut l = self.list();
         if l.iter().any(|w| w.over()) {
             l.retain(|w| !w.over());
@@ -54,6 +72,7 @@ impl WriteWatches {
         for w in l.iter_mut() {
             w.note(r, ks, key, new);
         }
+        Noted(l)
     }
 
     /// Register `w`, replacing a watch with the same id.

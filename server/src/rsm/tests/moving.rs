@@ -43,6 +43,7 @@ mod restarted_target;
 mod restored_placed;
 mod restored_queues;
 mod seeks;
+mod source_writes;
 mod stream_comes_back;
 mod timer_payload;
 mod unplaced;

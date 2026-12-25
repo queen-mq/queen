@@ -1954,6 +1954,18 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<(), MoveFailed> {
     });
     let (a, b) = (a?, b?);
     if a != b {
+        // A freeze has an end: past it the source serves its clients again,
+        // and the two sides differ for that alone (Jepsen 2026-12-24: a
+        // network cut longer than the freeze). Of a source that still holds
+        // the freeze, the copy lacks something or has too much.
+        let row = owner_in(&*run.g.source, &spec).await?;
+        if row.is_some_and(|o| says(&spec, &o) == Said::Off) {
+            return Err(MoveFailed::of(
+                crate::rsm::planner::moving::MOVE_NOT_HERE,
+                "the namespace is not frozen for this move any more (called off, or past its \
+                 deadline): its clients write again",
+            ));
+        }
         return Err(MoveFailed::of(
             "copy_differs",
             format!("the copy differs from the source: {a:?} against {b:?}"),
