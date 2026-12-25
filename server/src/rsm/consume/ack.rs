@@ -602,6 +602,13 @@ pub(crate) fn ack_target<R: Reads + ?Sized>(
 /// first ack answered it (every one of them is at or below the cursor now);
 /// any other item stale. `None` when the lease is not that one, or no item
 /// is of its batch: the ordinary refusal.
+///
+/// The ids of a batch are forgotten below `txns_start` (its messages deleted,
+/// the queue's dedup window over), and the repeat can come later than that. An
+/// id that is not known any more is then the batch's: nothing else was ever
+/// read under its lease. Until 2026-12-25 such a repeat was stale (Jepsen,
+/// campaign 16, retention-pause: every node paused for 5.3 s, a window of 5 s,
+/// and a new leader forgets ids in its first round).
 fn repeat_of_released<R: Reads + ?Sized>(
     fr: &Frames<'_, R>,
     cur: &Cur,
@@ -619,7 +626,17 @@ fn repeat_of_released<R: Reads + ?Sized>(
     let mut stale_hashes = Vec::new();
     for it in &target.items {
         let r = fr.resolve(pid, &it.hash, *lo, *hi, cur.committed, txns_start)?;
-        if r.eff.is_none_or(|off| (off as i64) > cur.committed) {
+        let of_the_batch = match r.eff {
+            Some(off) => (off as i64) <= cur.committed,
+            // Known as a later message: none of the batch's.
+            None if *lo < txns_start => {
+                let after = hi.saturating_add(1);
+                let r = fr.resolve(pid, &it.hash, after, u64::MAX, cur.committed, txns_start)?;
+                r.eff.is_none()
+            }
+            None => false,
+        };
+        if !of_the_batch {
             stale_hashes.push(it.hash);
         }
     }

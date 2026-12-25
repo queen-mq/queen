@@ -363,6 +363,25 @@ impl H {
         );
     }
 
+    /// Retention took the messages below `to`, and their ids are forgotten.
+    pub fn forget_ids(&mut self, pid: Pid, to: u64) {
+        let mut w = self.store.write().expect("write");
+        let mut row = w.partition(pid).expect("read").expect("row");
+        (row.log_start, row.txns_start) = (to, to);
+        w.put_partition(pid, &row).expect("put");
+        w.commit().expect("commit");
+        drop(w);
+        self.e.on_effect(
+            &Effect::Watermark {
+                pid,
+                log_start: to,
+                txns_start: to,
+                rows: None,
+            },
+            0,
+        );
+    }
+
     /// Apply one effect to the store as apply would (the rows the tests read).
     fn apply_effect(w: &mut <HeedStore as Store>::Write<'_>, e: &Effect) {
         match e {

@@ -1,7 +1,7 @@
 //! Ack parity: the semantic cases of the planner's `tests/planner_ack.rs`
 //! (08050fed), against the engine.
 
-use super::tests::{only, qcfg, H};
+use super::tests::{hash, only, qcfg, H};
 use crate::rsm::batcher::Reply;
 use crate::rsm::effect::Pid;
 use crate::rsm::entry::Outcome;
@@ -769,6 +769,36 @@ fn a_repeated_ack_of_a_released_lease_is_answered_as_the_first() {
         next.stale_hashes.is_empty(),
         "the next leader knows the lease: {next:?}"
     );
+}
+
+/// The same repeat after the broker forgot the ids of the batch: the lease
+/// alone says what it was, on this leader and on the next. Another lease, or a
+/// message that is known and was not in that batch, is still stale.
+#[test]
+fn a_repeated_ack_is_answered_as_the_first_when_the_ids_are_forgotten() {
+    let mut h = H::new("repeat-forgotten");
+    h.queue("q", qcfg());
+    let pid = lease(&mut h, "q", "p0", &["a", "b"], "w1");
+    let first = h.ack(pid, "q", "g", "w1", &[("a", Ok), ("b", Ok)]);
+    assert!(
+        first.lease_released && first.stale_hashes.is_empty(),
+        "{first:?}"
+    );
+    h.push("q", "p0", &["c"]);
+    h.checkpoint();
+    // First "a" alone is forgotten, then both.
+    for to in [1, 2] {
+        h.forget_ids(pid, to);
+        h.failover();
+        let again = h.ack(pid, "q", "g", "w1", &[("a", Ok), ("b", Ok)]);
+        assert!(again.stale_hashes.is_empty(), "ids from {to}: {again:?}");
+        assert!(again.lease_released, "ids from {to}: {again:?}");
+        assert_eq!(again.committed, 1, "nothing moved: {again:?}");
+        let other = h.ack(pid, "q", "g", "w9", &[("a", Ok)]);
+        assert_eq!(other.stale_hashes.len(), 1, "ids from {to}: {other:?}");
+        let late = h.ack(pid, "q", "g", "w1", &[("a", Ok), ("c", Ok)]);
+        assert_eq!(late.stale_hashes, vec![hash("c")], "ids from {to}");
+    }
 }
 
 /// Below catalogue version 3 — a cluster version that says some member cannot
