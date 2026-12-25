@@ -38,6 +38,7 @@ use super::retry::until_answered;
 mod given_names;
 mod home_timers;
 mod kept_copy_goes;
+mod restarted_target;
 mod restored_placed;
 mod restored_queues;
 mod seeks;
@@ -85,33 +86,47 @@ async fn open_groups_with(
     timer_tick_ms: u64,
     set: &dyn Fn(&mut BatcherConfig),
 ) -> Vec<Arc<RaftFacade>> {
-    let pins = Arc::new(HashMap::new());
-    let mut groups = Vec::new();
-    for g in 0..TENANT_GROUPS + NS_GROUPS {
-        let mut batcher = BatcherConfig {
-            maintenance_every_ms: 50,
-            ..BatcherConfig::from_env()
-        };
-        batcher.timer_tick_ms = timer_tick_ms;
-        batcher.kv_sweep_every_ms = 50;
-        set(&mut batcher);
-        let f = RaftFacade::open_group_for_test(
-            &build_ctx(dir),
-            batcher,
-            placement_with(g, TENANT_GROUPS, NS_GROUPS, &pins),
-            group_place(g, TENANT_GROUPS, &pins),
-        )
-        .unwrap_or_else(|e| panic!("open group {g}: {e}"));
-        groups.push(Arc::new(f));
-    }
-    let end = Instant::now() + Duration::from_secs(20);
+    let groups: Vec<_> = (0..TENANT_GROUPS + NS_GROUPS)
+        .map(|g| open_group(dir, g, timer_tick_ms, set))
+        .collect();
     for (g, f) in groups.iter().enumerate() {
-        while !f.cluster_allows(crate::rsm::effect::VERSION_10) {
-            assert!(Instant::now() < end, "group {g} never reached version 10");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        reaches_version_10(g, f).await;
     }
     groups
+}
+
+/// Group `g` of them, as it opens: [`reaches_version_10`] waits until a move
+/// can start.
+fn open_group(
+    dir: &Path,
+    g: usize,
+    timer_tick_ms: u64,
+    set: &dyn Fn(&mut BatcherConfig),
+) -> Arc<RaftFacade> {
+    let pins = Arc::new(HashMap::new());
+    let mut batcher = BatcherConfig {
+        maintenance_every_ms: 50,
+        ..BatcherConfig::from_env()
+    };
+    batcher.timer_tick_ms = timer_tick_ms;
+    batcher.kv_sweep_every_ms = 50;
+    set(&mut batcher);
+    let f = RaftFacade::open_group_for_test(
+        &build_ctx(dir),
+        batcher,
+        placement_with(g, TENANT_GROUPS, NS_GROUPS, &pins),
+        group_place(g, TENANT_GROUPS, &pins),
+    )
+    .unwrap_or_else(|e| panic!("open group {g}: {e}"));
+    Arc::new(f)
+}
+
+async fn reaches_version_10(g: usize, f: &RaftFacade) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !f.cluster_allows(crate::rsm::effect::VERSION_10) {
+        assert!(Instant::now() < end, "group {g} never reached version 10");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn close(groups: Vec<Arc<RaftFacade>>) {

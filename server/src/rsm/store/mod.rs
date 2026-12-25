@@ -1211,6 +1211,21 @@ pub trait Writes: Reads {
     /// ([`Store::take_arrivals`]). Only a move's writes call it.
     fn note_arrival(&self, _pid: crate::rsm::effect::Pid) {}
 
+    /// The messages of a move whose `txns` row, at first offset `base`, may be
+    /// here already, without the hash list the checkpoint left out: `hashes`
+    /// go into it ([`Store::refill_txns`], whose row the queue logs could not
+    /// fill before these came). Whether it lacked them. Like that refill it is
+    /// no write: a node that never restarted has the row whole. Only a move's
+    /// append calls it.
+    fn refill_arrived(
+        &self,
+        _pid: crate::rsm::effect::Pid,
+        _base: u64,
+        _hashes: &[u8],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Returns whether a row was there.
     fn del_raw(&mut self, ks: Keyspace, key: &[u8]) -> Result<bool>;
 

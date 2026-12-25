@@ -128,6 +128,39 @@ fn the_checkpoint_keeps_txns_rows_without_hashes_and_a_reopen_refills_them() {
     t.s().scrub().expect("scrub");
 }
 
+/// The messages of a move can come after the boot that found none for their
+/// rows: their append puts the hashes back, into a row that lacks them and
+/// covers as many messages, and into no other.
+#[test]
+fn messages_that_come_after_the_boot_fill_their_own_row() {
+    let mut t = TempStore::with(opts(true));
+    let rows = write_rows(&t);
+    t.reopen(opts(true));
+    let (first, second) = (&rows[0], &rows[1]);
+    let w = t.s().write().expect("write");
+    let fill = |base: u64, hashes: &[u8]| w.refill_arrived(3, base, hashes).expect("a fill");
+    assert!(!fill(first.0, &second.1.hashes), "of fewer messages");
+    assert!(!fill(first.0 + 1, &second.1.hashes), "of no row");
+    assert!(fill(first.0, &first.1.hashes));
+    assert!(!fill(first.0, &first.1.hashes), "whole already");
+    drop(w);
+    let ram = t
+        .s()
+        .read(|r| {
+            Ok(r.get_raw(Keyspace::Txns, &keys::txns(3, first.0))?
+                .map(|v| v.to_vec()))
+        })
+        .expect("read");
+    assert_eq!(
+        ram,
+        Some(first.1.encode_with_len(77)),
+        "the row apply wrote"
+    );
+    assert_eq!(t.s().dirty_len(Keyspace::Txns), 0, "a fill is not a write");
+    let left = t.s().txns_without_hashes().expect("list");
+    assert_eq!(left, vec![(3, vec![(second.0, 106)])], "the other waits");
+}
+
 #[test]
 fn a_store_that_keeps_them_whole_writes_them_whole() {
     let mut t = TempStore::with(opts(false));

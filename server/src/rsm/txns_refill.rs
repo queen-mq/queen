@@ -24,6 +24,11 @@
 //! it from applied state the checkpoint did not hold yet. That entry is above
 //! the durable index, so the replay removes the row again before this node
 //! leads (I13) or serves a read. Such a row is left as it is and counted.
+//!
+//! So is one whose record has not come yet: a namespace that moves here
+//! brings its rows apart from its messages ([`crate::rsm::moving`]), and a row
+//! can come first. The record fills it when it is applied
+//! ([`crate::rsm::store::Writes::refill_arrived`]).
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -117,8 +122,8 @@ pub struct Refilled {
     pub rows: usize,
     /// Rows that took them back from the queue log.
     pub refilled: usize,
-    /// Rows whose record the queue log no longer holds (removed again by the
-    /// replay, see the module header).
+    /// Rows whose record the queue log does not hold: removed again by the
+    /// replay, or filled by a record that comes later (see the module header).
     pub missing: usize,
     /// Rows of a partition the store no longer has (a delete still sweeping).
     pub orphaned: usize,
@@ -217,8 +222,9 @@ pub fn refill<S: Store + ?Sized>(store: &S, reader: &QLogReader) -> io::Result<R
         tracing::warn!(
             target: "rsm",
             missing = out.missing,
-            "txns rows whose record the queue log no longer holds: a watermark after the \
-             checkpoint removed them, and the replay removes them again",
+            "txns rows whose record the queue log does not hold: a watermark after the \
+             checkpoint removed it, and the replay removes the row again, or the row is of a \
+             namespace that is moving here, and its messages come later and fill it",
         );
     }
     Ok(out)

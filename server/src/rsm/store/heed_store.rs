@@ -1932,42 +1932,56 @@ impl HeedStore {
     /// is left as it is. Returns how many rows took their hashes.
     pub fn refill_txns(&self, pid: u64, rows: &[(u64, Vec<u8>)]) -> Result<usize> {
         self.check_poison()?;
-        let Some(t) = self.ram(Keyspace::Txns) else {
-            return Ok(0);
-        };
-        let seed = self.seeds[Keyspace::Txns.slot()];
         let mut n = 0usize;
         for (base, hashes) in rows {
-            let k = super::keys::txns(pid, *base);
-            let Some(stored) = t.get(&k) else {
-                continue;
-            };
-            let v = if self.checksummed {
-                integrity::open(seed, &k, &stored).map_err(|m| {
-                    self.corrupt_found(integrity::mismatch_error(
-                        Keyspace::Txns,
-                        &k,
-                        m,
-                        "at the txns refill",
-                    ))
-                })?
-            } else {
-                &stored[..]
-            };
-            if !crate::rsm::dedup::txns_lacks_hashes(v) {
-                continue;
-            }
-            let whole = crate::rsm::dedup::txns_with_hashes(v, hashes);
-            let sealed: RamVal = if self.checksummed {
-                integrity::seal_vec(seed, &k, &whole).into()
-            } else {
-                whole.into()
-            };
-            if t.refill(&k, sealed).is_some() {
+            if self.refill_txns_row(pid, *base, hashes)? {
                 n += 1;
             }
         }
         Ok(n)
+    }
+
+    /// The row of [`HeedStore::refill_txns`] at `base`: whether it took
+    /// `hashes`, which are one per message it covers. Also for the messages of
+    /// a move, which can come after the boot ([`super::Writes::refill_arrived`]):
+    /// the shard of the partition calls it then, and is the only one that
+    /// writes its rows.
+    fn refill_txns_row(&self, pid: u64, base: u64, hashes: &[u8]) -> Result<bool> {
+        let Some(t) = self.ram(Keyspace::Txns) else {
+            return Ok(false);
+        };
+        let seed = self.seeds[Keyspace::Txns.slot()];
+        let k = super::keys::txns(pid, base);
+        let Some(stored) = t.get(&k) else {
+            return Ok(false);
+        };
+        let v = if self.checksummed {
+            integrity::open(seed, &k, &stored).map_err(|m| {
+                self.corrupt_found(integrity::mismatch_error(
+                    Keyspace::Txns,
+                    &k,
+                    m,
+                    "at the txns refill",
+                ))
+            })?
+        } else {
+            &stored[..]
+        };
+        if !crate::rsm::dedup::txns_lacks_hashes(v) {
+            return Ok(false);
+        }
+        let end = u64::from_le_bytes(v[0..8].try_into().expect("8 bytes"));
+        let count = end.saturating_add(1).saturating_sub(base);
+        if hashes.len() as u64 != count.saturating_mul(16) {
+            return Ok(false);
+        }
+        let whole = crate::rsm::dedup::txns_with_hashes(v, hashes);
+        let sealed: RamVal = if self.checksummed {
+            integrity::seal_vec(seed, &k, &whole).into()
+        } else {
+            whole.into()
+        };
+        Ok(t.refill(&k, sealed).is_some())
     }
 
     /// Push the pages the cut's commit left in the page cache to the device a
@@ -3823,6 +3837,15 @@ impl super::Writes for HeedWrite<'_> {
         self.store.note_arrival(pid);
     }
 
+    fn refill_arrived(
+        &self,
+        pid: crate::rsm::effect::Pid,
+        base: u64,
+        hashes: &[u8],
+    ) -> Result<bool> {
+        self.store.refill_txns_row(pid, base, hashes)
+    }
+
     fn put_raw(&mut self, ks: Keyspace, key: &[u8], val: &[u8]) -> Result<()> {
         self.release_arena();
         self.store.check_key(ks, key)?;
@@ -4214,6 +4237,15 @@ impl super::Reads for ShardWrite<'_> {
 impl super::Writes for ShardWrite<'_> {
     fn note_arrival(&self, pid: crate::rsm::effect::Pid) {
         self.store.note_arrival(pid);
+    }
+
+    fn refill_arrived(
+        &self,
+        pid: crate::rsm::effect::Pid,
+        base: u64,
+        hashes: &[u8],
+    ) -> Result<bool> {
+        self.store.refill_txns_row(pid, base, hashes)
     }
 
     fn put_raw(&mut self, ks: Keyspace, key: &[u8], val: &[u8]) -> Result<()> {

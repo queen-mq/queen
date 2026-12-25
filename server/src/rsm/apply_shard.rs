@@ -950,6 +950,14 @@ impl Shard {
             self.max_created_at_us = created_at_us;
         }
         if importing {
+            // The dedup row of these messages can come before them: what
+            // changed while the namespace was copied travels as rows, and the
+            // messages in the pass after. A node that restarted in between
+            // holds that row without its ids, for the checkpoint leaves them to
+            // the messages in the queue log and there were none. They bring
+            // them now. Until 2026-12-25 nothing did: once that node led, a
+            // push sent again was stored a second time.
+            w.refill_arrived(pid, base_offset, hashes)?;
             w.note_arrival(pid);
             return Ok(true);
         }
