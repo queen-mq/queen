@@ -28,11 +28,12 @@ use std::time::Duration;
 use crate::rsm::apply::{
     state_digest, Applied, Applier, ApplyConfig, ApplyError, Committed, Notify, StateDigest,
 };
+use crate::rsm::consume::Engine;
 use crate::rsm::dedup;
 use crate::rsm::effect::{
     CursorRow, Effect, GarbageScope, GroupMeta, Pid, QueueConfig, SubscriptionMode,
 };
-use crate::rsm::entry::{Entry, Outcome, RequestId};
+use crate::rsm::entry::{CommandRecord, Entry, Outcome, RequestId};
 use crate::rsm::qlog::record::retained_len;
 use crate::rsm::qlog::set::{EntryLayout, QLogSet};
 use crate::rsm::qlog::QLogOptions;
@@ -399,6 +400,47 @@ impl Build {
             entry: self.entry.into(),
         }
     }
+}
+
+/// Gives apply the consumption engine, as a running node does. With it comes
+/// the group's list of namespaces that are not active: apply judges each effect
+/// by it, and knows by it the messages that a move brings.
+pub struct Tells(pub Arc<Engine>);
+
+impl Notify for Tells {
+    fn applied(&self, _: u64, _: u64, _: &[CommandRecord]) {}
+    fn wake(&self, _: &str, _: &str, _: Option<&str>) {}
+    fn durable(&self, _: u64) {}
+    fn engine(&self) -> Option<Arc<Engine>> {
+        Some(self.0.clone())
+    }
+}
+
+/// A new node, set up by `seed`, that has applied `entries`. When a node
+/// commits is its own affair: this one does after entry `i` where bit `i` of
+/// `commits` is set, and after the last.
+pub fn node_after(seed: &dyn Fn(&Node), entries: &[Committed], commits: u64) -> Node {
+    let node = Node::new("commits");
+    seed(&node);
+    {
+        let tells = Arc::new(Tells(Engine::new(node.store_arc().clone())));
+        let (mut a, _) = Applier::open(node.store(), node.path(), cfg(), tells).expect("open");
+        for (i, entry) in entries.iter().enumerate() {
+            a.apply(entry).expect("apply");
+            if commits >> i & 1 == 1 {
+                a.commit().expect("commit");
+            }
+        }
+        a.commit().expect("commit");
+    }
+    node
+}
+
+/// Commits for [`node_after`]: after no entry of `n` but the last, after one
+/// alone, after each but one, and after each.
+pub fn choices_of_commits(n: usize) -> impl Iterator<Item = u64> {
+    let one = (0..n).flat_map(|i| [1 << i, !(1 << i)]);
+    [0, !0].into_iter().chain(one)
 }
 
 // ---------------------------------------------------------------------------
@@ -3223,6 +3265,81 @@ fn a_group_chunk_in_flight_does_not_drop_a_queue_delete_s_marker() {
         (false, 0, 0),
         "(partition row, txns rows, garbage rows) after the queue delete finished",
     );
+}
+
+/// A chunk of a delete ends at the same row on every node. It counts what it
+/// deletes, and a counter's row is there only from the node's next commit on:
+/// until 2026-12-25 a node that had committed since the push stopped a row
+/// short of one that had not. If that one led, the delete was done, and the
+/// others kept the partition until they led themselves.
+#[test]
+fn a_chunk_of_a_delete_ends_at_the_same_row_whenever_a_node_commits() {
+    let entry = |index: u64, effects: Vec<Effect>| {
+        // The next partition gets this id.
+        let pid = if index == 1 { 1 } else { 2 };
+        Build::new(BASE_US + index as i64, pid, index * 100)
+            .cmd(effects)
+            .at(index, 1)
+    };
+    for limit in 1..=4 {
+        let mut entries = vec![
+            entry(
+                1,
+                vec![
+                    Effect::ClusterVersionSet {
+                        version: u32::from(crate::rsm::effect::VERSION_10),
+                    },
+                    Effect::QueueUpsert {
+                        tenant: TENANT.into(),
+                        queue: QUEUE.into(),
+                        cfg: queue_config(BASE_US),
+                    },
+                    Effect::PartitionCreate {
+                        pid: 1,
+                        tenant: TENANT.into(),
+                        queue: QUEUE.into(),
+                        partition: "p1".into(),
+                        uuid: [1; 16],
+                        created_at_us: BASE_US,
+                    },
+                ],
+            ),
+            entry(
+                2,
+                vec![Effect::Append {
+                    pid: 1,
+                    bucket: 6,
+                    base_offset: 0,
+                    count: 2,
+                    created_at_us: BASE_US + 2,
+                    hashes: hashes(31, 2),
+                    blob: vec![3; 96],
+                }],
+            ),
+            entry(
+                3,
+                vec![Effect::GarbageAdd {
+                    pids: vec![1],
+                    scope: GarbageScope::Queue,
+                    deleted_at_us: BASE_US,
+                }],
+            ),
+        ];
+        for chunks in 1..=4 {
+            let chunk = Effect::DeleteChunk {
+                pids: vec![1],
+                scope: GarbageScope::Queue,
+                resume: Vec::new(),
+                limit,
+            };
+            entries.push(entry(3 + chunks, vec![chunk]));
+            let want = node_after(&|_| {}, &entries, !0).digest();
+            for commits in choices_of_commits(entries.len()) {
+                let got = node_after(&|_| {}, &entries, commits).digest();
+                assert_eq!(got, want, "{chunks} chunks of {limit}, commits {commits:b}");
+            }
+        }
+    }
 }
 
 /// Two partitions with open windows of two streams, at cluster `version`; the

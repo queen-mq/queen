@@ -3382,6 +3382,14 @@ impl<'s, S: Store> Applier<'s, S> {
         resume: &[u8],
         limit: usize,
     ) -> Result<()> {
+        // A chunk counts the rows that it deletes, and where it ends is state:
+        // every node has to find the same ones. A counter that changed is a
+        // row only once the node has written it, which it does at its commits,
+        // and each node commits when it likes. So they are written here first.
+        // Until 2026-12-25 a node that had committed since a partition's last
+        // push ended a row short of one that had not. No version decides it:
+        // the nodes of an older release differ among themselves.
+        self.flush_counters()?;
         let mut budget = limit.max(1);
         for pid in pids {
             if budget == 0 {
@@ -3954,6 +3962,14 @@ impl<'s, S: Store> Applier<'s, S> {
     /// always are. A queue's row goes once nothing else of it is left.
     fn move_drop(&mut self, k: &crate::rsm::owner::NsKey, limit: usize) -> Result<()> {
         use crate::rsm::store::keys;
+        // As in [`Applier::delete_chunk`]: what this finds decides what goes,
+        // and the drop itself has just changed some counters (it takes what a
+        // group had to read in a partition off the group's). Until 2026-12-25
+        // a node that committed right before the last step found such a row
+        // there, and kept the queue's row for it. The leader was done, so that
+        // stayed for good, and once that node led, the namespace could not
+        // come to this group any more (`namespace_has_data`).
+        self.flush_counters()?;
         let mut doomed: Vec<crate::rsm::effect::ImportedRow> = Vec::new();
         let mut queue_rows: Vec<Vec<u8>> = Vec::new();
         let mut live_parts = false;
@@ -4052,10 +4068,13 @@ impl<'s, S: Store> Applier<'s, S> {
         self.sweep(Keyspace::Counters, prefix)
     }
 
-    /// Write every overlay into the open transaction (before a commit, a
-    /// durable point, and so before any digest). A key several overlays hold
-    /// is written once per overlay; sums and maxima commute, so the rows are
-    /// the one-overlay path's (I2).
+    /// Write every overlay into the open transaction: before a commit, a
+    /// durable point, and so before any digest. Also before an effect whose
+    /// outcome hangs on which rows there are, as each node commits at moments
+    /// of its own: [`Effect::FlagSet`] of a moving namespace,
+    /// [`Applier::delete_chunk`], [`Applier::move_drop`]. A key several
+    /// overlays hold is written once per overlay; sums and maxima commute, so
+    /// the rows are the one-overlay path's (I2).
     fn flush_counters(&mut self) -> Result<()> {
         self.counters.flush(&mut self.writes)?;
         // The partition-scope keys — one per partition an entry touched, the

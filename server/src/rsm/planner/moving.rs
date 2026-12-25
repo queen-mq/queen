@@ -541,9 +541,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                      and start the move again",
                     self.me()
                 )),
-                None => {
-                    Some("this group holds rows of the namespace though it does not own it".into())
-                }
+                None => Some(format!(
+                    "this group holds rows of the namespace though it does not own it (the first \
+                     one is in {:?})",
+                    ks.name()
+                )),
             };
             held.is_none()
         })

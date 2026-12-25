@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use super::super::apply::cfg as apply_cfg;
+use super::super::apply::{cfg as apply_cfg, Tells};
 use super::super::leader_lease::ONE_AT_A_TIME;
 use super::super::planner_harness::{qcfg, BASE_US};
 use super::super::retry::until_answered;
@@ -18,12 +18,12 @@ use super::switch::{
     call, delivered, delivered_to, set_switch, timers, Cluster, PATIENCE, Q, TOMORROW,
 };
 use super::*;
-use crate::rsm::apply::{Applier, Committed as Landed, Notify};
+use crate::rsm::apply::{Applier, Committed as Landed};
 use crate::rsm::batcher::{plan_cycle_blocking, Command, KeepCfg, PlannerState, Slot};
 use crate::rsm::consume::{Engine, Knobs};
 use crate::rsm::dedup::DedupFront;
 use crate::rsm::effect::{QueueConfig, VERSION_10};
-use crate::rsm::entry::{CommandRecord, Entry, RequestId};
+use crate::rsm::entry::{Entry, RequestId};
 use crate::rsm::facade::TimersDue;
 use crate::rsm::moving::{MoveOp, MoveReq, MoveSpec, WireRow};
 use crate::rsm::owner::NsKey;
@@ -385,20 +385,6 @@ async fn the_next_leader_fires_what_is_due() {
 // ---------------------------------------------------------------------------
 // The planner, a cycle at a time
 // ---------------------------------------------------------------------------
-
-/// Gives apply the group's list of namespaces that are not active, as a
-/// running node does. Apply judges each effect by it, and stops at one of such
-/// a namespace.
-struct Tells(Arc<Engine>);
-
-impl Notify for Tells {
-    fn applied(&self, _: u64, _: u64, _: &[CommandRecord]) {}
-    fn wake(&self, _: &str, _: &str, _: Option<&str>) {}
-    fn durable(&self, _: u64) {}
-    fn engine(&self) -> Option<Arc<Engine>> {
-        Some(self.0.clone())
-    }
-}
 
 /// A leader's planner over a real store, one cycle at a time, as the batcher
 /// runs it. What a cycle plans is in flight until the test says that it has
