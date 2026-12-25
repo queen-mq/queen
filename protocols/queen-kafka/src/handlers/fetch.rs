@@ -259,10 +259,11 @@ fn fetch_refusal(r: &crate::core::LocalResponse) -> i16 {
 /// A fetch of more partitions than one broker read takes (a consumer of two
 /// topics of the default width already asks for 2,048): read in slices of
 /// [`MAX_FETCH_ENTRIES`], one after the other, sharing the answer's
-/// `max_bytes`. When none of them has anything to answer, every slice parks
-/// at once, and the first that wakes answers for all: the others keep what
-/// the first round read (their bounds, no records) and stop parking. The
-/// answer holds what every read of it holds.
+/// `max_bytes` and the time one fetch may read
+/// ([`crate::config::fetch_read_time`]). When none of them has anything to
+/// answer, every slice parks at once, and the first that wakes answers for all:
+/// the others keep what the first round read (their bounds, no records) and stop
+/// parking. The answer holds what every read of it holds.
 async fn read_split(
     ctx: &Arc<Ctx>,
     bearer: &Option<String>,
@@ -280,10 +281,13 @@ async fn read_split(
     let mut hold = Holds::default();
     let mut throttle_ms = 0;
     let mut left = max_bytes;
+    let until = tokio::time::Instant::now() + crate::config::fetch_read_time();
     for slice in &slices {
-        if left <= 0 {
-            // Nothing left to carry: the rest answer their bounds only, as
-            // the broker answers an entry reached with its budget spent.
+        let late = left < max_bytes && tokio::time::Instant::now() >= until;
+        if left <= 0 || late {
+            // Nothing left to carry, or no time: the rest answer their bounds
+            // only, as the broker answers an entry reached with its budget
+            // spent.
             let bounds = slice
                 .iter()
                 .map(|e| FetchEntry {
@@ -576,4 +580,158 @@ pub async fn list_offsets(
         })
         .collect();
     ListOffsetsResponse::default().with_topics(topics)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+    use kafka_protocol::protocol::StrBytes;
+
+    use super::*;
+    use crate::core::{
+        BoxFuture, Broker, ClusterView, FetchRead, LocalRequest, LocalResponse, OrderedLocal,
+        Permit, RawPush,
+    };
+
+    const SLICES: usize = 5;
+    const WIDTH: usize = SLICES * MAX_FETCH_ENTRIES;
+
+    /// A broker on a slow disk: a read of records takes it 300 ms. Its topic
+    /// `t` has a record in each partition.
+    #[derive(Default)]
+    struct SlowDisk {
+        /// The most bytes that each read could answer.
+        reads: Mutex<Vec<i64>>,
+    }
+
+    impl Broker for SlowDisk {
+        fn call(&self, req: LocalRequest) -> BoxFuture<'static, Result<LocalResponse, String>> {
+            let body = if req.path == "/api/v1/kv" {
+                r#"{"ok":true,"results":[{"index":0,"rows":[]}]}"#.to_string()
+            } else {
+                format!(r#"{{"queues":[{{"name":"t","partitions":{WIDTH}}}]}}"#)
+            };
+            Box::pin(async move {
+                Ok(LocalResponse {
+                    status: 200,
+                    retry_after: None,
+                    body,
+                })
+            })
+        }
+
+        fn push(&self, _: Option<String>, _: Vec<RawPush>, _: Option<Permit>) -> OrderedLocal {
+            unreachable!("the test does not produce")
+        }
+
+        fn fetch(
+            &self,
+            _: Option<String>,
+            entries: Vec<FetchEntry>,
+            _: i64,
+            _: i64,
+            max_bytes: Option<i64>,
+        ) -> BoxFuture<'static, Result<LocalAnswer<FetchRead>, String>> {
+            let max_bytes = max_bytes.expect("a fetch has a ceiling");
+            self.reads.lock().unwrap().push(max_bytes);
+            let bounds = max_bytes == 1;
+            let record = RawRecord {
+                offset: 0,
+                timestamp_ms: Some(1),
+                payload: Bytes::from_static(b"{}"),
+            };
+            let parts = entries
+                .iter()
+                .map(|_| RawFetched {
+                    records: if bounds { vec![] } else { vec![record.clone()] },
+                    high_watermark: 1,
+                    log_start_offset: 0,
+                    error: None,
+                })
+                .collect();
+            Box::pin(async move {
+                if !bounds {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                Ok(LocalAnswer::Done(FetchRead {
+                    parts,
+                    hold: Holds::default(),
+                    throttle_ms: 0,
+                }))
+            })
+        }
+
+        fn cluster(&self) -> ClusterView {
+            ClusterView::single(1, Some(1), Vec::new())
+        }
+    }
+
+    fn ctx_of(broker: Arc<dyn Broker>) -> Arc<Ctx> {
+        let cfg = crate::config::Config::from_lookup(|k| {
+            (k == "QUEEN_KAFKA_ADVERTISED_ADDR").then(|| "localhost:9092".into())
+        })
+        .expect("a config");
+        let queen = crate::core::Queen::new(Arc::clone(&broker));
+        Arc::new(Ctx {
+            topics: crate::topics::Topics::new(queen.clone(), 1, 0),
+            groups: crate::groups::Coordinator::new(cfg.join_delay),
+            txns: crate::txn::Txns::new(queen.clone()),
+            producer_ids: std::sync::atomic::AtomicU64::new(0),
+            indexed: crate::presence::Indexed::default(),
+            frame_bytes: tokio::sync::Semaphore::new(1 << 20),
+            logins: crate::handlers::sasl::Logins::default(),
+            queen,
+            broker,
+            cfg,
+        })
+    }
+
+    /// A fetch of more partitions than one read takes has the time of one
+    /// fetch in all, not once for each read: past it, the partitions left say how
+    /// far they go and carry nothing. Until 2026-12-25 it read them all, for as
+    /// long as that took.
+    #[tokio::test(start_paused = true)]
+    async fn a_split_fetch_has_the_time_of_one() {
+        let disk = Arc::new(SlowDisk::default());
+        let ctx = ctx_of(disk.clone());
+        let conn = Conn {
+            bearer: None,
+            authenticated: false,
+            handshaken: false,
+            client_id: String::new(),
+            client_host: "/127.0.0.1".into(),
+        };
+        let partitions = (0..WIDTH as i32)
+            .map(|p| {
+                FetchPartition::default()
+                    .with_partition(p)
+                    .with_fetch_offset(0)
+                    .with_partition_max_bytes(1 << 20)
+            })
+            .collect();
+        let req = FetchRequest::default()
+            .with_max_wait_ms(500)
+            .with_min_bytes(1)
+            .with_max_bytes(50 << 20)
+            .with_topics(vec![FetchTopic::default()
+                .with_topic(TopicName(StrBytes::from_static_str("t")))
+                .with_partitions(partitions)]);
+        let asked = tokio::time::Instant::now();
+        let (answer, _hold) = fetch(&ctx, &conn, req, 4).await;
+        assert_eq!(asked.elapsed(), Duration::from_millis(600), "two reads");
+
+        let got = &answer.responses[0].partitions;
+        assert_eq!(got.len(), WIDTH);
+        let known = |p: &PartitionData| p.error_code == NONE && p.high_watermark == 1;
+        assert!(got.iter().all(known), "each partition says how far it goes");
+        let has_records = |p: &PartitionData| p.records.as_ref().is_some_and(|r| !r.is_empty());
+        let with_records = got.iter().filter(|p| has_records(p)).count();
+        assert_eq!(with_records, 2 * MAX_FETCH_ENTRIES);
+        let reads = disk.reads.lock().unwrap();
+        let whole = reads.iter().filter(|bytes| **bytes > 1).count();
+        assert_eq!((whole, reads.len()), (2, SLICES), "{reads:?}");
+    }
 }

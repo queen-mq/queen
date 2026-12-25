@@ -958,6 +958,7 @@ const NUMBER_KEYS: &[(&str, Number)] = &[
     ("QUEEN_EPHEMERAL_RETRY_LIMIT", Number::Signed),
     ("QUEEN_FETCH_CEILING_BYTES", Number::Whole),
     ("QUEEN_FETCH_MAX_BYTES", Number::Whole),
+    ("QUEEN_FETCH_READ_MS", Number::Whole),
     ("QUEEN_FETCH_TOPIC_WAKE_MS", Number::Whole),
     ("QUEEN_HEAVY_READS_MAX", Number::Whole),
     ("QUEEN_HTTP_BODY_STALL_MS", Number::Whole),

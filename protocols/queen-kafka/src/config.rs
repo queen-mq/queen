@@ -258,6 +258,14 @@ pub fn fetch_max_bytes() -> i64 {
     )
 }
 
+/// `QUEEN_FETCH_READ_MS`, default 500: how long the broker goes on reading for
+/// one fetch once it has something to answer. A fetch that takes several reads
+/// of the broker ([`crate::core::MAX_FETCH_ENTRIES`]) has this long in all.
+pub fn fetch_read_time() -> Duration {
+    static V: OnceLock<i64> = OnceLock::new();
+    Duration::from_millis(limit(&V, "QUEEN_FETCH_READ_MS", 500, 1, 3_600_000) as u64)
+}
+
 /// `QUEEN_KAFKA_METADATA_MAX_PARTITIONS`, default 100000: the partitions one
 /// Metadata answer lists; the topics past it are answered with an error.
 pub fn metadata_max_partitions() -> usize {

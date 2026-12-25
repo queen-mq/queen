@@ -17,6 +17,8 @@ use crate::rsm::store::keys;
 use crate::rsm::store::rows::{self, DlqRow, PartitionRow};
 use crate::rsm::store::{Keyspace, Reads, Store, TypedReads};
 
+#[cfg(test)]
+mod fetch_time;
 pub(in crate::rsm::facade) mod kafka_groups;
 mod messages;
 
@@ -417,7 +419,7 @@ impl RaftFacade {
         self.serves(&ctx, asks.iter().map(|a| a.queue.as_str()))
             .await?;
         let read = self
-            .fetch_wait(&ctx, &asks, max_wait, min_bytes, true, FetchRoom::ROUTE)
+            .fetch_wait(&ctx, &asks, max_wait, min_bytes, true, FetchRoom::route())
             .await?;
         // Each payload written as it is stored (json_out): a tree of an
         // 8 MiB answer took about 19 times that.
@@ -459,7 +461,8 @@ impl RaftFacade {
         max_wait_ms: u64,
         min_bytes: usize,
     ) -> Result<Vec<crate::rsm::facade::RecordsFetched>, RsmError> {
-        self.fetch_typed(ctx, entries, max_wait_ms, min_bytes, true, FetchRoom::ROUTE)
+        let room = FetchRoom::IN_PROCESS;
+        self.fetch_typed(ctx, entries, max_wait_ms, min_bytes, true, room)
             .await
             .map(|read| read.entries)
     }
@@ -707,6 +710,9 @@ impl RaftFacade {
     /// behind on a thousand partitions is answered 32 MiB of a gigabyte). The
     /// first record of an entry is read whatever it weighs, so a call goes
     /// over its ceiling by one record at most and never stalls on a large one.
+    ///
+    /// A client's call is over after a time too ([`FetchRoom::time`]), and
+    /// ends like one with none of its ceiling left.
     async fn fetch_once(
         &self,
         ctx: &ReqCtx,
@@ -762,6 +768,7 @@ impl RaftFacade {
                 .map_err(read_error)?;
             let mut out = Vec::with_capacity(asks.len());
             let mut bytes = 0usize;
+            let until = room_rule.time.map(|time| std::time::Instant::now() + time);
             // The budget had no room for the next record: the rest is not read.
             let mut short = false;
             let mut waited = false;
@@ -789,8 +796,9 @@ impl RaftFacade {
                 // What is left of the call's ceiling is this entry's, when it
                 // is less than its own. The ceiling is at least a byte, so
                 // none left means something was read.
+                let late = bytes > 0 && is_past(until);
                 let max_bytes = match max_total {
-                    Some(total) if bytes >= total || short => {
+                    Some(total) if bytes >= total || short || late => {
                         out.push(RecordsFetched {
                             records: Vec::new(),
                             high_watermark: high,
@@ -813,6 +821,7 @@ impl RaftFacade {
                     offset,
                     high,
                     FETCH_RECORDS_PER_ENTRY,
+                    until,
                     want_txn,
                     |offset, created_at_us, txn, payload, encrypted, headers| {
                         let payload = if encrypted {
@@ -2344,15 +2353,28 @@ struct FetchRoom {
     /// and no records ([`crate::rsm::facade::RecordsHeld::no_room`]) instead
     /// of `429`.
     empty_when_full: bool,
+    /// Once it has something to answer, the read ends after this long
+    /// ([`fetch_read_time`]). `None`: it reads all it may answer.
+    time: Option<std::time::Duration>,
 }
 
 impl FetchRoom {
-    /// The JSON route and the in-process S3 sink: as before 2.12's Kafka fix.
-    const ROUTE: FetchRoom = FetchRoom {
+    /// The in-process S3 sink. It waits for its answer however long that
+    /// takes, and an entry without records costs it a probe of a search.
+    const IN_PROCESS: FetchRoom = FetchRoom {
         wait: crate::rsm::facade::answer_permit::RESERVE_WAIT,
         copies: 1,
         empty_when_full: false,
+        time: None,
     };
+
+    /// The JSON route.
+    fn route() -> FetchRoom {
+        FetchRoom {
+            time: Some(fetch_read_time()),
+            ..FetchRoom::IN_PROCESS
+        }
+    }
 
     /// The Kafka facade: a Kafka client has no "busy" answer it understands,
     /// so the read waits for room up to the client's own `max_wait_ms` (never
@@ -2362,6 +2384,7 @@ impl FetchRoom {
             wait: std::time::Duration::from_millis(max_wait_ms.clamp(100, 30_000)),
             copies: 2,
             empty_when_full: true,
+            time: Some(fetch_read_time()),
         }
     }
 }
@@ -2388,6 +2411,9 @@ struct FetchRead {
 /// that log waited behind it. Once it finds its records out of the page
 /// cache, the walk also has the kernel read ahead
 /// ([`QLogReader::read_owned_ahead`]).
+///
+/// Once it has given a payload, it reads no further record past `until`. What it
+/// has read by then it gives whole.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_payloads(
     reader: &QLogReader,
@@ -2398,6 +2424,7 @@ pub(super) fn walk_payloads(
     mut off: u64,
     high: u64,
     limit: usize,
+    until: Option<std::time::Instant>,
     want_txn: bool,
     mut cb: impl FnMut(u64, i64, Option<String>, bytes::Bytes, bool, Option<bytes::Bytes>) -> bool,
 ) -> Result<(), RsmError> {
@@ -2405,6 +2432,9 @@ pub(super) fn walk_payloads(
     let mut ahead = crate::rsm::qlog::set::ReadAhead::default();
     let mut n = 0usize;
     while off < high && n < limit {
+        if n > 0 && is_past(until) {
+            break;
+        }
         let got = reader
             .read_owned_ahead(qid, part.pid, off, high, &mut ahead)
             .map_err(|e| RsmError::Internal(format!("qlog read: {e}")))?
@@ -2461,6 +2491,25 @@ pub(super) fn walk_payloads(
 fn fetch_ceiling_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::config::env_positive("QUEEN_FETCH_CEILING_BYTES", 64 << 20))
+}
+
+/// How long a client's fetch goes on reading once it has something to answer
+/// (`QUEEN_FETCH_READ_MS`, default 500 ms, as long as a Kafka consumer waits for
+/// new records). The client reads on with its next call.
+///
+/// A client gives a call up after a time of its own. Until 2026-12-25 a fetch
+/// read all that it may carry, however long that took: on a slow disk no answer
+/// came in time, the client asked for the same again, and got nothing at all,
+/// while each call it had given up went on reading (Jepsen
+/// `k-assign-txn-lz-kill`).
+fn fetch_read_time() -> std::time::Duration {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *V.get_or_init(|| crate::config::env_positive("QUEEN_FETCH_READ_MS", 500));
+    std::time::Duration::from_millis(ms)
+}
+
+fn is_past(until: Option<std::time::Instant>) -> bool {
+    until.is_some_and(|t| std::time::Instant::now() >= t)
 }
 
 fn fetch_default_max_bytes() -> usize {

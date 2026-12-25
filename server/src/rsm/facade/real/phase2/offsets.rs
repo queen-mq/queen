@@ -207,6 +207,7 @@ impl RaftFacade {
                     from,
                     high,
                     usize::MAX,
+                    None,
                     false,
                     |offset, created_at_us, _, _, _, _| {
                         if created_at_us >= at_us {
