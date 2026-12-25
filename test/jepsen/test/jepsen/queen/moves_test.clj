@@ -98,6 +98,30 @@
     (is (false? (:valid? (owners (put-op 3 5 6 "jns2" 1)))))
     (is (false? (:valid? (owners (put-op 3 5 6 "jepsen" 1)))))))
 
+(deftest a-copy-that-is-wrong-fails-the-test
+  (let [off (fn [poll error]
+              (concat (nem 10 :start-move {:id "m1", :ns "jns1", :from 1, :to 0})
+                      (nem 30 poll {:id "m1", :ns "jns1", :step "calledOff", :ended? true
+                                    :from 1, :to 0, :error error})))]
+    (testing "whether a poll saw it or the wait at the end"
+      (doseq [poll [:poll-move :end-moves]
+              error [{:code "copy_differs", :message "the copy differs from the source: 7 against 8"}
+                     {:code    "namespace_has_data"
+                      :message "this group holds rows of the namespace though it does not own it"}]
+              :let [r (owners (off poll error))]]
+        (is (false? (:valid? r)) (pr-str r))
+        (is (= [{:id "m1", :ns "jns1", :from 1, :to 0, :error error}] (:copy-faults r)))))
+    (testing "a move that a fault calls off is no fault of the copy"
+      (doseq [error [nil
+                     "no move ended in time"
+                     {:code "driver_stopped", :message "the node that ran it stopped"}
+                     {:code "move_not_here", :message "the namespace is not frozen for this move any more"}
+                     {:code    "namespace_has_data"
+                      :message "sub-cluster 0 has timers of queue \"q\", which is not there any more"}]
+              :let [r (owners (off :poll-move error))]]
+        (is (true? (:valid? r)) (pr-str r))
+        (is (= 1 (:moves-called-off r)))))))
+
 (deftest owner-check-of-a-home-move
   (testing "the names no row places go with the tenant's home; the placed ones stay"
     (let [moved (concat (nem 10 :start-move {:id "m1", :ns m/home, :from 0, :to 1})

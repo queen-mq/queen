@@ -43,8 +43,16 @@
   A name that no row places is where the home is.
   Without moves, each namespace has its placement's owner throughout: the
   check then proves the routing (jns<g> served by its group or sub-cluster,
-  the default namespace by group 0)."
-  (:require [jepsen [checker :as checker]
+  the default namespace by group 0).
+
+  A move may be called off: its target was not there, a freeze ran out, it was
+  cancelled. Two reasons are none that a fault can give (copy-fault?), and fail
+  the test: the copy is not what the source has, and a sub-cluster still has
+  rows of a namespace that left it. Until 2026-12-25 both passed for one more
+  move called off: five of campaign 16 did, four of them because a node had
+  kept rows for good."
+  (:require [clojure.string :as str]
+            [jepsen [checker :as checker]
                     [control :as c]
                     [db :as db]
                     [generator :as gen]
@@ -301,7 +309,8 @@
                 (assoc op :value (cond-> {:healed true}
                                    id (assoc :id id, :ns (:ns m), :step (:step row)
                                              :ended? (contains? nsm/move-ended-steps (:step row))
-                                             :from (:from row), :to (:to row))))))))
+                                             :from (:from row), :to (:to row))
+                                   (:error row) (assoc :error (:error row))))))))
 
       (teardown! [this test]))))
 
@@ -332,8 +341,9 @@
 
 (defn moves-of
   "The moves in a history, from the nemesis's ops: {:id :ns :from :to :start
-  :end :took?}, :start the invocation of the op that started it, :end the
-  completion of the first poll that saw it end (nil: never seen ended)."
+  :end :took? :error}, :start the invocation of the op that started it, :end
+  the completion of the first poll that saw it end (nil: never seen ended),
+  :error why it was called off."
   [history]
   (let [ops     (->> history (filter #(= :nemesis (:process %))) vec)
         ; Each nemesis op is :info twice: the invocation, then its value.
@@ -366,7 +376,8 @@
                       end   (first (filter :ended? ps))]
                   (cond-> (merge m (select-keys known [:from :to]))
                     end (assoc :end (:time end)
-                               :took? (contains? nsm/move-took-steps (:step end)))))))
+                               :took? (contains? nsm/move-took-steps (:step end)))
+                    (:error end) (assoc :error (:error end))))))
          (sort-by :start)
          vec)))
 
@@ -416,6 +427,16 @@
            (concat own)
            (sort-by :start)))))
 
+(defn copy-fault?
+  "Was a move called off for a fault of the copies themselves (see the
+  namespace doc)? A home that cannot come for the timers of a queue that is
+  gone has the same code as one of them, and is none: the broker names the
+  queue then."
+  [{{:keys [code message]} :error}]
+  (or (= "copy_differs" code)
+      (and (= "namespace_has_data" code)
+           (str/includes? (str message) "does not own it"))))
+
 (defn check-owners
   "See the namespace doc."
   [test history]
@@ -447,8 +468,11 @@
                                  {:index (:index op), :process (:process op), :f (:f op)
                                   :ns ns, :served (:served op), :could-be can
                                   :value (:value op)}))))
-                     vec)]
-    {:valid?          (empty? bad)
+                     vec)
+        faults  (->> moves
+                     (filter copy-fault?)
+                     (mapv #(select-keys % [:id :ns :from :to :error])))]
+    {:valid?          (and (empty? bad) (empty? faults))
      :ops-checked     (count ops)
      :by-namespace    (frequencies (map (juxt :ns :served) ops))
      :moves           (count moves)
@@ -456,6 +480,7 @@
      :homes-took      (count (filter :took? (by-ns home)))
      :moves-called-off (count (filter #(and (:end %) (not (:took? %))) moves))
      :moves-unended   (count (remove :end moves))
+     :copy-faults     faults
      :wrong-owner     (take 16 bad)
      :wrong-owner-count (count bad)}))
 

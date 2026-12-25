@@ -113,8 +113,9 @@
   "In place of `qh/request!`: a broker in memory, as much of one as the client
   needs. A query's id is q: and its name, a partition's its queue, a slash and
   its name; a pop gets every message that waits, a fetch at most two records.
-  Each call is added to `calls`."
-  [calls]
+  Each call is added to `calls`. One that `forgets-deletes` keeps a row of the
+  state for good."
+  [calls forgets-deletes]
   (let [state  (atom {:log {}, :acked {}, :cells {}, :queries []})
         answer (fn [served status body] {:status status, :served (lives-in served), :body body})
         append (fn [s {:keys [queue partition payload transactionId]}]
@@ -156,9 +157,9 @@
                         (mapv (constantly {:status "queued"}) (:items body))))
 
             "/streams/v1/state/get"
-            (let [cell (get-in @state [:cells [(:query_id body) (:partition_id body)]])]
+            (let [cells (get-in @state [:cells [(:query_id body) (:partition_id body)]])]
               (answer (:query_id body) 200
-                      {:success true, :rows (if cell [{:key "agg", :value cell}] [])}))
+                      {:success true, :rows (mapv (fn [[k v]] {:key k, :value v}) cells)}))
 
             "/streams/v1/claim"
             (let [pid (first (:partition_ids body))]
@@ -177,8 +178,15 @@
                        (-> (reduce append s push_items)
                            (update-in [:acked (str/split partition_id #"/")]
                                       (fnil + 0) (:count ack))
-                           (assoc-in [:cells [query_id partition_id]]
-                                     (:value (first state_ops))))))
+                           (update-in [:cells [query_id partition_id]]
+                                      (partial reduce
+                                               (fn [cells {:keys [key type value]}]
+                                                 (case type
+                                                   "upsert" (assoc cells key value)
+                                                   "delete" (if forgets-deletes
+                                                              cells
+                                                              (dissoc cells key)))))
+                                      state_ops))))
               (answer query_id 200 {:success true}))
 
             "/api/v1/fetch"
@@ -198,7 +206,7 @@
   "Values pushed and processed, twice, then every partition flushed and the
   final reads, by one client of n1 against a broker in memory. The `:setup`
   calls, the other `:calls` and the :history."
-  [test]
+  [test & {:keys [forgets-deletes]}]
   (let [subs?   (nsm/sub-cluster-mode? test)
         streams (map #(select-keys % [:ns]) (w/streams test))
         all     (fn [f named] (map #(assoc % :f f, :value nil) named))
@@ -211,7 +219,7 @@
                         (all :read-state streams)
                         (when subs? [{:f :list, :value nil}]))
         calls   (atom [])]
-    (with-redefs [qh/request! (broker calls)
+    (with-redefs [qh/request! (broker calls forgets-deletes)
                   qh/base-url (fn [node] (str "http://" node))
                   qh/client   (fn [] nil)]
       (let [c     (client/open! (:client (w/workload test)) test "n1")
@@ -241,7 +249,24 @@
     (is (= #{"n1"} (set (map :node calls))) "a client keeps to its node")
     (is (not-any? :served history))
     (is (true? (:valid? r)) (pr-str r))
-    (is (= [60 60] ((juxt :pushed :in-sink) r)))))
+    (is (= [60 60] ((juxt :pushed :in-sink) r)))
+    (testing "every cycle left one window open, its own"
+      (let [states (:value (first (filter #(and (= :read-state (:f %)) (= :ok (:type %)))
+                                          history)))]
+        (is (= (range 6) (keys states)))
+        (doseq [[_ {:keys [window windows]}] states]
+          (is (< 1 window))
+          (is (= [(str "w" window)] windows)))))))
+
+(deftest a-window-that-stays-after-its-close-is-seen
+  (doseq [test [one-cluster two-sub-clusters]
+          :let [r    (checker/check (w/streams-checker) test
+                                    (:history (whole-test test :forgets-deletes true)) {})
+                each (vals (:streams r {"jepsen" r}))]]
+    (is (false? (:valid? r)))
+    (doseq [one each]
+      (is (seq (:wrong-windows one)))
+      (is (empty? (:state-vs-sink one)) "and the counts cannot tell"))))
 
 (deftest the-client-with-sub-clusters
   (let [{:keys [setup calls history]} (whole-test two-sub-clusters)
@@ -359,6 +384,17 @@
     (let [r (verdict {:jns1 (life "jns1" [3 4 5] [[3] [4 5]] (cell [3]))})]
       (is (false? (:valid? r)))
       (is (= [0 0] (map :partition (get-in r [:streams "jepsen-jns1" :state-vs-sink]))))))
+  (testing "the windows: the last cycle's alone is right, and a recording without them is judged too"
+    (doseq [[valid? state] [[true  {:window 3, :windows ["w3"]}]
+                            [true  {:windows []}]
+                            [true  {}]
+                            [false {:window 3, :windows ["w2" "w3"]}]
+                            [false {:window 3, :windows []}]
+                            [false {:windows ["w1"]}]]
+            :let [r (verdict {:jns1 (life "jns1" [3 4 5] [[3] [4 5]]
+                                          (merge (cell [3 4 5]) state))})]]
+      (is (= valid? (:valid? r)) (pr-str state))
+      (is (= (if valid? 0 2) (count (get-in r [:streams "jepsen-jns1" :wrong-windows]))))))
   (testing "one stream was never read: no verdict, however good the others are"
     (let [r (verdict {:jns2 (mapcat #(done 0 :enqueue "jns2" {:value %, :partition 0}) [6 7])})]
       (is (= :unknown (:valid? r)))

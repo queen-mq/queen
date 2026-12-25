@@ -1,6 +1,7 @@
 (ns jepsen.queen.workload.streams
   "W9: streams, exactly once. One query reads source queue jepsen-src and
-  writes sink queue jepsen-sink; its state is one cell per source partition.
+  writes sink queue jepsen-sink; its state is, per source partition, one cell
+  agg and the windows that are open.
 
     :enqueue v   one push of v to a random source partition s<p>
     :process     pop a batch (pinned to a random s<p>, a short lease, group
@@ -10,14 +11,18 @@
                  {p, values} to partition o<p>, and upserts the state cell
                  agg = old + the batch: {count, sum, sq}. The sink record's
                  transactionId is unique per attempt, so a cycle committed
-                 twice cannot hide behind push dedup.
+                 twice cannot hide behind push dedup. As a stream's windows
+                 come and go, the n-th cycle of a partition also opens window
+                 w<n>, a row of its own, and closes the one before (delete);
+                 agg has n in :window.
 
     :flush       close a quiet partition's windows the way a runner does
                  (issue #153): POST /streams/v1/claim leases the partition with
                  an EMPTY batch (only when nobody holds it and the group has
                  read all of it), then ONE cycle under the claim's lease acks
                  count 0, pushes a marker {p, values [], flush true} to o<p>
-                 and adds 1 to the state cell's :flushes.
+                 and adds 1 to the state cell's :flushes. It opens and closes
+                 a window as every cycle does.
 
   A cycle is one transaction: the planner refuses it whole when the ack's lease
   is gone (bad_lease), so a processor whose lease expired writes nothing, and
@@ -36,6 +41,10 @@
     - each partition's :flushes equals its flush markers in the sink: a flush
       cycle commits at most once, and never interleaves with a processor on
       the same partition (a lost or doubled update shows here);
+    - each partition has the window of its last cycle open, and no other: a
+      closed one that is back came from an old copy of the state. Until
+      2026-12-25 the state was the one cell, and a sub-cluster that kept the
+      windows of a stream that had left it went unseen;
     - a sink record's values all come from its own partition; every node reads
       the same sink.
 
@@ -210,15 +219,30 @@
              :error [(:status r) (:body r)]))))
 
 (defn- state-of
-  "The partition's state cell, read through the node at `base`: {} when there is
-  none, nil when the read failed. And why it failed: the status, or what broke."
+  "All the state of a partition, read through the node at `base`: the cell agg,
+  with the keys of the other rows in :windows. nil when the read failed. And why
+  it failed: the status, or what broke."
   [client base test qid pid]
   (let [r (call client :post (str base "/streams/v1/state/get")
-                {:query_id qid, :partition_id (str pid), :keys ["agg"]}
+                {:query_id qid, :partition_id (str pid)}
                 (:client-timeout-ms test))]
     [(when (and (= 200 (:status r)) (:success (:body r)))
-       (or (some #(when (= "agg" (:key %)) (:value %)) (:rows (:body r))) {}))
+       (let [rows (into (sorted-map) (map (juxt :key :value)) (:rows (:body r)))]
+         (assoc (get rows "agg") :windows (vec (keys (dissoc rows "agg"))))))
      (or (:status r) (:type (:exception r)))]))
+
+(defn- open-windows
+  "The windows that are open after the cycle that wrote `agg`."
+  [{n :window}]
+  (if n [(str "w" n)] []))
+
+(defn- state-ops
+  "What the cycle that writes `agg` does to the state: it opens a window of its
+  own, and closes the one that the cycle before it opened."
+  [{n :window, :as agg}]
+  (cond-> [{:key "agg", :type "upsert", :value agg}
+           {:key (str "w" n), :type "upsert", :value n}]
+    (< 1 n) (conj {:key (str "w" (dec n)), :type "delete"})))
 
 (defn- process!
   [client test op]
@@ -250,7 +274,8 @@
           (let [agg  {:count   (+ (:count state 0) (count vs))
                       :sum     (+ (:sum state 0) (reduce + vs))
                       :sq      (+ (:sq state 0) (reduce + (map #(* % %) vs)))
-                      :flushes (:flushes state 0)}
+                      :flushes (:flushes state 0)
+                      :window  (inc (:window state 0))}
                 body {:query_id       qid
                       :partition_id   (str pid)
                       :consumer_group group
@@ -261,7 +286,7 @@
                       :ack            {:status  "completed"
                                        :leaseId (:leaseId (first msgs))
                                        :count   (count vs)}
-                      :state_ops      [{:key "agg", :type "upsert", :value agg}]}
+                      :state_ops      (state-ops agg)}
                 cr   (call client :post (str (base-of client) "/streams/v1/cycle") body
                            (:client-timeout-ms test))]
             (cond
@@ -306,7 +331,8 @@
                   (let [agg  {:count   (:count state 0)
                               :sum     (:sum state 0)
                               :sq      (:sq state 0)
-                              :flushes (inc (:flushes state 0))}
+                              :flushes (inc (:flushes state 0))
+                              :window  (inc (:window state 0))}
                         body {:query_id       qid
                               :partition_id   (str pid)
                               :consumer_group group
@@ -317,7 +343,7 @@
                               :ack            {:status  "completed"
                                                :leaseId (:lease_id (:body r))
                                                :count   0}
-                              :state_ops      [{:key "agg", :type "upsert", :value agg}]}
+                              :state_ops      (state-ops agg)}
                         cr   (call client :post (str (base-of client) "/streams/v1/cycle") body
                                    (:client-timeout-ms test))]
                     (cond
@@ -496,12 +522,21 @@
                                                  got (select-keys got [:count :sum :sq :flushes])]
                                            :when (not= w (merge (assoc (agg-of []) :flushes 0) got))]
                                        {:node (:node op), :partition p, :state got, :sink w})))
-                           (take 16) vec)]
+                           (take 16) vec)
+            ; A recording from before 2026-12-25 has no windows.
+            bad-windows (->> states
+                             (mapcat (fn [op]
+                                       (for [[p {:keys [windows] :as got}] (:value op)
+                                             :when (and windows (not= windows (open-windows got)))]
+                                         {:node (:node op), :partition p, :last (:window got)
+                                          :open-count (count windows), :open (take 16 windows)})))
+                             (take 16) vec)]
         ; Without a read of the sink nothing below was seen: every push would
         ; count as lost. Without one of the state, the state was not.
         {:valid?          (cond (empty? sinks) :unknown
                                 (not (and (empty? dup) (empty? lost) (empty? unexp) (empty? foreign)
-                                          (empty? bad-state) (<= (count views) 1)))
+                                          (empty? bad-state) (empty? bad-windows)
+                                          (<= (count views) 1)))
                                 false
                                 (empty? states) :unknown
                                 :else           true)
@@ -521,6 +556,7 @@
          :unexpected      (take 16 unexp)
          :wrong-partition foreign
          :state-vs-sink   bad-state
+         :wrong-windows   bad-windows
          :nodes-disagree? (< 1 (count views))}))))
 
 (defn- wrongly-refused?
