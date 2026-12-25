@@ -1147,11 +1147,12 @@ async fn the_expiry_look_between_ticks_does_not_feed_itself() {
     }
 
     // Steps asked for while the first was in flight land first: a pipeline's
-    // worth at most.
+    // worth at most, one write of the log after the other. On a busy disk such
+    // a write can take more than 100 ms, so it has to be quiet for a second.
     let mut index = repl.applied_index();
-    let end = Instant::now() + Duration::from_secs(2);
+    let end = Instant::now() + Duration::from_secs(20);
     loop {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let now = repl.applied_index();
         if now == index || Instant::now() >= end {
             break;
