@@ -11,9 +11,12 @@
   (:import (java.time Duration)
            (java.util Properties)
            (java.util.concurrent ExecutionException)
-           (org.apache.kafka.clients.consumer KafkaConsumer)
+           (org.apache.kafka.clients.consumer ConsumerRecord KafkaConsumer
+                                              MockConsumer OffsetResetStrategy)
+           (org.apache.kafka.clients.producer MockProducer)
            (org.apache.kafka.common KafkaException)
-           (org.apache.kafka.common.serialization StringDeserializer)
+           (org.apache.kafka.common.serialization StringDeserializer
+                                                  StringSerializer)
            (org.apache.kafka.common.errors NotLeaderOrFollowerException
                                            ProducerFencedException
                                            RecordTooLargeException
@@ -271,6 +274,51 @@
       (testing "a transaction that only sends needs no consumer: not refused"
         (is (not= [:poll :not-assigned] (:error (txn [[:send 1 7]])))))
       (finally (.close c (Duration/ofSeconds 1))))))
+
+;; ---------------------------------------------------------------------------
+;; A failed op leaves no trace
+
+(defn- reader-of-0-and-1
+  "A consumer that stands at offset 2 of key 0, a record waiting there, and
+  that was just assigned key 1: no node tells it where it stands in that one.
+  Its offsets cannot be committed either."
+  []
+  (let [[tp0 tp1] (map w/tp-of [0 1])
+        no-answer #(throw (TimeoutException. "no node answers"))
+        c (proxy [MockConsumer] [OffsetResetStrategy/EARLIEST]
+            (position
+              ([tp] (if (= tp1 tp) (no-answer) (proxy-super position tp)))
+              ([tp _] (if (= tp1 tp) (no-answer) (proxy-super position tp))))
+            (commitSync [& _] (no-answer)))]
+    (doto ^MockConsumer c
+      (.assign [tp0 tp1])
+      (.updateBeginningOffsets {tp0 (Long/valueOf 0), tp1 (Long/valueOf 0)})
+      (.seek tp0 2)
+      (.addRecord (ConsumerRecord. (.topic tp0) (.partition tp0) 2 nil "7")))))
+
+(deftest a-failed-op-puts-the-reader-back
+  ; k-assign-txn-kill, 2026-12-26: the nodes were killed just after an :assign,
+  ; the next transaction read offset 214 and failed, and the reader went on at
+  ; 215: the test called message 218 skipped. It had asked for all its positions
+  ; first, got no answer for the new partition, and so put none back.
+  (let [position (fn [c] (.position ^MockConsumer c (w/tp-of 0)))]
+    (testing "a transaction whose offsets did not go in"
+      (let [c   (reader-of-0-and-1)
+            p   (MockProducer. true (StringSerializer.) (StringSerializer.))
+            _   (.initTransactions p)
+            _   (set! (.sendOffsetsToTransactionException p) (TimeoutException. "no node answers"))
+            res (w/txn-op! (w/->Client "n1" 0 (atom {:consumer c, :producer p, :admin ::admin}))
+                           {:txn? true}
+                           {:process 0, :type :invoke, :f :txn, :value [[:poll]]})]
+        (is (= [:fail [:txn "TimeoutException" :aborted]] [(:type res) (:error res)]))
+        (is (= 2 (position c)))))
+    (testing "a poll whose offsets could not be committed"
+      (let [c   (reader-of-0-and-1)
+            res (w/plain-op! (w/->Client "n1" 0 (atom {:consumer c, :mode :subscribe}))
+                             {}
+                             {:process 0, :type :invoke, :f :poll, :value [[:poll]]})]
+        (is (= [:fail [:poll "TimeoutException"]] [(:type res) (:error res)]))
+        (is (= 2 (position c)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The final reads

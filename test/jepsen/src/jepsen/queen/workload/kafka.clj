@@ -93,11 +93,11 @@
            (java.util Optional Properties)
            (java.util.concurrent ExecutionException Future TimeUnit)
            (org.apache.kafka.clients.admin Admin NewTopic TopicDescription)
-           (org.apache.kafka.clients.consumer ConsumerRebalanceListener
+           (org.apache.kafka.clients.consumer Consumer ConsumerRebalanceListener
                                               ConsumerRecord KafkaConsumer
                                               OffsetAndMetadata)
-           (org.apache.kafka.clients.producer KafkaProducer ProducerRecord
-                                              RecordMetadata)
+           (org.apache.kafka.clients.producer KafkaProducer Producer
+                                              ProducerRecord RecordMetadata)
            (org.apache.kafka.common TopicPartition)
            (org.apache.kafka.common.serialization StringDeserializer
                                                   StringSerializer)))
@@ -316,31 +316,34 @@
 ;; The client
 
 (defn- poll-once
-  "One consumer.poll; its records by key: {k [[offset v] ...]}."
-  [^KafkaConsumer consumer ms]
-  (let [records (.poll consumer (Duration/ofMillis (long ms)))]
-    (reduce (fn [m ^ConsumerRecord r]
-              (if-let [k (k-of (.topic r) (.partition r))]
-                (update m k (fnil conj []) [(.offset r) (parse-long (str (.value r)))])
-                m))
-            (sorted-map)
-            records)))
-
-(defn- positions
-  "The consumer's position of every partition it holds, or nil if one cannot
-  be read in time (then nothing is rolled back)."
-  [^KafkaConsumer consumer]
-  (try (into {} (for [^TopicPartition tp (.assignment consumer)]
-                  [tp (.position consumer tp (Duration/ofSeconds 5))]))
-       (catch Exception _ nil)))
+  "One consumer.poll; its records by key: {k [[offset v] ...]}. The atom
+  `taken` gets them too: what the op has read so far (rollback!)."
+  [^Consumer consumer ms taken]
+  (let [records (.poll consumer (Duration/ofMillis (long ms)))
+        reads   (reduce (fn [m ^ConsumerRecord r]
+                          (if-let [k (k-of (.topic r) (.partition r))]
+                            (update m k (fnil conj []) [(.offset r) (parse-long (str (.value r)))])
+                            m))
+                        (sorted-map)
+                        records)]
+    (swap! taken conj reads)
+    reads))
 
 (defn- rollback!
-  "Puts back the positions an op found, for every partition still held."
-  [^KafkaConsumer consumer pos]
-  (when (and consumer pos)
+  "Takes back what a failed op read (`taken`, its polls): each partition still
+  held goes back to the first offset the op got from it. The others have not
+  moved.
+
+  Until 2026-12-26 an op asked for all the positions before it began, and put
+  none back when one could not be had: a partition just assigned has none
+  before a node answers."
+  [^Consumer consumer taken]
+  (when consumer
     (try (let [held (set (.assignment consumer))]
-           (doseq [[tp o] pos :when (held tp)]
-             (.seek consumer ^TopicPartition tp (long o))))
+           (doseq [[k [[offset]]] (apply merge-with into {} taken)
+                   :let [tp (tp-of k)]
+                   :when (held tp)]
+             (.seek consumer tp (long offset))))
          (catch Exception e
            (warn "rollback failed" (str e))))))
 
@@ -357,7 +360,7 @@
 (defn- hwm
   "{k last offset} of the assigned partitions (endOffsets - 1), for the final
   polls of keys whose only writes have unknown offsets."
-  [^KafkaConsumer consumer]
+  [^Consumer consumer]
   (try (->> (.endOffsets consumer (.assignment consumer) (Duration/ofSeconds 5))
             (keep (fn [[^TopicPartition tp end]]
                     (when-let [k (k-of (.topic tp) (.partition tp))]
@@ -520,9 +523,9 @@
   rolled back. Sends already done in a failing op are written: such an op is
   :info."
   [client test op]
-  (let [^KafkaConsumer c (consumer! client test)
-        pos              (positions c)
-        mode             (:mode @(:state client))]
+  (let [^Consumer c (consumer! client test)
+        taken       (atom [])
+        mode        (:mode @(:state client))]
     (loop [mops  (:value op)
            done  []
            sent? false]
@@ -531,7 +534,7 @@
           :send
           (let [res (try
                       (ensure-topics! (admin! client) test [k])
-                      (let [^KafkaProducer p (producer! client test (:process op))
+                      (let [^Producer p (producer! client test (:process op))
                             ^Future fut (try (.send p (ProducerRecord. (topic-of k)
                                                                        (int (mod k partitions-per-topic))
                                                                        nil
@@ -554,11 +557,11 @@
                         {:type (send-outcome e false), :error [:send (error-name e)]}))]
             (if (:mop res)
               (recur (next mops) (conj done (:mop res)) true)
-              (do (rollback! c pos)
+              (do (rollback! c @taken)
                   (assoc op :type (if sent? :info (:type res)) :error (:error res)))))
 
           :poll
-          (let [res (try (let [reads (poll-once c (:poll-ms op 100))]
+          (let [res (try (let [reads (poll-once c (:poll-ms op 100) taken)]
                            (when (and (= :subscribe mode) (seq reads))
                              (.commitSync c ^java.util.Map (next-offsets [reads])
                                           (Duration/ofSeconds 5)))
@@ -567,14 +570,14 @@
                            {:error [:poll (error-name e)]}))]
             (if (:reads res)
               (recur (next mops) (conj done [:poll (:reads res)]) sent?)
-              (do (rollback! c pos)
+              (do (rollback! c @taken)
                   (assoc op :type (if sent? :info :fail) :error (:error res))))))
         (complete client op done (when (:hwm? op) {:hwm (hwm c)}))))))
 
 (defn- unassigned?
   "Would KafkaConsumer.poll refuse this consumer (IllegalStateException):
   no partition assigned, no topic subscribed?"
-  [^KafkaConsumer c]
+  [^Consumer c]
   (and (empty? (.assignment c)) (empty? (.subscription c))))
 
 (defn txn-op!
@@ -591,14 +594,14 @@
   would throw an IllegalStateException, which is the consumer's refusal,
   not a producer error."
   [client test op]
-  (let [^KafkaConsumer c (consumer! client test)
-        pos              (positions c)
-        ks               (keep (fn [[f k]] (when (= :send f) k)) (:value op))]
+  (let [^Consumer c (consumer! client test)
+        taken       (atom [])
+        ks          (keep (fn [[f k]] (when (= :send f) k)) (:value op))]
     (if (and (some (fn [[f]] (= :poll f)) (:value op)) (unassigned? c))
       (assoc op :type :fail, :error [:poll :not-assigned])
       (try
         (ensure-topics! (admin! client) test ks)
-        (let [^KafkaProducer p (producer! client test (:process op))]
+        (let [^Producer p (producer! client test (:process op))]
           (.beginTransaction p)
           (let [[done futs polls]
                 (reduce (fn [[done futs polls] [f k v :as mop]]
@@ -608,7 +611,7 @@
                                                                       nil
                                                                       (str v)))]
                                     [(conj done mop) (assoc futs (count done) fut) polls])
-                            :poll (let [reads (poll-once c (:poll-ms op 100))]
+                            :poll (let [reads (poll-once c (:poll-ms op 100) taken)]
                                     [(conj done [:poll reads]) futs (conj polls reads)])))
                         [[] {} []]
                         (:value op))
@@ -626,16 +629,16 @@
                               done))]
               (complete client op done (when (:hwm? op) {:hwm (hwm c)})))))
         (catch clojure.lang.ExceptionInfo e
-          (rollback! c pos)
+          (rollback! c @taken)
           (if (#{::no-topic ::init-failed} (:type (ex-data e)))
             (assoc op :type :fail, :error [(:type (ex-data e)) (:error (ex-data e) (:topic (ex-data e)))])
             (throw e)))
         (catch Exception e
-          (rollback! c pos)
+          (rollback! c @taken)
           (let [why      (error-name e)
                 fatal?   (producer-fatal-errors why)
                 aborted? (when-not fatal?
-                           (let [^KafkaProducer p (:producer @(:state client))]
+                           (let [^Producer p (:producer @(:state client))]
                              (try (when p (.abortTransaction p) true)
                                   (catch Exception _ false))))
                 out      (txn-outcome why aborted?)]
