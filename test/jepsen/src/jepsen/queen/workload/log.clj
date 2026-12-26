@@ -216,6 +216,40 @@
   "Queen caps a fetch at 1024 entries."
   512)
 
+(def fetch-read-ms
+  "How long the broker goes on reading for a fetch once it has a record to
+  answer: the default of QUEEN_FETCH_READ_MS."
+  500)
+
+(defn- holes
+  "The entries of a fetch's answer without a record, though the offset asked
+  for, (requested entry), is below the high watermark they report: the node
+  says the records are there and serves none of them.
+
+  A partition that the fetch did not get to is no hole. The broker reads the
+  partitions in the order asked (each sub-cluster those of its own queues),
+  and past fetch-read-ms answers the rest with their high watermark only: the
+  next poll reads them. So the answer took that long, an entry before it has
+  records, and none of its queue after it has."
+  [requested took-ms entries]
+  (let [read?      (comp seq :records)
+        late?      (<= fetch-read-ms took-ms)
+        read       (keep-indexed (fn [i e] (when (read? e) [(:queue e) i])) entries)
+        first-read (second (first read))
+        ; queue -> its last entry that has records
+        last-read  (into {} read)]
+    (keep-indexed
+      (fn [i e]
+        (let [req (requested e)
+              h   (:highWatermark e)]
+          (when (and (integer? req) (integer? h) (< req h)
+                     (not (:error e))
+                     (not (read? e))
+                     (not (and late? first-read (< first-read i)
+                               (< (get last-read (:queue e) -1) i))))
+            e)))
+      entries)))
+
 (defn- poll!
   "Fetches every assigned key from `positions`. Returns {:reads {k [[o v]]},
   :positions' {...}, :anomalies [...], :notes [...], :hwm {...}}, or throws /
@@ -237,15 +271,17 @@
                                        :offset    o})
                                     chunk)
                    :maxWaitMs poll-ms}
+            asked (System/nanoTime)
             r     (qh/request! (:http client) :post
                                (str (:base client) "/api/v1/fetch")
-                               body (+ poll-ms (:client-timeout-ms test)))]
+                               body (+ poll-ms (:client-timeout-ms test)))
+            took  (/ (- (System/nanoTime) asked) 1e6)
+            k-of  (fn [e] (by-qp [(:queue e) (str (:partition e))]))]
         (if-not (= 200 (:status r))
           {:error [(:status r) (:body r)]}
           (let [hwm (into hwm
                           (keep (fn [e]
-                                  (let [k (by-qp [(:queue e)
-                                                  (str (:partition e))])
+                                  (let [k (k-of e)
                                         h (:highWatermark e)]
                                     (cond
                                       (nil? k) nil
@@ -259,7 +295,7 @@
                 [reads pos' anomalies notes]
                 (reduce
                   (fn [[reads pos' anomalies notes] e]
-                    (let [k (by-qp [(:queue e) (str (:partition e))])]
+                    (let [k (k-of e)]
                       (cond
                         (nil? k)
                         [reads pos' anomalies
@@ -274,17 +310,7 @@
                                               :requested (get positions k))))]
 
                         (empty? (:records e))
-                        ; Nothing at an offset below the high watermark the
-                        ; same answer reports: the node says the records exist
-                        ; and serves none of them (a hole it cannot see).
-                        (let [req (get positions k)
-                              h   (:highWatermark e)]
-                          [reads pos'
-                           (cond-> anomalies
-                             (and (integer? h) (integer? req) (< req h))
-                             (conj {:type :empty-below-hwm, :key k,
-                                    :requested req, :highWatermark h}))
-                           notes])
+                        [reads pos' anomalies notes]
 
                         :else
                         (let [recs (:records e)
@@ -294,7 +320,14 @@
                            (into anomalies (check-records k req recs))
                            notes]))))
                   [reads pos' anomalies notes]
-                  (:entries (:body r)))]
+                  (:entries (:body r)))
+                requested (comp positions k-of)
+                anomalies (into anomalies
+                                (map (fn [e]
+                                       {:type :empty-below-hwm, :key (k-of e),
+                                        :requested (requested e),
+                                        :highWatermark (:highWatermark e)}))
+                                (holes requested took (:entries (:body r))))]
             (recur (next chunks) reads pos' anomalies notes hwm))))
       {:reads reads, :positions' pos', :anomalies anomalies, :notes notes,
        :hwm hwm})))
