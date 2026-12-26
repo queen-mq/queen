@@ -171,6 +171,9 @@
                                             :started (System/nanoTime)}})
                      row   {:id "m-1", :step "keeping", :from 1, :to 0, :canUndo true}]
                  (with-redefs [qh/client       (constantly nil)
+                               ; No node's name is looked up: whether one is
+                               ; found depends on the network.
+                               qh/broker-url   identity
                                nsm/move-status (constantly {:status 200, :body row})
                                qh/request!     (constantly answer)]
                    (let [op (nemesis/invoke! (m/move-nemesis nil state) sc-test
