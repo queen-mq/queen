@@ -80,7 +80,7 @@ use xxhash_rust::xxh3::{xxh3_128, xxh3_64_with_seed};
 use crate::rsm::effect::{Pid, TraceEvent};
 use crate::rsm::store::heed_store::MAP_ROUND;
 use crate::rsm::store::{integrity, keys, prefix_end, rows};
-use crate::rsm::store::{MapUsage, Result, StoreError, StoreOpts};
+use crate::rsm::store::{MapUsage, Result, StopAt, StoreError, StoreOpts};
 
 /// The environment's directory under a node's data directory.
 pub const DIR: &str = "traces";
@@ -980,8 +980,13 @@ impl TraceRead<'_> {
     }
 
     /// Fold every trace name of `tenant` into `out` (the `/traces/names`
-    /// listing), from the index alone.
-    pub fn name_stats(&self, tenant: &str, out: &mut BTreeMap<String, NameStat>) -> Result<()> {
+    /// listing), from the index alone; it fails once `stop` has passed.
+    pub fn name_stats(
+        &self,
+        tenant: &str,
+        out: &mut BTreeMap<String, NameStat>,
+        stop: &StopAt,
+    ) -> Result<()> {
         let prefix = keys::queues_prefix(tenant);
         let iter = self
             .store
@@ -992,6 +997,7 @@ impl TraceRead<'_> {
         let mut cur_raw: Vec<u8> = Vec::new();
         let mut cur: Option<(String, NameStat)> = None;
         for row in iter {
+            stop.check()?;
             let (k, stored) = row.map_err(|e| self.err(e))?;
             let v = self.store.open_value(Db::ByName, k, stored)?;
             let bad = || corrupt(Db::ByName, "row");

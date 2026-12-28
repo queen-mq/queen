@@ -117,7 +117,7 @@ impl RaftFacade {
         let now = super::super::wall_micros();
         let from_us = now - health_score::WINDOW.as_micros() as i64;
         let members = self.raft_members_json().await;
-        let stats = self.queue_stats(&ctx.tenant, true).await?;
+        let stats = self.queue_stats(ctx, true).await?;
         let (sums, ack_rows_missing) = self.gather_queue_sums(&ctx.tenant, from_us).await;
         // The acks cover the window, or less on a node that started since:
         // a backlog judged at a 15-minute pace on 2 minutes of acks would

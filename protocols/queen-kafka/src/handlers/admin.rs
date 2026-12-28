@@ -29,6 +29,13 @@ const MAX_PARTITIONS: i32 = 10_000;
 const TOPIC: i8 = 2;
 const BROKER: i8 = 4;
 
+/// The refusal of a call about a topic that may be in a sub-cluster that does
+/// not answer.
+fn may_exist(name: &str) -> (i16, Option<String>) {
+    let why = "a part of the cluster does not answer, and the topic may be there; try again";
+    (REQUEST_TIMED_OUT, Some(format!("Topic '{name}': {why}.")))
+}
+
 pub async fn create_topics(
     ctx: &Arc<Ctx>,
     conn: &Conn,
@@ -92,6 +99,7 @@ pub async fn create_topics(
                     TOPIC_ALREADY_EXISTS,
                     Some(format!("Topic '{name}' already exists.")),
                 ),
+                Ok(s) if s.incomplete => may_exist(&name),
                 Ok(_) if req.validate_only => (NONE, None),
                 Ok(_) => {
                     let target_ns: Result<Option<String>, String> =
@@ -213,6 +221,7 @@ pub async fn create_partitions(
                 Some("every partition is led by the raft leader; manual replica assignment is not supported".into()),
             ),
             Ok(s) => match s.widths.get(&name) {
+                None if s.incomplete => may_exist(&name),
                 None => (UNKNOWN_TOPIC_OR_PARTITION, None),
                 Some(&now) if t.count == now => {
                     (INVALID_PARTITIONS, Some(format!("Topic already has {now} partition(s).")))
@@ -343,6 +352,7 @@ pub async fn describe_configs(
             let error = match r.resource_type {
                 TOPIC => match &snap {
                     Ok(s) if s.widths.contains_key(r.resource_name.as_str()) => NONE,
+                    Ok(s) if s.incomplete => REQUEST_TIMED_OUT,
                     Ok(_) => UNKNOWN_TOPIC_OR_PARTITION,
                     Err(e) => of_call(e),
                 },

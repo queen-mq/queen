@@ -239,7 +239,7 @@ impl RaftFacade {
         let (from, to) = window(&f, now, 0);
         let (from, to) = (from.min(now - 5 * 60_000_000), to.max(now + 1));
         let g = self.gather_rows(from, to, true).await;
-        let mut state = self.status_state(&ctx.tenant).await?;
+        let mut state = self.status_state(&ctx).await?;
         state.queue_rows = crate::rsm::dashboard::model::merge_queue_rows(g.rows.queue);
         state.churn_rows = self.local_metrics.churn_rows(&ctx.tenant, from, to);
         let mut v = nv::status_json(&f, now, &g.rows.worker, &g.rows.system, &state);
@@ -253,13 +253,14 @@ impl RaftFacade {
     /// counts, the live leases and the dead letters.
     async fn status_state(
         &self,
-        tenant: &str,
+        ctx: &super::ReqCtx,
     ) -> Result<crate::rsm::dashboard::node_views::StatusState, RsmError> {
         use crate::rsm::dashboard::node_views::{
             DlqErrorCount, StatusDlq, StatusLease, StatusQueue, StatusState,
         };
         use crate::rsm::store::{Store, TypedReads};
-        let snaps = self.queue_snapshots(tenant).await?;
+        let tenant = ctx.tenant.as_str();
+        let snaps = self.queue_snapshots(ctx).await?;
         let queues: Vec<StatusQueue> = snaps
             .iter()
             .map(|q| {
@@ -286,10 +287,11 @@ impl RaftFacade {
             })
             .collect();
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let t = tenant.to_string();
         let now = super::super::wall_micros();
         let (leases, dlq) = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
+            store.read_until(until, |r| {
                 let mut leases = Vec::new();
                 let mut qs = Vec::new();
                 crate::rsm::moving::scan_awake_queues(r, &t, usize::MAX, &mut |q, _| {
@@ -388,7 +390,7 @@ impl RaftFacade {
     /// ([`QueueNow`], the `queen.stats` 'queue' row and the group count).
     async fn queue_catalog(
         &self,
-        tenant: &str,
+        ctx: &super::ReqCtx,
     ) -> Result<
         (
             Vec<crate::rsm::dashboard::queue_views::QueueMeta>,
@@ -399,16 +401,17 @@ impl RaftFacade {
         use crate::rsm::dashboard::model::parse_ts_us;
         use crate::rsm::dashboard::queue_views::{QueueMeta, QueueNow};
         use crate::rsm::store::{Store, TypedReads};
-        let snaps = self.queue_snapshots(tenant).await?;
+        let snaps = self.queue_snapshots(ctx).await?;
         let store = self.store.clone();
-        let t = tenant.to_string();
+        let until = ctx.walks_until();
+        let t = ctx.tenant.clone();
         let names: Vec<String> = snaps
             .iter()
             .filter_map(|q| q.get("name").and_then(Value::as_str).map(str::to_string))
             .collect();
         let groups: std::collections::HashMap<String, i64> =
             tokio::task::spawn_blocking(move || {
-                store.read(|r| {
+                store.read_until(until, |r| {
                     let mut out = std::collections::HashMap::new();
                     for q in names {
                         let mut n = 0i64;
@@ -508,7 +511,7 @@ impl RaftFacade {
     ) -> Result<ApiOut, RsmError> {
         let f = raw_filters(query);
         let t = self.tenant_queue_rows(&ctx.tenant, &f).await;
-        let (metas, _) = self.queue_catalog(&ctx.tenant).await?;
+        let (metas, _) = self.queue_catalog(&ctx).await?;
         let now = super::super::wall_micros();
         let mut v =
             crate::rsm::dashboard::queue_views::queue_ops_json(&f, now, &t.queue, &t.churn, &metas);
@@ -547,7 +550,7 @@ impl RaftFacade {
         let f = raw_filters(query);
         let t = self.tenant_queue_rows(&ctx.tenant, &f).await;
         let (from, to) = t.window;
-        let (_, nows) = self.queue_catalog(&ctx.tenant).await?;
+        let (_, nows) = self.queue_catalog(&ctx).await?;
         let retention = self.local_metrics.retention_rows(&ctx.tenant, from, to + 1);
         let now = super::super::wall_micros();
         match crate::rsm::dashboard::queue_views::workload_json(
@@ -571,7 +574,7 @@ impl RaftFacade {
         let now = super::super::wall_micros();
         let (from, to) = window(&f, now, 0);
         let rows = self.local_metrics.retention_rows(&ctx.tenant, from, to);
-        let (metas, _) = self.queue_catalog(&ctx.tenant).await?;
+        let (metas, _) = self.queue_catalog(&ctx).await?;
         match crate::rsm::dashboard::queue_views::retention_json(&f, now, &rows, &metas) {
             Ok(v) => answer(v),
             Err(e) => Ok(ApiOut::json(
@@ -590,7 +593,7 @@ impl RaftFacade {
         let f = raw_filters(query);
         // A bare array: it cannot carry `nodesMissing` (see `answer_gathered`).
         let t = self.tenant_queue_rows(&ctx.tenant, &f).await;
-        let (metas, _) = self.queue_catalog(&ctx.tenant).await?;
+        let (metas, _) = self.queue_catalog(&ctx).await?;
         let get = |k: &str| f.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
         let now = super::super::wall_micros();
         answer(crate::rsm::dashboard::queue_views::queue_lag_json(

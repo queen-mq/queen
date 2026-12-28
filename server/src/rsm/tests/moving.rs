@@ -39,6 +39,7 @@ mod dropped_everywhere;
 pub(super) mod given_names;
 mod home_timers;
 mod kept_copy_goes;
+mod listed;
 mod restarted_target;
 mod restored_placed;
 mod restored_queues;
@@ -1882,8 +1883,14 @@ async fn reads_after_a_move(ns: &str, from: usize, to: usize) {
         left_as(&gs, &sp, state).await;
         for read in &reads {
             let node = nodes.next().expect("a node a call");
-            let want = read.of(&*gs[to]).await;
+            let mut want = read.of(&*gs[to]).await;
             assert!(want.is_ok(), "{read:?} where it lives: {want:?}");
+            // This one asks every group, and says that all of them answered.
+            if let (Read::Api("GET", path, _), Ok(want)) = (read, &mut want) {
+                if path.starts_with("/api/v1/resources/partitions?") {
+                    want["incomplete"] = false.into();
+                }
+            }
             let got = read.of(&node).await;
             if got != want {
                 wrong.push(format!(

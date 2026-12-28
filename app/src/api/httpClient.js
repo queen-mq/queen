@@ -56,6 +56,9 @@ function errorData(error) {
   }
 }
 
+/** A read by its path and the names of its parameters: what the next one of its kind replaces. */
+const readName = (path, params) => [path, ...Object.keys(params || {}).filter((k) => params[k] !== undefined).sort()].join(' ')
+
 /**
  * Build the browser client around injectable side effects. The injection keeps
  * the transport contract testable without a running broker or a browser.
@@ -157,7 +160,7 @@ export function createApiClient({
       }
 
       const data = await responseData(response, responseType)
-      reportApiSuccess()
+      reportApiSuccess(readName(path, params), response.headers)
       return {
         data,
         status: response.status,

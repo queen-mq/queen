@@ -9,6 +9,7 @@ use crate::frames::{uuid_bytes_to_string, uuid_string_to_bytes};
 use crate::rsm::batcher::{Command, Reply};
 use crate::rsm::effect::{Effect, QueueConfig, QuotaKind, StreamsQueryRow};
 use crate::rsm::facade::{ApiOut, ApiReq, ReqCtx, RsmError};
+use crate::rsm::lives;
 use crate::rsm::planner::EffectsCommand;
 use crate::rsm::replicator::{ProposeError, Replicator};
 use crate::rsm::store::keys::{self, Counter};
@@ -82,14 +83,38 @@ pub(super) fn next_command(ctx: &ReqCtx) -> ReqCtx {
 }
 
 impl RaftFacade {
-    /// A route's answer. "Not found" is said of the cluster, by a node whose
-    /// own copy may be behind: a write is answered before it applies here, and
-    /// by other nodes. So the node catches up and looks once more. When it
-    /// cannot, that is the answer, and the call is sent again. Until 2026-12-25
-    /// it was so only for a thing looked for by its id: a node that was cut off
-    /// from its cluster said "not found" of whatever the cluster had made since,
-    /// as of a stream's new partition (Jepsen `mv-streams-part`).
+    /// A route's answer. That of a list which other groups have parts of says
+    /// what this part has ([`ApiOut::lives`]).
     pub(super) async fn api_impl(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        if !ctx.part_of_list {
+            return self.api_answer(ctx, req).await;
+        }
+        let tenant = ctx.tenant.clone();
+        let before = self.lives(&tenant).await?;
+        let mut out = self.api_answer(ctx, req).await?;
+        out.lives = Some(lives::throughout(&before, self.lives(&tenant).await?));
+        Ok(out)
+    }
+
+    /// Where the namespaces of `tenant` live, by this node's own copy.
+    async fn lives(&self, tenant: &str) -> Result<Vec<lives::Lives>, RsmError> {
+        let (store, place) = (self.store.clone(), self.place.clone());
+        let tenant = tenant.to_string();
+        let read = move || store.read(|r| lives::lives_in(r, &place, &tenant));
+        tokio::task::spawn_blocking(read)
+            .await
+            .map_err(|e| RsmError::Internal(format!("where namespaces live: {e}")))?
+            .map_err(read_error)
+    }
+
+    /// "Not found" is said of the cluster, by a node whose own copy may be
+    /// behind: a write is answered before it applies here, and by other nodes.
+    /// So the node catches up and looks once more. When it cannot, that is the
+    /// answer, and the call is sent again. Until 2026-12-25 it was so only for a
+    /// thing looked for by its id: a node that was cut off from its cluster said
+    /// "not found" of whatever the cluster had made since, as of a stream's new
+    /// partition (Jepsen `mv-streams-part`).
+    async fn api_answer(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         let no_such_route = || {
             let body = json!({"code":"no_such_route","error":"not found","path":req.path});
             ApiOut::json(404, body.to_string())
@@ -513,7 +538,7 @@ impl RaftFacade {
         if query_value(query, "stats").as_deref() == Some("lanes") {
             return self.api_list_queue_lanes(ctx).await;
         }
-        let mut rows = self.queue_snapshots(&ctx.tenant).await?;
+        let mut rows = self.queue_snapshots(&ctx).await?;
         // A filtered group's hidden queue is the group's, shown with it
         // (`route` on its source), never as a queue of its own.
         rows.retain(|r| {
@@ -523,13 +548,14 @@ impl RaftFacade {
         });
         let routes = {
             let store = self.store.clone();
+            let until = ctx.walks_until();
             let tenant = ctx.tenant.clone();
             let names: Vec<String> = rows
                 .iter()
                 .filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_string))
                 .collect();
             tokio::task::spawn_blocking(move || {
-                store.read(|r| {
+                store.read_until(until, |r| {
                     let mut out = std::collections::HashMap::new();
                     for n in names {
                         if let Some(c) = r.queue(&tenant, &n)? {
@@ -555,10 +581,11 @@ impl RaftFacade {
             }
         }
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let tenant = ctx.tenant.clone();
         let now = super::wall_micros();
         let (kv_rows, kv_bytes, kafka_topics) = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
+            store.read_until(until, |r| {
                 let mut kv_rows = 0i64;
                 let mut kv_bytes = 0i64;
                 r.scan_kv_tenant(&tenant, usize::MAX, &mut |_ns, key, row| {
@@ -610,13 +637,14 @@ impl RaftFacade {
     /// it counts the lanes of its last walk (the sampler's), or the keys seen.
     async fn api_list_queue_lanes(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let tenant = ctx.tenant.clone();
         let known = stats::stats_for(&self.store);
         let sub_cluster = self.place.group;
         let now = super::wall_micros();
         let rows = tokio::task::spawn_blocking(move || {
             let mut short = false;
-            let rows = store.read(|r| {
+            let rows = store.read_until(until, |r| {
                 let asleep = crate::rsm::moving::sleeping(r)?;
                 let kafka_topics = reads::kafka_topics(r, &tenant, now)?;
                 // A filtered group's hidden queue is no topic of its own.
@@ -735,8 +763,11 @@ impl RaftFacade {
         let tenant = ctx.tenant.clone();
         let now = super::wall_micros();
         let max = sizes_max();
+        let until = ctx.walks_until();
         let answer = tokio::task::spawn_blocking(move || {
-            store.read(|r| top_partitions(r, &reader, &tenant, queue.as_deref(), limit, max, now))
+            store.read_until(until, |r| {
+                top_partitions(r, &reader, &tenant, queue.as_deref(), limit, max, now)
+            })
         })
         .await
         .map_err(|e| RsmError::Internal(format!("partitions read: {e}")))?
@@ -840,7 +871,7 @@ impl RaftFacade {
     }
 
     async fn api_overview(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
-        let stats = self.queue_stats(&ctx.tenant, true).await?;
+        let stats = self.queue_stats(&ctx, true).await?;
         let queues = stats.len() as i64;
         let labels = |f: fn(&QueueConfig) -> Option<&String>| {
             stats
@@ -914,7 +945,7 @@ impl RaftFacade {
     /// `GET /api/v1/resources/namespaces` and `/tasks`: one row per
     /// non-empty label with its queue and partition counts and messages.
     async fn api_labels(&self, ctx: ReqCtx, namespace: bool) -> Result<ApiOut, RsmError> {
-        let rows = self.queue_snapshots(&ctx.tenant).await?;
+        let rows = self.queue_snapshots(&ctx).await?;
         let field = if namespace { "namespace" } else { "task" };
         // label -> (queues, partitions, total, pending)
         let mut agg: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
@@ -948,31 +979,32 @@ impl RaftFacade {
         Ok(ApiOut::json(200, json!({key:values}).to_string()))
     }
 
-    async fn queue_snapshots(&self, tenant: &str) -> Result<Vec<Value>, RsmError> {
+    async fn queue_snapshots(&self, ctx: &ReqCtx) -> Result<Vec<Value>, RsmError> {
         Ok(self
-            .queue_stats(tenant, false)
+            .queue_stats(ctx, false)
             .await?
             .into_iter()
             .map(|s| queue_json(&s.name, &s.cfg, &SnapCounts::of(&s)))
             .collect())
     }
 
-    /// Every queue of `tenant` with its figures, newest first, walked within
+    /// Every queue of the tenant with its figures, newest first, walked within
     /// the read budget and taken from the last walk past it ([`stats`]);
     /// `lag` adds the overview's lag inputs.
     async fn queue_stats(
         &self,
-        tenant: &str,
+        ctx: &ReqCtx,
         lag: bool,
     ) -> Result<Vec<stats::QueueStat>, RsmError> {
         let store = self.store.clone();
-        let tenant = tenant.to_string();
+        let until = ctx.walks_until();
+        let tenant = ctx.tenant.clone();
         let reader = self.reader.clone();
         let known = stats::stats_for(&self.store);
         tokio::task::spawn_blocking(move || {
             let now = super::wall_micros();
             let lag = lag.then_some(&reader);
-            let mut out = store.read(|r| {
+            let mut out = store.read_until(until, |r| {
                 stats::tenant_stats(r, &tenant, now, stats::exact_budget(), lag, Some(&known))
             })?;
             if out.iter().any(|s| !s.exact) {
@@ -1593,7 +1625,10 @@ fn map_propose(e: ProposeError) -> RsmError {
 }
 
 pub(super) fn read_error(e: crate::rsm::store::StoreError) -> RsmError {
-    RsmError::Internal(format!("state read: {e}"))
+    match e {
+        StoreError::OutOfTime => RsmError::Timeout,
+        e => RsmError::Internal(format!("state read: {e}")),
+    }
 }
 
 fn reject(code: impl Into<String>, message: impl Into<String>) -> RsmError {

@@ -5,7 +5,6 @@
 // run when this tab opens and when asked again, never by themselves. What
 // they add up to is in the card beside it. Hours are UTC, as the buckets are.
 import { computed, ref } from 'vue'
-import { partialText } from '@/composables/usePartial'
 import { useRouteState } from '@/composables/useRouteState'
 import { clock } from '@/console/useWindow'
 import { isPhone } from '@/frame/useLayout'
@@ -113,7 +112,7 @@ const week = computed(() => d.value.week.rows.map((r) => ({ day: r.day, values: 
 const most = computed(() => Math.max(0, ...week.value.flatMap((r) => r.values.map((v) => v || 0))))
 const at = ref(null)
 function point(row, i) { at.value = i === null ? null : { time: `${row.day} ${String(i).padStart(2, '0')}:00`, v: row.values[i] } }
-const partial = computed(() => partialText(d.value.partial))
+const partial = computed(() => d.value.partial)
 </script>
 
 <template>

@@ -971,9 +971,35 @@ fn api_out(out: crate::rsm::facade::ApiOut) -> Response {
     api_body(status, out)
 }
 
+/// "Not every sub-cluster is in this answer" (`true`; absent when all are). To
+/// every caller, on an answer of any shape.
+pub(crate) const INCOMPLETE_HEADER: &str = "x-queen-incomplete";
+
+/// The numbers of the sub-clusters that are not in the answer (`1,7`), to a
+/// caller that may see them. The proxy takes it off a tenant's answers too.
+pub(crate) const MISSING_HEADER: &str = "x-queen-sub-clusters-missing";
+
 /// An `ApiOut` as the HTTP answer: a large body keeps its permit in the
-/// answers budget until hyper wrote it (2.12).
-fn api_body(status: StatusCode, out: crate::rsm::facade::ApiOut) -> Response {
+/// answers budget until hyper wrote it (2.12). One that lacks sub-clusters says
+/// so in its headers, and with a refusal, when to ask again.
+fn api_body(status: StatusCode, mut out: crate::rsm::facade::ApiOut) -> Response {
+    let missing = out.missing.take();
+    let mut resp = whole_api_body(status, out);
+    if let Some(missing) = missing {
+        let h = resp.headers_mut();
+        h.insert(INCOMPLETE_HEADER, "true".parse().expect("a header value"));
+        let numbers: Vec<String> = missing.iter().map(ToString::to_string).collect();
+        if let (false, Ok(v)) = (numbers.is_empty(), numbers.join(",").parse()) {
+            h.insert(MISSING_HEADER, v);
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            h.insert(header::RETRY_AFTER, axum::http::HeaderValue::from(1));
+        }
+    }
+    resp
+}
+
+fn whole_api_body(status: StatusCode, out: crate::rsm::facade::ApiOut) -> Response {
     match out.permit {
         None => (status, [(header::CONTENT_TYPE, out.content_type)], out.body).into_response(),
         Some(p) => (
@@ -2154,6 +2180,22 @@ fn health_view_query(
     })
 }
 
+/// Whether the caller may be told the numbers of sub-clusters: the operator, by
+/// the proxy's word ([`crate::config::TENANT_VIEW_HEADER`] `0`), or a client of
+/// this node itself. A request that came through a proxy without its word is
+/// taken for a tenant's. So a mark that was lost, or a route the proxy forgot,
+/// shows less and not more.
+#[cfg(feature = "server")]
+fn may_see_sub_clusters(headers: &axum::http::HeaderMap) -> bool {
+    use crate::config::{PROXY_REQUEST_ID_HEADER, TENANT_HEADER, TENANT_VIEW_HEADER};
+    match headers.get(TENANT_VIEW_HEADER) {
+        Some(mark) => mark == "0",
+        None => {
+            !headers.contains_key(TENANT_HEADER) && !headers.contains_key(PROXY_REQUEST_ID_HEADER)
+        }
+    }
+}
+
 /// The fallback for the raft router: `/api/` and `/streams/` are delegated to
 /// the generic Phase-2 facade, which returns the endpoint's normal response or
 /// a JSON 404. Anything else is the dashboard SPA / static assets.
@@ -2175,9 +2217,10 @@ async fn raft_fallback(
     let path = uri.path();
     if path.starts_with("/api/") || path.starts_with("/streams/") {
         let query = health_view_query(path, uri.query(), &headers);
-        return dispatch_api(
+        return dispatch_api_as(
             &st,
             tenant.as_str(),
+            may_see_sub_clusters(&headers),
             method.as_str(),
             path,
             query.as_deref(),
@@ -2198,13 +2241,34 @@ pub(crate) async fn dispatch_api(
     query: Option<&str>,
     body: axum::body::Bytes,
 ) -> Response {
-    let ctx = ReqCtx::new(tenant, deadline_for(st.pop_default_timeout_ms));
+    dispatch_api_as(st, tenant, false, method, path, query, body).await
+}
+
+/// [`dispatch_api`] for a caller that may be told the numbers of sub-clusters
+/// (`sees`), or may not.
+async fn dispatch_api_as(
+    st: &Arc<AppState>,
+    tenant: &str,
+    sees: bool,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: axum::body::Bytes,
+) -> Response {
+    use crate::rsm::facade::groups::nsroute;
     let req = crate::rsm::facade::ApiReq {
         method: method.to_string(),
         path: path.to_string(),
         query: query.map(str::to_string),
         body: body.to_vec(),
     };
+    let mut deadline = deadline_for(st.pop_default_timeout_ms);
+    if nsroute::is_list_read(&req) && deadline.remaining() < nsroute::list_read_timeout() {
+        // The setting that says how long such a read may take says it here too.
+        deadline = Deadline::after(nsroute::list_read_timeout());
+    }
+    let mut ctx = ReqCtx::new(tenant, deadline);
+    ctx.sees_sub_clusters = sees;
     match st.rsm.api(ctx, req).await {
         Ok(mut out) => {
             let status =
@@ -3303,6 +3367,79 @@ mod tests {
             f.shutdown().await;
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list that lacks a sub-cluster says so in a header to every caller. The
+    /// number is for a client of this node and for the operator, by the proxy's
+    /// word: a request that came through a proxy without it shows less, and a
+    /// mark that says anything else does too.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn a_list_says_in_its_headers_that_a_part_is_missing() {
+        use axum::http::{HeaderMap, HeaderValue, Method};
+
+        use crate::config::{PROXY_REQUEST_ID_HEADER, TENANT_HEADER, TENANT_VIEW_HEADER};
+        use crate::rsm::facade::groups::GroupRouter;
+        use crate::rsm::facade::Rsm;
+        use crate::rsm::tests::parts::Part;
+
+        let state = |second: Part| {
+            let first = Part::answers(200, serde_json::json!({"queues": []}));
+            let groups = vec![Arc::new(first) as Arc<dyn Rsm>, Arc::new(second)];
+            let router = GroupRouter::with_namespaces(groups, 1, Default::default());
+            super::build_raft_state_with(&raft_config(), Some(Arc::new(router))).expect("state")
+        };
+        let get = |st: Arc<AppState>, uri: &'static str, headers: HeaderMap| async move {
+            let tenant = Extension(Tenant::default_tenant());
+            let uri = uri.parse().unwrap();
+            let (state, body) = (State(st), Bytes::new());
+            super::raft_fallback(state, tenant, None, Method::GET, uri, headers, body).await
+        };
+        let with = |headers: &[(&'static str, &'static str)]| -> HeaderMap {
+            let one = |(k, v): &(&'static str, &'static str)| {
+                (k.parse().unwrap(), HeaderValue::from_static(v))
+            };
+            headers.iter().map(one).collect()
+        };
+        const LIST: &str = "/api/v1/resources/queues";
+        const PROGRAMS: &str = "/api/v1/resources/queues?stats=cached";
+
+        let down = state(Part::down());
+        let (tenant, id) = ((TENANT_HEADER, "acme"), (PROXY_REQUEST_ID_HEADER, "7f"));
+        for (headers, sees) in [
+            (with(&[]), true),
+            (with(&[tenant, id, (TENANT_VIEW_HEADER, "0")]), true),
+            (with(&[tenant, id, (TENANT_VIEW_HEADER, "1")]), false),
+            (with(&[tenant, id, (TENANT_VIEW_HEADER, "")]), false),
+            (with(&[(TENANT_VIEW_HEADER, "operator")]), false),
+            (with(&[tenant]), false),
+            (with(&[id]), false),
+        ] {
+            for (uri, status) in [(LIST, 200), (PROGRAMS, 503)] {
+                let resp = get(down.clone(), uri, headers.clone()).await;
+                let got = resp.headers().clone();
+                let (s, body) = body_of(resp).await;
+                assert_eq!(s, status, "{uri} {headers:?}: {body}");
+                assert_eq!(got["x-queen-incomplete"], "true", "{uri} {headers:?}");
+                let number = got.get("x-queen-sub-clusters-missing");
+                let want = sees.then(|| HeaderValue::from_static("1"));
+                assert_eq!(number, want.as_ref(), "{uri} {headers:?}");
+                let named = body.contains("subClustersMissing");
+                assert_eq!(named, sees, "{uri} {headers:?}: {body}");
+                let again = got.get(axum::http::header::RETRY_AFTER);
+                assert_eq!(again.is_some(), status == 503, "{uri}: {got:?}");
+            }
+        }
+        // Nothing is missing.
+        let whole = state(Part::answers(200, serde_json::json!({"queues": []})));
+        for uri in [LIST, PROGRAMS] {
+            let resp = get(whole.clone(), uri, with(&[])).await;
+            assert_eq!(resp.status(), 200, "{uri}");
+            let ours = |k: &axum::http::HeaderName| {
+                k.as_str().contains("incomplete") || k.as_str().contains("missing")
+            };
+            assert!(!resp.headers().keys().any(ours), "{:?}", resp.headers());
+        }
     }
 
     /// The health score through the whole router: a request the proxy marked

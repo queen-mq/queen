@@ -58,12 +58,15 @@ pub fn api_versions(version: i16, correlation: i32) -> Option<Bytes> {
     )
 }
 
+/// `None` ends the connection: every topic was asked for and nobody can say
+/// which they are. An answer has no error for that, and one without them reads
+/// as "those topics are deleted". A client asks again when its connection ends.
 pub async fn metadata(
     ctx: &Arc<Ctx>,
     conn: &Conn,
     req: MetadataRequest,
     version: i16,
-) -> MetadataResponse {
+) -> Option<MetadataResponse> {
     let view = ctx.broker.cluster();
     let bearer = conn.bearer.as_deref();
     let brokers = view
@@ -104,6 +107,11 @@ pub async fn metadata(
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(target: "kafka", error = %e, "cannot list the topics");
+            // A caller that may read no topic has none; for any other error see
+            // above.
+            if requested.is_none() && of_call(&e) != TOPIC_AUTHORIZATION_FAILED {
+                return None;
+            }
             let topics = requested
                 .unwrap_or_default()
                 .into_iter()
@@ -113,7 +121,7 @@ pub async fn metadata(
                         .with_error_code(LEADER_NOT_AVAILABLE)
                 })
                 .collect();
-            return resp.with_topics(topics);
+            return Some(resp.with_topics(topics));
         }
     };
 
@@ -169,6 +177,10 @@ pub async fn metadata(
     };
     let mut topics = Vec::new();
     match requested {
+        None if snap.unseen => {
+            tracing::warn!(target: "kafka", "cannot list every topic: a part of the queue list is missing");
+            return None;
+        }
         None => {
             let mut names: Vec<(&String, &i32)> = snap.widths.iter().collect();
             names.sort();
@@ -194,6 +206,9 @@ pub async fn metadata(
                     } else {
                         topics.push(topic(&name, POLICY_VIOLATION, 0, sc));
                     }
+                } else if snap.incomplete {
+                    // It may be in the part that the list lacks.
+                    topics.push(topic(&name, LEADER_NOT_AVAILABLE, 0, 0));
                 } else if allow_create && creates >= MAX_AUTO_CREATES {
                     topics.push(topic(&name, LEADER_NOT_AVAILABLE, 0, 0));
                 } else if allow_create {
@@ -269,7 +284,7 @@ pub async fn metadata(
             }
         }
     }
-    resp.with_topics(topics)
+    Some(resp.with_topics(topics))
 }
 
 pub fn find_coordinator(

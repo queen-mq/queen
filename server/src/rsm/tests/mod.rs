@@ -61,6 +61,9 @@
 //!   entries through the mirror holds the source's state.
 //! - [`read_own_writes`] a read finds what its node has already answered,
 //!   applied there or not.
+//! - [`incomplete`] a list made of every sub-cluster's part says what it lacks,
+//!   and ends in time.
+//! - [`parts`] a sub-cluster that answers as a test says.
 //! - [`ports`] the ports of the tests' nodes: none that the system or another
 //!   test takes before the node binds it.
 //! - [`retry`] a call to a cluster, sent again while the cluster cannot take
@@ -91,6 +94,7 @@ mod gates;
 mod golden;
 mod health_score;
 mod home_sim;
+mod incomplete;
 mod kafka_groups;
 mod keep_overlay;
 mod kv;
@@ -105,6 +109,7 @@ mod namespaces;
 mod namespaces_nodes;
 mod owner;
 mod partitions_changed;
+pub(crate) mod parts;
 mod pin_cache_races;
 pub(super) mod planner_harness;
 mod planner_indexes;

@@ -560,6 +560,11 @@ pub const FEED_RELAY_HEADER: &str = "x-queen-feed-relay";
 /// request, and sets it on that route for every principal that is not a live
 /// operator: a tenant can neither send it to a neighbour's broker nor take it
 /// off its own request.
+///
+/// On a read that every sub-cluster has a part of (gateway.rs `is_list_read`) it
+/// is `1` for a tenant's caller and `0` for a live operator, and the broker
+/// names the sub-clusters an answer lacks for `0` alone. A request it reads no
+/// mark on, from a proxy, it takes for a tenant's.
 pub const TENANT_VIEW_HEADER: &str = "x-queen-tenant-view";
 /// What brokers say to EACH OTHER, which a client must never be able to say.
 /// `gateway::handle` removes every one of these from the client's request
@@ -574,7 +579,7 @@ pub const BROKER_INTERNAL_HEADERS: &[&str] = &[
 /// Broker response headers that describe the cell's internal sub-cluster
 /// layout (`rsm/facade/groups/served.rs`, PLAN_GROUPS_AND_MOVES_API.md):
 /// which sub-cluster served the call, which node leads it, the catalog
-/// version and the placement version. Meaningful only to an operator or a
+/// version, the placement version and the sub-clusters that did not answer. Meaningful only to an operator or a
 /// direct client that can reach broker pods; `gateway::finalize` strips them
 /// from every response to a non-operator principal so tenants on a shared
 /// cell never see internal sub-cluster numbers or node ids.
@@ -585,6 +590,9 @@ pub const BROKER_TOPOLOGY_HEADERS: &[&str] = &[
     "x-queen-sub-cluster-leader",
     "x-queen-catalog-version",
     "x-queen-placement",
+    // Which sub-clusters a list lacks. THAT it lacks some is everybody's to
+    // know: `x-queen-incomplete` stays.
+    "x-queen-sub-clusters-missing",
 ];
 /// Fixed default tenant UUID — must match the broker's Track B constant.
 pub const DEFAULT_TENANT_UUID: &str = "00000000-0000-0000-0000-000000000001";

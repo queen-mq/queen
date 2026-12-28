@@ -2,7 +2,7 @@
 // answer. Pure: no Vue, no '@/' imports (test/traffic-charts.test.js).
 import { trimIncompleteBuckets } from '../composables/buckets.js'
 import { rollupQueueOps } from '../composables/overviewViews.js'
-import { missingNodes } from '../composables/usePartial.js'
+import { lacksPartOf, missingNodes } from '../composables/usePartial.js'
 import { plural, waitUnit, whole } from '../ui/numbers.js'
 import { liveMean, windowMean } from './words.js'
 
@@ -77,6 +77,7 @@ export function trafficCharts(data, win, { pendingNow = null } = {}) {
     rows,
     // The nodes that did not answer: what they counted is in none of these.
     missing: missingNodes(data),
+    lacks: lacksPartOf(data),
     pushed: whole(pushed),
     acked: whole(acked),
     // Acks that failed: null when none did, and then the chart does not say it.

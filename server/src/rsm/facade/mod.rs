@@ -307,6 +307,17 @@ pub struct ReqCtx {
     /// declared, the answer is 404 and none is made. (A member of a release
     /// before 2026-12-23 makes one.)
     pub placed_here: bool,
+    /// This read is one group's part of a list. Its walks end at its deadline
+    /// ([`ReqCtx::walks_until`]), and it says which namespaces it has
+    /// ([`ApiOut::lives`]). Set by the group router for a list it asks of every
+    /// group, and by the member that serves one for another node. Never set by
+    /// the HTTP layer: a node of one group reads a list to its end, however long
+    /// it takes.
+    pub part_of_list: bool,
+    /// The caller may be told the numbers of sub-clusters: set by the HTTP layer
+    /// (`handlers/raft.rs`, `may_see_sub_clusters`). Whoever forgets to set it
+    /// says less: that a list is incomplete, and not what is missing.
+    pub sees_sub_clusters: bool,
 }
 
 /// What the group router asks of a group for a step across namespaces.
@@ -480,7 +491,15 @@ impl ReqCtx {
             push_refusals: false,
             cross: None,
             placed_here: false,
+            part_of_list: false,
+            sees_sub_clusters: false,
         }
+    }
+
+    /// When a walk of this call ends, whatever it found by then
+    /// ([`crate::rsm::store::Store::read_until`]); `None`: at its own end.
+    pub fn walks_until(&self) -> Option<Instant> {
+        self.part_of_list.then(|| self.deadline.instant())
     }
 
     pub fn with_producer_sub(mut self, producer_sub: Option<String>) -> Self {
@@ -1091,6 +1110,15 @@ pub struct ApiOut {
     /// 2.12: pays for a large body in the answers budget until hyper wrote it
     /// ([`answer_permit`]).
     pub permit: Option<std::sync::Arc<crate::membudget::Permit>>,
+    /// An answer joined from several sub-clusters that does not have all of
+    /// them: the ones it lacks, as far as this node knows their numbers and the
+    /// caller may see them ([`ReqCtx::sees_sub_clusters`]). `None`: nothing is
+    /// missing.
+    pub missing: Option<Vec<usize>>,
+    /// Of a part of a list ([`ReqCtx::part_of_list`]): which namespaces it has,
+    /// and where the others live as far as this group knows. `None` from a node
+    /// of a release before 2026-12-28.
+    pub lives: Option<Vec<crate::rsm::lives::Lives>>,
 }
 
 /// Replicated control-plane values needed before the raft router starts
@@ -1136,6 +1164,8 @@ impl ApiOut {
             body: body.into(),
             content_type: "application/json",
             permit: None,
+            missing: None,
+            lives: None,
         }
     }
 }

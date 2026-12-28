@@ -1,6 +1,7 @@
 //! Historical message pages: seek and rank index metadata before reading payloads.
 
-use super::{message_status, newest_stamp, MsgPart, Picked, QLogReader, Record, RsmError};
+use super::{message_status, newest_stamp, read_error};
+use super::{MsgPart, Picked, QLogReader, Record, RsmError, StopAt};
 use crate::frames::unpack_frames_ref;
 
 pub(super) struct Window<'a> {
@@ -13,6 +14,8 @@ pub(super) struct Window<'a> {
     /// 2.12: stop reading payloads once the page's rows weigh this much
     /// (`QUEEN_READ_PAGE_MAX_BYTES`); the row that crosses it is the last.
     pub max_bytes: usize,
+    /// When the walk ends, whatever it found ([`crate::rsm::facade::ReqCtx::walks_until`]).
+    pub until: Option<std::time::Instant>,
 }
 
 /// What one row adds to the page's answer, about: its payload is written
@@ -31,6 +34,7 @@ pub(super) fn indexed_page(
     let need = window.offset.saturating_add(window.limit);
     // `record` is the append's base offset until the final page is selected.
     let mut best: Vec<Picked<u64>> = Vec::new();
+    let stop = StopAt::new(window.until);
     for (ci, c) in cands.iter().enumerate() {
         if best.len() >= need
             && best
@@ -43,6 +47,7 @@ pub(super) fn indexed_page(
         let low = c.part.row.log_start;
         let mut high = (c.part.row.last_offset + 1).max(0) as u64;
         'partition: while high > low {
+            stop.check().map_err(read_error)?;
             let Some(rec) = qlog.record_before(qid, c.part.pid, high, window.to_us) else {
                 break;
             };
@@ -295,6 +300,7 @@ mod tests {
                     limit,
                     status,
                     max_bytes: usize::MAX,
+                    until: None,
                 },
                 &mut |_| true,
             )
@@ -361,6 +367,7 @@ mod tests {
                 limit: 100,
                 status: None,
                 max_bytes: row * 4 + 1,
+                until: None,
             },
             &mut |_| true,
         )
@@ -381,6 +388,7 @@ mod tests {
                 limit: 100,
                 status: None,
                 max_bytes: row * 4,
+                until: None,
             },
             &mut |_| true,
         )

@@ -65,6 +65,7 @@ export function useGroups() {
   return {
     rows,
     loaded,
+    lacks: gs.lacks,
     judged: useJudged().judged,
     error: computed(() => (gs.error.value && !loaded.value ? describeApiError(gs.error.value) : '')),
     stale: computed(() => (gs.error.value && loaded.value ? { error: describeApiError(gs.error.value), at: gs.lastFetched.value } : null)),

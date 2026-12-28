@@ -8,7 +8,8 @@ import { useRouter } from 'vue-router'
 import QRing from '@/ui/QRing.vue'
 import QToasts from '@/ui/QToasts.vue'
 import { useUiStore } from '@/stores/ui'
-import { clock, useWindow } from '@/console/useWindow'
+import { clock, nowMs, useWindow } from '@/console/useWindow'
+import { partNotice } from '@/composables/usePartial'
 import { hasSidebar, isPhone, oneColumn } from './useLayout'
 import { provideFrame } from './useFrame'
 import { SECTIONS } from './sections'
@@ -73,13 +74,21 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
 
 // ---- what is wrong with the whole page ----
 // The wire's own state, not a health check: a read that could not reach the broker.
-const { offline, offlineSince } = useUiStore()
+const { offline, offlineSince, lacking } = useUiStore()
+// A part of the cluster that the reads on screen lack. All of them are made
+// again within a minute; one that is not belonged to a page that was left.
+const lacks = computed(() => {
+  const now = [...lacking.value.values()].filter((x) => nowMs.value - x.at < 90_000)
+  return now.length ? [...new Set(now.flatMap((x) => x.lacks))].sort((a, b) => a - b) : null
+})
 const notice = computed(() => {
   if (offline.value) {
     const t = offlineSince.value ? new Date(offlineSince.value).getTime() : null
     return { needs: true, title: 'Cannot reach the broker.', text: `Everything here is from before ${t ? clock(t, true) : 'its last answer'} and may be wrong.` }
   }
   if (!frame.cluster.value.id) return { needs: false, title: 'No cluster.', text: 'This account belongs to none, so there is nothing to show. An administrator can add it to one.' }
+  const part = partNotice(lacks.value)
+  if (part) return { needs: true, ...part }
   return null
 })
 </script>

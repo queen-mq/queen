@@ -107,8 +107,8 @@ pub async fn produce(
                 slot.error = NOT_LEADER_OR_FOLLOWER;
             } else if snap.is_none() {
                 slot.error = REQUEST_TIMED_OUT;
-            } else if width.is_none() {
-                slot.error = UNKNOWN_TOPIC_OR_PARTITION;
+            } else if let (None, Some(snap)) = (width, &snap) {
+                slot.error = snap.absent();
             } else if !leads_topic {
                 slot.error = NOT_LEADER_OR_FOLLOWER;
             } else if !width.is_some_and(|w| (0..w).contains(&p.index)) {
@@ -340,8 +340,8 @@ async fn produce_txn(
                 NOT_LEADER_OR_FOLLOWER
             } else if snap.is_none() {
                 REQUEST_TIMED_OUT
-            } else if width.is_none() {
-                UNKNOWN_TOPIC_OR_PARTITION
+            } else if let (None, Some(snap)) = (width, &snap) {
+                snap.absent()
             } else if !leads_topic {
                 NOT_LEADER_OR_FOLLOWER
             } else if !width.is_some_and(|w| (0..w).contains(&p.index)) {

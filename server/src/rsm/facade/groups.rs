@@ -60,6 +60,8 @@ pub mod mover;
 pub(crate) mod nsroute;
 /// A raft group this node does not run (`QUEEN_GROUP_MEMBERS`, phase 2).
 pub mod remote;
+/// The dashboard's points of one minute, joined over the groups.
+mod series;
 /// Which group served a request and who leads it: the answer's headers.
 pub mod served;
 /// Streams (`/streams/v1/*`) over the groups.

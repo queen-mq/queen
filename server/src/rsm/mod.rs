@@ -197,9 +197,12 @@ pub mod dbgctr;
 /// Grants and switches, alike in every group: what a change of one is, which of
 /// two is the later, and how a group and the catalog are brought in line.
 pub mod limits;
+
 /// The cluster link: a standby cluster replays a source cluster's committed
 /// entries until it is promoted.
 pub mod link;
+/// Whether a list joined from several groups has every namespace, once.
+pub mod lives;
 /// Moves of namespaces between sub-clusters: owner states, the guard's list,
 /// what the groups of a move say to each other (PLAN_GROUPS_AND_MOVES.md).
 pub mod moving;

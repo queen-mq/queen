@@ -10,7 +10,10 @@
 //! reads each tenant's backlog through the facades' [`BacklogSampler`]s into
 //! one [`BacklogRow`] per tenant.
 //!
-//! One thread per process, started by the first facade that opens.
+//! Started once per process, by the first facade that opens. The rows, the
+//! backlog and the group lag have a thread each: the last two read the store,
+//! for seconds on a large node and for minutes on one short of memory, and the
+//! rows of a minute are written in that minute whatever they cost.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -264,12 +267,69 @@ pub fn spawn_once(store: Arc<DashStore>, node_id: u64, gauges: RaftGauges) {
             .filter(|v| *v >= 1000)
             .unwrap_or(60_000),
     );
-    let spawned = std::thread::Builder::new()
-        .name("queen-dash-collector".into())
-        .spawn(move || run(store, node_id, gauges, interval));
-    if let Err(e) = spawned {
+    let backlog_store = store.clone();
+    let started = spawn_each(vec![
+        (
+            "queen-dash-collector",
+            Box::new(move || run(store, node_id, gauges, interval)),
+        ),
+        (
+            "queen-dash-backlog",
+            Box::new(move || {
+                paced(interval, |now| {
+                    let (bucket_us, at_us) = (trunc_us(now, US_PER_MIN), trunc_us(now, US_PER_SEC));
+                    backlog_store.append(Flush {
+                        backlog: sample_backlog(now, bucket_us, at_us),
+                        ..Default::default()
+                    });
+                    true
+                })
+            }),
+        ),
+        // Each consumer group's lag, for /metrics/prometheus (leader only).
+        (
+            "queen-dash-lag",
+            Box::new(move || {
+                paced(interval, |now| {
+                    sample_group_lag(now);
+                    true
+                })
+            }),
+        ),
+    ]);
+    if started == 0 {
         STARTED.store(false, Ordering::Release);
-        tracing::warn!(target: "metrics", error = %e, "raft metrics collector did not start");
+    }
+}
+
+/// One thread of the collector: its name and what it runs.
+type Job = (&'static str, Box<dyn FnOnce() + Send>);
+
+/// Run every job on a thread of its own, so that none waits for another.
+/// Returns how many started.
+fn spawn_each(jobs: Vec<Job>) -> usize {
+    let mut started = 0;
+    for (name, job) in jobs {
+        match std::thread::Builder::new().name(name.into()).spawn(job) {
+            Ok(_) => started += 1,
+            Err(e) => {
+                tracing::warn!(target: "metrics", thread = name, error = %e, "raft metrics collector thread did not start");
+            }
+        }
+    }
+    started
+}
+
+/// Call `work` with the wall clock at every due time ([`until_next_flush`]),
+/// the first one from here on, until it returns false.
+fn paced(interval: Duration, mut work: impl FnMut(i64) -> bool) {
+    let mut woke_us = wall_us() - interval.as_micros() as i64 / 2;
+    loop {
+        std::thread::sleep(until_next_flush(woke_us, wall_us(), interval));
+        woke_us = wall_us();
+        if !work(woke_us) {
+            return;
+        }
     }
 }
 
@@ -278,6 +338,30 @@ fn wall_us() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0)
+}
+
+/// How long to sleep before the next flush, after one that woke at `woke_us`
+/// and finished its work at `done_us` (wall clock).
+///
+/// A row lands in the minute it is written in, so every minute needs exactly
+/// one flush. Sleeping a whole `interval` after the work does not give that:
+/// each round is then `interval` + the work, and once the difference adds up
+/// to a minute, one minute has no row of this node (a leader of 10M partitions
+/// works ~3 s a flush: a hole in the charts every ~22 minutes, and every other
+/// minute ~5% too high). So the flushes are due at fixed times of the wall
+/// clock, the middle of each `interval`: half an interval away from the
+/// minute's edges, where a late wake-up cannot move a row to the next minute.
+/// Work longer than an `interval` skips the times it ran over.
+fn until_next_flush(woke_us: i64, done_us: i64, interval: Duration) -> Duration {
+    let every = interval.as_micros() as i64;
+    let half = every / 2;
+    // At least half an interval after the last wake-up: one that came a hair
+    // early is not followed by a second flush for the same time.
+    let after = done_us.max(woke_us + half);
+    let due = ((after - half).div_euclid(every) + 1) * every + half;
+    // A clock set back during the work must not stop the rows until it has
+    // caught up; the flush after this one is on time again.
+    Duration::from_micros((due - done_us).clamp(0, 2 * every) as u64)
 }
 
 fn run(store: Arc<DashStore>, node_id: u64, gauges: RaftGauges, interval: Duration) {
@@ -307,10 +391,13 @@ fn run(store: Arc<DashStore>, node_id: u64, gauges: RaftGauges, interval: Durati
     let mut last_bytes = ByteCounters::read();
     let mut last_commits = committed_indexes();
     let mut last_commands = crate::rsm::timing::metrics().kinds.planned_total();
+    let mut last_at = Instant::now();
 
-    loop {
-        std::thread::sleep(interval);
-        let now = wall_us();
+    paced(interval, |now| {
+        // What the counters below moved in: the first round is shorter than an
+        // interval, one after a long flush is longer.
+        let elapsed = last_at.elapsed();
+        last_at = Instant::now();
         let at_us = trunc_us(now, US_PER_SEC);
         let bucket_us = trunc_us(now, US_PER_MIN);
 
@@ -370,7 +457,7 @@ fn run(store: Arc<DashStore>, node_id: u64, gauges: RaftGauges, interval: Durati
 
         // --- system row ---------------------------------------------------
         let (user_us, sys_us, rss) = crate::syscollect::rusage();
-        let secs = interval.as_secs_f64().max(1.0);
+        let secs = elapsed.as_secs_f64().max(1.0);
         // percent × 100, the unit System.vue divides by 100.
         let cpu_user = user_us.saturating_sub(last_user_us) as f64 / (secs * 100.0);
         let cpu_sys = sys_us.saturating_sub(last_sys_us) as f64 / (secs * 100.0);
@@ -409,7 +496,7 @@ fn run(store: Arc<DashStore>, node_id: u64, gauges: RaftGauges, interval: Durati
             hostname: hostname.clone(),
             port,
             worker_id: "worker-0".into(),
-            sample_count: interval.as_secs().max(1) as i32,
+            sample_count: secs.round() as i32,
             metrics_json: system_json(
                 started.elapsed().as_secs(),
                 cpu_user,
@@ -424,7 +511,7 @@ fn run(store: Arc<DashStore>, node_id: u64, gauges: RaftGauges, interval: Durati
         };
 
         // --- per-queue rows (only queues with activity) --------------------
-        let mut parked = crate::syscollect::drain_parked_avg(&metrics, interval);
+        let mut parked = crate::syscollect::drain_parked_avg(&metrics, elapsed);
         let mut queue_rows = Vec::new();
         let mut conflated_now: Vec<(String, String, i64)> = Vec::new();
         let mut lag_now: Vec<(String, String, i64, i64)> = Vec::new();
@@ -531,17 +618,17 @@ fn run(store: Arc<DashStore>, node_id: u64, gauges: RaftGauges, interval: Durati
         // Close the partition-churn minutes apply recorded (RAM until then).
         crate::rsm::local_metrics::flush_all_churn(now);
 
-        // Each consumer group's lag, for /metrics/prometheus (leader only).
-        sample_group_lag(now);
-
+        // Nothing slow before this line: a flush that takes longer than an
+        // interval leaves a minute without a row.
         store.append(Flush {
             worker: vec![worker],
             system: vec![system],
             queue: queue_rows,
             parked: parked_rows,
-            backlog: sample_backlog(now, bucket_us, at_us),
+            backlog: Vec::new(),
         });
-    }
+        true
+    });
 }
 
 /// The byte counters a flush turns into rates: cumulative, read together.
@@ -734,6 +821,123 @@ pub(crate) fn last_queue_lag() -> Vec<(String, String, i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows each minute gets when every flush works `work_us(round)` and
+    /// wakes up `late_us(round)` after its time, from `start_us` on: only the
+    /// whole minutes in between, the first and the last are cut.
+    fn rows_a_minute(
+        start_us: i64,
+        rounds: i64,
+        interval: Duration,
+        work_us: impl Fn(i64) -> i64,
+        late_us: impl Fn(i64) -> i64,
+    ) -> Vec<usize> {
+        let mut woke = start_us - interval.as_micros() as i64 / 2;
+        let mut clock = start_us;
+        let mut minutes = Vec::new();
+        for round in 0..rounds {
+            clock += until_next_flush(woke, clock, interval).as_micros() as i64 + late_us(round);
+            woke = clock;
+            minutes.push(clock.div_euclid(US_PER_MIN));
+            clock += work_us(round);
+        }
+        (minutes[0] + 1..minutes[minutes.len() - 1])
+            .map(|m| minutes.iter().filter(|x| **x == m).count())
+            .collect()
+    }
+
+    #[test]
+    fn every_minute_gets_one_flush_whatever_the_work_costs() {
+        let minute = Duration::from_secs(60);
+        // The 12-28 leader (10M partitions, ~2.9 s a flush), started at every
+        // second of the minute; then no work, and work past half a minute.
+        for work in [0, 2_900_000, 29_900_000, 45_000_000, 59_000_000] {
+            for s in 0..60 {
+                let start = 1_798_453_922 * US_PER_SEC + s * US_PER_SEC;
+                let rows = rows_a_minute(start, 300, minute, |_| work, |r| (r * 7_919) % 40_000);
+                assert!(
+                    rows.len() >= 297,
+                    "work {work} us from second {s}: {}",
+                    rows.len()
+                );
+                assert!(
+                    rows.iter().all(|n| *n == 1),
+                    "work {work} us from second {s}: {rows:?}"
+                );
+            }
+        }
+    }
+
+    /// The 12-28 leader, short of memory: its group lag walk took over a
+    /// minute, and the minutes it ran over had no row.
+    #[test]
+    fn a_count_that_does_not_end_holds_no_row_back() {
+        use std::sync::mpsc;
+        let every = Duration::from_millis(20);
+        let (row, rows) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let started = spawn_each(vec![
+            (
+                "test-slow",
+                Box::new(move || {
+                    paced(every, |_| {
+                        let _ = held.recv(); // until the test lets go
+                        false
+                    })
+                }),
+            ),
+            (
+                "test-rows",
+                Box::new(move || paced(every, |now| row.send(now).is_ok())),
+            ),
+        ]);
+        assert_eq!(started, 2);
+        let mut last = 0;
+        for n in 0..10 {
+            let at = rows
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|e| panic!("row {n} waits for the slow count: {e}"));
+            assert!(at > last);
+            last = at;
+        }
+        drop(release);
+    }
+
+    #[test]
+    fn a_shorter_interval_gives_every_minute_the_same_number_of_flushes() {
+        let rows = rows_a_minute(
+            1_798_453_922 * US_PER_SEC,
+            1_000,
+            Duration::from_secs(10),
+            |r| 100_000 + (r % 5) * 1_700_000,
+            |_| 900,
+        );
+        assert!(rows.len() > 150 && rows.iter().all(|n| *n == 6), "{rows:?}");
+    }
+
+    #[test]
+    fn an_early_wake_up_a_long_flush_and_a_clock_set_back_keep_the_flushes_apart() {
+        let minute = Duration::from_secs(60);
+        let due = 1_798_453_950 * US_PER_SEC; // hh:mm:30
+        assert_eq!(due % US_PER_MIN, 30 * US_PER_SEC);
+        let next = |woke, done| until_next_flush(woke, done, minute).as_micros() as i64;
+        assert_eq!(next(due, due), US_PER_MIN);
+        assert_eq!(
+            next(due - 5, due - 5),
+            US_PER_MIN + 5,
+            "5 us early: not due again"
+        );
+        assert_eq!(
+            next(due, due + 70 * US_PER_SEC),
+            50 * US_PER_SEC,
+            "one time skipped"
+        );
+        assert_eq!(
+            next(due, due - 3_600 * US_PER_SEC),
+            2 * US_PER_MIN,
+            "set back an hour during the work: rows go on in two minutes"
+        );
+    }
 
     #[test]
     fn commits_add_what_each_group_moved_and_skip_a_new_or_gone_group() {

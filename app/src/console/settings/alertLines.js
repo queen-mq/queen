@@ -289,6 +289,7 @@ export function queueNow(row, groups, linesFor, ops) {
   }
   const live = mine.filter((g) => groupAttention(g, linesFor) !== 'mute')
   const pending = Number(row.messages?.pending) || 0
+  if (!mine.length && row.readersUnknown) return { text: 'its groups are not known now', tone: '' }
   if (!live.length) return { text: pending ? `${waiting(pending)}, no group reads it` : 'no group reads it', tone: '' }
   const lag = Math.max(0, ...live.map((g) => Number(g.maxTimeLag) || 0))
   return { text: lag > 0 ? `slowest group ${span(lag)} behind` : 'every group caught up', tone: '' }

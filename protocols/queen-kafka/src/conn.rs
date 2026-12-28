@@ -339,8 +339,10 @@ async fn handle(ctx: &Arc<Ctx>, conn: &mut Conn, frame: Bytes) -> Step {
         }
         ApiKey::Metadata => {
             let req = decode!(MetadataRequest, buf, version, key);
-            let out = meta::metadata(ctx, conn, req, version).await;
-            reply(encode(key, version, correlation, &out))
+            match meta::metadata(ctx, conn, req, version).await {
+                Some(out) => reply(encode(key, version, correlation, &out)),
+                None => Step::Close,
+            }
         }
         ApiKey::FindCoordinator => {
             let req = decode!(FindCoordinatorRequest, buf, version, key);
@@ -587,7 +589,7 @@ mod tests {
         let broker: Arc<dyn Broker> = broker;
         let queen = crate::core::Queen::new(Arc::clone(&broker));
         Arc::new(Ctx {
-            topics: crate::topics::Topics::new(queen.clone(), 1, 0),
+            topics: Arc::new(crate::topics::Topics::new(queen.clone(), 1, 0)),
             groups: crate::groups::Coordinator::new(cfg.join_delay),
             txns: crate::txn::Txns::new(queen.clone()),
             producer_ids: std::sync::atomic::AtomicU64::new(0),
@@ -988,7 +990,7 @@ mod tests {
         let broker: Arc<dyn Broker> = Arc::clone(&mock) as Arc<dyn Broker>;
         let queen = crate::core::Queen::new(Arc::clone(&broker));
         let ctx = Arc::new(Ctx {
-            topics: crate::topics::Topics::new(queen.clone(), 4, 0),
+            topics: Arc::new(crate::topics::Topics::new(queen.clone(), 4, 0)),
             groups: crate::groups::Coordinator::new(cfg.join_delay),
             txns: crate::txn::Txns::new(queen.clone()),
             producer_ids: std::sync::atomic::AtomicU64::new(0),
@@ -1008,7 +1010,9 @@ mod tests {
             MetadataRequestTopic::default()
                 .with_name(Some(TopicName(StrBytes::from_static_str("events")))),
         ]));
-        let mresp: MetadataResponse = crate::handlers::meta::metadata(&ctx, &c, mreq, 9).await;
+        let mresp: MetadataResponse = crate::handlers::meta::metadata(&ctx, &c, mreq, 9)
+            .await
+            .expect("an answer");
         assert_eq!(mresp.brokers.len(), 4);
         assert_eq!(mresp.controller_id.0, sc0_l);
         let t_orders = mresp

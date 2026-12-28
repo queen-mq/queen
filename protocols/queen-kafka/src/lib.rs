@@ -27,6 +27,8 @@ mod conn;
 mod errors;
 mod groups;
 mod handlers;
+#[cfg(test)]
+mod partial_tests;
 mod presence;
 mod server;
 mod topics;

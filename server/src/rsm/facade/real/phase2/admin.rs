@@ -942,7 +942,7 @@ impl RaftFacade {
     pub(super) async fn api_status_queues(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
         Ok(ApiOut::json(
             200,
-            json!({"queues":self.queue_snapshots(&ctx.tenant).await?}).to_string(),
+            json!({"queues":self.queue_snapshots(&ctx).await?}).to_string(),
         ))
     }
     /// `includePartitions=false` returns a bounded summary. Totals include
@@ -995,7 +995,7 @@ impl RaftFacade {
         }
     }
     pub(super) async fn api_status_analytics(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
-        let queues = self.queue_snapshots(&ctx.tenant).await?;
+        let queues = self.queue_snapshots(&ctx).await?;
         let total: i64 = queues
             .iter()
             .filter_map(|x| x.pointer("/messages/total")?.as_i64())
@@ -1033,15 +1033,16 @@ impl RaftFacade {
             .unwrap_or(200)
             .clamp(1, 1000) as usize;
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let tenant = ctx.tenant.clone();
         let q2 = queue.clone();
         let mut rows = tokio::task::spawn_blocking(move || {
-            store.read(
-                |r| match crate::rsm::moving::queue_sleeps(r, &tenant, &q2)? {
+            store.read_until(until, |r| {
+                match crate::rsm::moving::queue_sleeps(r, &tenant, &q2)? {
                     true => Ok(Vec::new()),
                     false => scan_dlq_rows(r, &tenant, Some(&q2), None),
-                },
-            )
+                }
+            })
         })
         .await
         .map_err(|e| RsmError::Internal(format!("dlq signatures: {e}")))?
@@ -1108,7 +1109,7 @@ impl RaftFacade {
             .unwrap_or(20)
             .clamp(1, 200) as usize;
         let pending: std::collections::HashMap<String, i64> = self
-            .queue_snapshots(&ctx.tenant)
+            .queue_snapshots(&ctx)
             .await?
             .iter()
             .filter_map(|v| {
@@ -1121,11 +1122,12 @@ impl RaftFacade {
             })
             .collect();
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let tenant = ctx.tenant.clone();
         let now = super::super::wall_micros();
         const H: i64 = 3_600_000_000;
         let mut rows = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
+            store.read_until(until, |r| {
                 let mut qs = Vec::new();
                 crate::rsm::route::scan_visible(r, &tenant, &mut |name, cfg| {
                     qs.push((name.to_string(), cfg));

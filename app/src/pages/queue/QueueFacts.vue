@@ -31,7 +31,7 @@ const rows = computed(() => {
     [
       { label: 'Messages stored', value: r ? num(r.messages?.total ?? 0) : null, note: r?.retainedBytes ? bytes(r.retainedBytes) : '', to: to('messages') },
       { label: 'Partitions', value: r ? num(r.partitions ?? 0) : null, note: '', to: to('partitions') },
-      { label: 'Consumer groups', value: groups ? whole(groups.length) : null, note: groups?.length ? `${whole(behind)} behind` : '', to: to('groups') },
+      { label: 'Consumer groups', value: props.q.readersUnknown.value ? '–' : groups ? whole(groups.length) : null, note: groups?.length ? `${whole(behind)} behind` : '', to: to('groups') },
     ],
     [
       { label: 'Dead letters', value: r ? num(r.messages?.deadLetter ?? 0) : null, to: to('dead'), chevron: !!r?.messages?.deadLetter },

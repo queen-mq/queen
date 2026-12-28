@@ -13,12 +13,12 @@ pub(crate) fn drain_parked_avg(
     metrics: &Metrics,
     interval: Duration,
 ) -> std::collections::HashMap<String, i32> {
-    let secs = interval.as_secs().max(1);
+    let secs = interval.as_secs_f64().max(1.0);
     metrics
         .parked
         .drain()
         .into_iter()
-        .map(|(q, (sum, _n))| (q, ((sum as f64 / secs as f64).round()) as i32))
+        .map(|(q, (sum, _n))| (q, ((sum as f64 / secs).round()) as i32))
         .collect()
 }
 

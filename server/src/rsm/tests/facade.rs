@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{
-    AckReq, ApiReq, Deadline, PopReq, PushReq, RenewReq, ReqCtx, Rsm, RsmBuildCtx,
+    AckReq, ApiReq, Deadline, PopReq, PushReq, RenewReq, ReqCtx, Rsm, RsmBuildCtx, RsmError,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2472,6 +2472,264 @@ async fn a_transaction_and_a_stream_cycle_count_what_they_store_and_settle() {
     assert_eq!(counted("counted-mid"), (2, 2, 0), "the cycle's acks");
     assert_eq!(counted("counted-out").0, 1, "the cycle's sink push");
 
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The group list and the lagging list walk a queue's partitions a page at a
+/// time (`LAG_PAGE`, 4 in tests) and hold no list of them all: over several
+/// pages, and on a page's edge, every partition is still counted once, and a
+/// short lagging list is the start of the long one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_group_lists_count_every_partition_of_every_page() {
+    let dir = scratch("grouppages");
+    let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    // A queue whose last page is full, and one whose last page is not.
+    for (queue, parts) in [("pages-8", 8u64), ("pages-11", 11)] {
+        for round in 0..2 {
+            for p in 0..parts {
+                let item = serde_json::json!({"items":[{
+                    "queue": queue, "partition": format!("p{p}"),
+                    "payload": round, "transactionId": format!("{p}-{round}"),
+                }]});
+                let raw = item.to_string().into_bytes();
+                facade.push(ctx(), PushReq { raw }).await.expect("push");
+                // One stamp a partition: the lagging list has an order.
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            if round == 1 {
+                continue;
+            }
+            // The group reads every partition once, then falls behind on each.
+            let mut got = 0;
+            for _ in 0..200 {
+                let popped = facade
+                    .pop_wildcard(
+                        ctx(),
+                        PopReq {
+                            queue: queue.into(),
+                            group: Some("g".into()),
+                            batch: 10,
+                            auto_ack: true,
+                            wait: false,
+                            timeout_ms: 1_000,
+                            options: crate::rsm::facade::PopOptions {
+                                subscription_mode: "all".into(),
+                                ..Default::default()
+                            },
+                        },
+                    )
+                    .await
+                    .expect("pop");
+                got += parse(&popped.body)["messages"]
+                    .as_array()
+                    .map_or(0, Vec::len) as u64;
+                if got == parts {
+                    break;
+                }
+            }
+            assert_eq!(got, parts, "{queue}: every first message read");
+        }
+    }
+    let get = |path: &'static str, query: Option<String>| {
+        facade.api(
+            ctx(),
+            ApiReq {
+                method: "GET".into(),
+                path: path.into(),
+                query,
+                body: Vec::new(),
+            },
+        )
+    };
+    let list = parse(
+        &get("/api/v1/consumer-groups", None)
+            .await
+            .expect("groups")
+            .body,
+    );
+    for (queue, parts) in [("pages-8", 8u64), ("pages-11", 11)] {
+        let row = list
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|r| r["queueName"] == queue && r["name"] == "g")
+            })
+            .unwrap_or_else(|| panic!("{queue} in {list}"));
+        assert_eq!(
+            (&row["members"], &row["partitionsWithLag"], &row["totalLag"]),
+            (&parts.into(), &parts.into(), &parts.into()),
+            "{row}"
+        );
+    }
+    let lagging = |limit: usize| {
+        get(
+            "/api/v1/consumer-groups/lagging",
+            Some(format!("minLagSeconds=-1&limit={limit}")),
+        )
+    };
+    let names = |body: &str| -> Vec<(String, String)> {
+        let rows = parse(body);
+        let of = |r: &Value, k: &str| r[k].as_str().unwrap_or_default().to_string();
+        rows.as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| (of(r, "queue_name"), of(r, "partition_name")))
+            .collect()
+    };
+    let all = names(&lagging(1000).await.expect("lagging").body);
+    let once: std::collections::BTreeSet<_> = all.iter().collect();
+    assert_eq!((all.len(), once.len()), (19, 19), "{all:?}");
+    let few = names(&lagging(3).await.expect("lagging").body);
+    assert_eq!(few.len(), 3, "{few:?}");
+
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A short lagging list holds the most lagging partitions, also when the walk
+/// meets them last: the rows held are cut on the way (`lagging_partitions`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_short_lagging_list_holds_the_most_lagging_partitions() {
+    let dir = scratch("grouporder");
+    let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    let push = |parts: std::ops::Range<u64>, round: u64| {
+        let items: Vec<Value> = parts
+            .map(|p| {
+                serde_json::json!({"queue": "order-q", "partition": format!("p{p}"),
+                    "payload": round, "transactionId": format!("{p}-{round}")})
+            })
+            .collect();
+        let raw = serde_json::json!({ "items": items })
+            .to_string()
+            .into_bytes();
+        facade.push(ctx(), PushReq { raw })
+    };
+    push(0..12, 0).await.expect("push");
+    let mut got = 0;
+    for _ in 0..200 {
+        let popped = facade
+            .pop_wildcard(
+                ctx(),
+                PopReq {
+                    queue: "order-q".into(),
+                    group: Some("g".into()),
+                    batch: 10,
+                    auto_ack: true,
+                    wait: false,
+                    timeout_ms: 1_000,
+                    options: crate::rsm::facade::PopOptions {
+                        subscription_mode: "all".into(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .expect("pop");
+        got += parse(&popped.body)["messages"]
+            .as_array()
+            .map_or(0, Vec::len);
+        if got == 12 {
+            break;
+        }
+    }
+    assert_eq!(got, 12, "every first message read");
+    // The partitions made last wait longest. Lags are whole seconds.
+    for parts in [8..12, 4..8, 0..4] {
+        push(parts, 1).await.expect("push");
+        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    }
+    for limit in [1usize, 3, 4, 5, 8, 11, 12, 1000] {
+        let out = facade
+            .api(
+                ctx(),
+                ApiReq {
+                    method: "GET".into(),
+                    path: "/api/v1/consumer-groups/lagging".into(),
+                    query: Some(format!("minLagSeconds=-1&limit={limit}")),
+                    body: Vec::new(),
+                },
+            )
+            .await
+            .expect("lagging");
+        let rows = parse(&out.body);
+        let rows = rows.as_array().expect("rows");
+        assert_eq!(rows.len(), limit.min(12), "limit {limit}: {rows:?}");
+        // The batch each row was pushed in: 0 the oldest.
+        let batch = |r: &Value| match r["partition_name"].as_str().expect("name")[1..]
+            .parse::<u64>()
+            .expect("number")
+        {
+            8.. => 0,
+            4..=7 => 1,
+            _ => 2,
+        };
+        let batches: Vec<i32> = rows.iter().map(batch).collect();
+        let want: Vec<i32> = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2][..rows.len()].to_vec();
+        assert_eq!(batches, want, "limit {limit}: {rows:?}");
+    }
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A list made of every sub-cluster's part has a time, and its walk ends then:
+/// each of them, not only the call that waits for it. Until 2026-12-28 the walk
+/// went on after its caller had left. Any other call of them goes to its end.
+///
+/// Not here: `system-metrics`, `worker-metrics` and `queue-parked-replicas`.
+/// They read the nodes' figures of the minutes asked for, and walk nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_walk_of_a_list_ends_at_its_time() {
+    let dir = scratch("walksend");
+    let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    let raw = br#"{"items":[{"queue":"orders","payload":1,"transactionId":"order-1"}]}"#.to_vec();
+    facade.push(ctx(), PushReq { raw }).await.expect("push");
+    for path in [
+        "/api/v1/messages",
+        "/api/v1/dlq",
+        "/api/v1/traces/1/order-1",
+        "/api/v1/traces/names",
+        "/api/v1/resources/queues",
+        "/api/v1/resources/queues?stats=cached",
+        "/api/v1/resources/queues?stats=lanes",
+        "/api/v1/resources/partitions",
+        "/api/v1/resources/overview",
+        "/api/v1/resources/namespaces",
+        "/api/v1/resources/tasks",
+        "/api/v1/consumer-groups",
+        "/api/v1/consumer-groups/audit",
+        "/api/v1/consumer-groups/lagging",
+        "/api/v1/status",
+        "/api/v1/status/queues",
+        "/api/v1/status/analytics",
+        "/api/v1/analytics/partition-liveness",
+        "/api/v1/analytics/queue-lag",
+        "/api/v1/analytics/queue-ops",
+        "/api/v1/analytics/workload",
+        "/api/v1/analytics/retention",
+        "/streams/v1/queries",
+    ] {
+        let (route, query) = path.split_once('?').unwrap_or((path, ""));
+        // Its time is over before it begins.
+        let call = |part_of_list: bool| {
+            let over = ReqCtx {
+                deadline: Deadline::after(Duration::ZERO),
+                part_of_list,
+                ..ctx()
+            };
+            let req = ApiReq {
+                method: "GET".into(),
+                path: route.into(),
+                query: Some(query.into()),
+                body: Vec::new(),
+            };
+            facade.api(over, req)
+        };
+        let out = call(true).await;
+        assert!(matches!(out, Err(RsmError::Timeout)), "{path}: {out:?}");
+        let out = call(false).await.unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert!(matches!(out.status, 200 | 404), "{path}: {out:?}");
+    }
     facade.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

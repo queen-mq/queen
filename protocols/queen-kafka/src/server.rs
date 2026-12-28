@@ -20,7 +20,7 @@ pub struct Ctx {
     pub cfg: Config,
     pub broker: Arc<dyn Broker>,
     pub queen: Queen,
-    pub topics: Topics,
+    pub topics: Arc<Topics>,
     pub groups: Coordinator,
     pub txns: Txns,
     pub producer_ids: AtomicU64,
@@ -84,11 +84,11 @@ pub async fn serve_with_stage(
         .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
     let queen = Queen::new(Arc::clone(&broker));
     let ctx = Arc::new(Ctx {
-        topics: Topics::new(
+        topics: Arc::new(Topics::new(
             queen.clone(),
             cfg.default_partitions,
             cfg.dedup_window_seconds,
-        ),
+        )),
         groups: Coordinator::new(cfg.join_delay),
         txns: Txns::new(queen.clone()),
         producer_ids: AtomicU64::new(0),

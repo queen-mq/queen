@@ -11,6 +11,7 @@
 import { ref } from 'vue'
 
 import { ApiError, describeApiError, failureNotices } from '@/api/errors'
+import { lacksPart } from '@/composables/usePartial'
 
 const TTL_MS = { success: 4000, info: 5000, warn: 9000, error: 12000 }
 // Pollers retry on a fixed cadence; the same failure must not stack up into a
@@ -29,6 +30,9 @@ let seq = 0
 // than from a health endpoint that is itself unreachable when it matters.
 const offline = ref(false)
 const offlineSince = ref(null)
+// The reads whose last answer lacked a part of the cluster: what was read → what
+// it lacked, and when. The next answer of the same read says it again or not.
+const lacking = ref(new Map())
 
 function remove(id) {
   const i = toasts.value.findIndex(t => t.id === id)
@@ -102,7 +106,14 @@ export function reportApiFailure(err) {
   telling ??= setTimeout(tellFailures, TOGETHER_MS)
 }
 
-export function reportApiSuccess() {
+export function reportApiSuccess(read, headers) {
+  const lacks = lacksPart(headers)
+  if (lacks || lacking.value.has(read)) {
+    const next = new Map(lacking.value)
+    if (lacks) next.set(read, { lacks, at: Date.now() })
+    else next.delete(read)
+    lacking.value = next
+  }
   if (offline.value) {
     offline.value = false
     offlineSince.value = null
@@ -115,6 +126,7 @@ export function useUiStore() {
     toasts,
     offline,
     offlineSince,
+    lacking,
     notifyWarn,
     notifyError,
     dismiss,

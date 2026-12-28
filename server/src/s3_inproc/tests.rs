@@ -1112,6 +1112,21 @@ fn the_queue_list_is_read_for_its_names() {
     assert!(queue_names("not json").is_err());
 }
 
+/// While a sub-cluster is down the sink is given the queues of the others: a
+/// sink that starts then would start none of them.
+#[tokio::test]
+async fn the_queue_list_has_the_queues_that_are_up() {
+    use crate::rsm::facade::groups::GroupRouter;
+    use crate::rsm::tests::parts::Part;
+
+    let up = Part::answers(200, json!({"queues": [{"name": "orders"}]}));
+    let groups = vec![Arc::new(up) as Arc<dyn Rsm>, Arc::new(Part::down())];
+    let router = GroupRouter::with_namespaces(groups, 1, HashMap::new());
+    let broker = tokio::runtime::Handle::current();
+    let queen = LocalQueen::new(Arc::new(router), axum::Router::new(), broker);
+    assert_eq!(queen.list_queues().await.expect("a list"), ["orders"]);
+}
+
 /// An explicit instance — one value for every pod, easily — is made this
 /// node's own, so two nodes never take each other's leases for their own.
 #[test]

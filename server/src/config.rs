@@ -24,7 +24,13 @@ pub const TENANT_HEADER: &str = "x-queen-tenant";
 /// name, release and figures (`health_score.rs`, `View::Tenant`). Like the
 /// tenant header it is the proxy's word, unauthenticated by design, so the
 /// broker must not be reachable directly by tenants.
+///
+/// On a read of every sub-cluster (`nsroute::is_list_read`) the proxy says it
+/// both ways: `1` for a tenant's caller, `0` for the operator, who alone reads
+/// the numbers of the sub-clusters an answer lacks.
 pub const TENANT_VIEW_HEADER: &str = "x-queen-tenant-view";
+/// Set by the proxy on every request it relays (`REQUEST_ID_HEADER` there).
+pub const PROXY_REQUEST_ID_HEADER: &str = "x-queen-request-id";
 
 /// The embedded proxy's own tenant (`queen_proxy::store::schema::PROXY_TENANT`):
 /// its tenants, users, API keys, plans and usage live in this broker's KV under
@@ -983,6 +989,7 @@ const NUMBER_KEYS: &[(&str, Number)] = &[
     ("QUEEN_LINK_HOLD_DISK_PCT", Number::Decimal),
     ("QUEEN_LINK_HOLD_S", Number::Whole),
     ("QUEEN_LINK_PIPELINE", Number::Whole),
+    ("QUEEN_LIST_READ_TIMEOUT_MS", Number::Whole),
     ("QUEEN_MAX_BODY_BYTES", Number::Whole),
     ("QUEEN_MAX_CONNECTIONS", Number::Whole),
     ("QUEEN_MAX_DEDUP_WINDOW_S", Number::Whole),

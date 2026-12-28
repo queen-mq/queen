@@ -82,8 +82,8 @@ pub async fn fetch(
             };
             if !leads_any || snap.is_none() {
                 w.error = NOT_LEADER_OR_FOLLOWER;
-            } else if width.is_none() {
-                w.error = UNKNOWN_TOPIC_OR_PARTITION;
+            } else if let (None, Some(snap)) = (width, &snap) {
+                w.error = snap.absent();
             } else if !leads_topic {
                 w.error = NOT_LEADER_OR_FOLLOWER;
             } else if !width.is_some_and(|wd| (0..wd).contains(&p.partition)) {
@@ -454,8 +454,8 @@ pub async fn list_offsets(
         for p in t.partitions {
             let error = if !leads_any || snap.is_none() {
                 NOT_LEADER_OR_FOLLOWER
-            } else if width.is_none() {
-                UNKNOWN_TOPIC_OR_PARTITION
+            } else if let (None, Some(snap)) = (width, &snap) {
+                snap.absent()
             } else if !leads_topic {
                 NOT_LEADER_OR_FOLLOWER
             } else if !width.is_some_and(|w| (0..w).contains(&p.partition_index)) {
@@ -676,7 +676,7 @@ mod tests {
         .expect("a config");
         let queen = crate::core::Queen::new(Arc::clone(&broker));
         Arc::new(Ctx {
-            topics: crate::topics::Topics::new(queen.clone(), 1, 0),
+            topics: Arc::new(crate::topics::Topics::new(queen.clone(), 1, 0)),
             groups: crate::groups::Coordinator::new(cfg.join_delay),
             txns: crate::txn::Txns::new(queen.clone()),
             producer_ids: std::sync::atomic::AtomicU64::new(0),

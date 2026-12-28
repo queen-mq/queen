@@ -20,7 +20,7 @@ import { analytics, system } from '@/api'
 import { describeApiError } from '@/api/errors'
 import { readSinceRefresh, useAutoRefresh } from '@/composables/useRefresh'
 import { enrichRows, fetchedOf, readsOf, rollupFromQueueOps, tenantTotals, trimOpenBucket } from '@/composables/useWorkload'
-import { missingNodes } from '@/composables/usePartial'
+import { lackingText, lacksPartOf, missingNodes } from '@/composables/usePartial'
 import { currentEpoch, onClusterChange } from '@/stores/identity'
 import { isMissingRoute, routeSupport } from '@/stores/routeSupport'
 import { useQueuesStore } from '@/stores/queuesStore'
@@ -243,7 +243,7 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
   })
   const queueMeta = computed(() => {
     const m = new Map()
-    for (const [name, q] of qs.queueMeta.value) m.set(name, { namespace: q.namespace, task: q.task, kafkaTopic: q.kafkaTopic === true, feedRead: Array.isArray(q.feedReaders) && q.feedReaders.some((r) => !['gone', 'failed', 'quiet', 'never'].includes(r.status)) })
+    for (const [name, q] of qs.queueMeta.value) m.set(name, { namespace: q.namespace, task: q.task, kafkaTopic: q.kafkaTopic === true, feedRead: Array.isArray(q.feedReaders) && q.feedReaders.some((r) => !['gone', 'failed', 'quiet', 'never'].includes(r.status)), readersUnknown: q.readersUnknown === true })
     return m
   })
 
@@ -408,7 +408,8 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
     buckets: buckets.value, bucketMinutes: bucketMinutes.value, listBy: listBy.value,
   }))
 
-  const partial = computed(() => missingNodes(shown.value, prevShown.value?.payload))
+  const lacking = (...answers) => lackingText(missingNodes(...answers), lacksPartOf(...answers))
+  const partial = computed(() => lacking(shown.value, prevShown.value?.payload))
 
   // ---- every namespace and every task, by name ---------------------------------------------------
   const listed = computed(() => qs.lastFetched.value > 0 || (qs.queues.value || []).length > 0)
@@ -573,7 +574,7 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
         eff: cost.value.eff, bucketMinutes: cost.value.bucketMinutes, baseline, sigs: sigList,
         retention: retention.rows, liveness: livenessSum(dLive.data.value, keep.value, cost.value.eff), listBy: s.listBy,
       }),
-      partial: missingNodes(weekP, dDay.data.value),
+      partial: lacking(weekP, dDay.data.value),
     }
   })
   /** How a part's read is: null once it is there, else { failed } or { busy }. */

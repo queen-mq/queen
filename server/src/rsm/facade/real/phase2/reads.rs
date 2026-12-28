@@ -15,7 +15,7 @@ use crate::rsm::facade::{ChangedAnswer, ChangedAsk, ChangedPartition, Partitions
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::store::keys;
 use crate::rsm::store::rows::{self, DlqRow, PartitionRow};
-use crate::rsm::store::{Keyspace, Reads, Store, TypedReads};
+use crate::rsm::store::{Keyspace, Reads, StopAt, Store, TypedReads};
 
 #[cfg(test)]
 mod fetch_time;
@@ -1171,9 +1171,10 @@ impl RaftFacade {
         let to_us = trunc_us(bounds[1].unwrap_or(now), US_PER_MIN) + US_PER_MIN;
 
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let tenant = ctx.tenant.clone();
         let (mode, mut cands) = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
+            store.read_until(until, |r| {
                 let mut queues = Vec::new();
                 match &queue {
                     Some(q) => queues.push(q.clone()),
@@ -1286,6 +1287,7 @@ impl RaftFacade {
                     offset,
                     limit,
                     max_bytes: page_max,
+                    until,
                 },
                 &mut |w| room.cover(w),
             )?;
@@ -1519,6 +1521,7 @@ impl RaftFacade {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0usize);
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let tenant = ctx.tenant.clone();
         let budget = read_page_max_bytes();
         // 2.12: the page is paid from the answers budget in steps, as its
@@ -1533,7 +1536,7 @@ impl RaftFacade {
         // one at a time, until the page's byte budget.
         let (total, out, short, permit) = tokio::task::spawn_blocking(move || {
             let mut short = false;
-            let res = store.read(|r| {
+            let res = store.read_until(until, |r| {
                 // The newest `offset + limit`, newest first, ties in scan
                 // order (the stable sort this replaces): a bounded heap, not
                 // every head of the DLQ.
@@ -1668,9 +1671,10 @@ impl RaftFacade {
         let reader = self.reader.clone();
         let tenant = ctx.tenant.clone();
         let only = only.map(str::to_string);
+        let until = ctx.walks_until();
         let now = super::super::wall_micros();
         let answer = tokio::task::spawn_blocking(move || {
-            store.read(|r| match only.as_deref() {
+            store.read_until(until, |r| match only.as_deref() {
                 Some(group) => group_detail(r, &reader, &tenant, group, now),
                 None => group_view(r, &reader, &tenant, now).map(Value::Array),
             })
@@ -1711,8 +1715,11 @@ impl RaftFacade {
         let store = self.store.clone();
         let reader = self.reader.clone();
         let tenant = ctx.tenant.clone();
+        let until = ctx.walks_until();
         let rows = tokio::task::spawn_blocking(move || {
-            store.read(|r| lagging_partitions(r, &reader, &tenant, min, now, limit))
+            store.read_until(until, |r| {
+                lagging_partitions(r, &reader, &tenant, min, now, limit)
+            })
         })
         .await
         .map_err(|e| RsmError::Internal(format!("lag read: {e}")))?
@@ -1860,6 +1867,7 @@ impl RaftFacade {
             .unwrap_or(0usize);
         let store = self.store.clone();
         let traces = self.traces.clone();
+        let until = ctx.walks_until();
         let tenant = ctx.tenant.clone();
         let names = tokio::task::spawn_blocking(move || {
             // name → (traces carrying it, the distinct messages it touched,
@@ -1867,7 +1875,7 @@ impl RaftFacade {
             // environment's index (no body is read).
             let mut stats: std::collections::BTreeMap<String, crate::rsm::traces::NameStat> =
                 std::collections::BTreeMap::new();
-            store.read(|r| {
+            store.read_until(until, |r| {
                 legacy_traces(r, &tenant, None, None, &mut |_k, e| {
                     let msg = crate::rsm::traces::message_hash(e.pid, &e.txn);
                     for n in &e.names {
@@ -1878,7 +1886,7 @@ impl RaftFacade {
                     }
                 })
             })?;
-            traces.read(|t| t.name_stats(&tenant, &mut stats))?;
+            traces.read(|t| t.name_stats(&tenant, &mut stats, &StopAt::new(until)))?;
             let total = stats.len();
             let rows = stats
                 .into_iter()
@@ -1925,7 +1933,7 @@ impl RaftFacade {
             .unwrap_or(0usize);
         // A partition that moved away leaves its traces here, and they are
         // the tenant's by their own key: a number is asked for as it stands.
-        let wanted_pid = match self.resolve_pid(&ctx.tenant, pid).await? {
+        let wanted_pid = match self.resolve_pid(&ctx, pid).await? {
             None => pid.and_then(|id| id.parse().ok()),
             here => here,
         };
@@ -1940,6 +1948,7 @@ impl RaftFacade {
         let txn = txn.map(str::to_string);
         let name = name.map(str::to_string);
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let traces = self.traces.clone();
         // 2.12: the answer is paid from the answers budget (its page limit
         // reserved before the read, fitted after).
@@ -1954,7 +1963,7 @@ impl RaftFacade {
             // gave them (its stable sort over the primary key order). Only the
             // page is kept: every other match is counted from the index.
             let mut legacy: Vec<(i64, Vec<u8>, TraceEvent)> = Vec::new();
-            store.read(|r| {
+            store.read_until(until, |r| {
                 legacy_traces(
                     r,
                     &tenant,
@@ -1973,7 +1982,7 @@ impl RaftFacade {
             // twice, `traces` and `events`). 2.12: a body is read when its
             // event is written, so a page past the limit never had every
             // body of its up to 1,000 events in memory at once.
-            let (total, events, cut) = store.read(|r| {
+            let (total, events, cut) = store.read_until(until, |r| {
                 traces.read(|t| {
                     let mut pager: crate::rsm::traces::Pager<FoundTrace> =
                         crate::rsm::traces::Pager::new(offset, limit);
@@ -1988,7 +1997,7 @@ impl RaftFacade {
                                 }
                             }
                             pager.push(created, tie, FoundTrace::Disk(id));
-                            true
+                            !r.stop().passed()
                         };
                         match (wanted_pid, txn.as_deref(), name.as_deref()) {
                             (Some(p), Some(x), _) => {
@@ -2068,16 +2077,17 @@ impl RaftFacade {
 
     pub(in crate::rsm::facade::real) async fn resolve_pid(
         &self,
-        tenant: &str,
+        ctx: &ReqCtx,
         id: Option<&str>,
     ) -> Result<Option<Pid>, RsmError> {
         let Some(id) = id else { return Ok(None) };
+        let tenant = ctx.tenant.clone();
+        let until = ctx.walks_until();
         if let Ok(p) = id.parse::<u64>() {
             // Dense small integers: only the owner may address one.
             let store = self.store.clone();
-            let tenant = tenant.to_string();
             return tokio::task::spawn_blocking(move || {
-                store.read(|r| {
+                store.read_until(until, |r| {
                     Ok(r.partition(p)?
                         .filter(|row| row.tenant == tenant)
                         .map(|_| p))
@@ -2089,14 +2099,13 @@ impl RaftFacade {
         }
         let uuid = uuid_string_to_bytes(id);
         let store = self.store.clone();
-        let tenant = tenant.to_string();
         // No index maps a partition's uuid to its pid: the rows are scanned,
         // read in place (no copy per row), and at most
         // `UUID_SCAN_MAX_ROWS` of them; past that the id is not found (a
         // 404), and a numeric id always works.
         let Some(uuid) = uuid else { return Ok(None) };
         tokio::task::spawn_blocking(move || {
-            store.read(|r| {
+            store.read_until(until, |r| {
                 let mut found = None;
                 r.scan_raw(
                     Keyspace::Partitions,
@@ -2935,66 +2944,87 @@ fn linked_stamp(q: &QLogReader, qid: u64, pid: u64, offset: u64) -> Option<i64> 
     holds(src.base_offset, src.count, link.offset).then_some(src.created_at_us)
 }
 
+/// Partitions of a queue [`each_cursor_lag`] lists at a time.
+#[cfg(not(test))]
+const LAG_PAGE: usize = 4096;
+/// Small in tests, so that a queue of a few partitions has several pages.
+#[cfg(test)]
+const LAG_PAGE: usize = 4;
+
 /// Every cursor of the tenant (of one group when `only` is set), with its lag
-/// inputs. Queue-mode cursors (`__QUEUE_MODE__`) are included.
-fn cursor_lags<R: Reads + ?Sized>(
+/// inputs, handed to `each` one at a time. Queue-mode cursors
+/// (`__QUEUE_MODE__`) are included.
+///
+/// Never a list of them all: with 50 million partitions a list held 14 GB on
+/// the leader for each read of the dashboard's Overview, and the leader, over
+/// its memory level, threw its cached rows out (2026-12-28).
+fn each_cursor_lag<R: Reads + ?Sized>(
     r: &R,
     reader: &QLogReader,
     tenant: &str,
     only: Option<&str>,
     now: i64,
-) -> crate::rsm::store::Result<Vec<CursorLag>> {
+    each: &mut dyn FnMut(CursorLag),
+) -> crate::rsm::store::Result<()> {
     let mut queues = Vec::new();
     crate::rsm::moving::scan_awake_queues(r, tenant, usize::MAX, &mut |q, _| {
         queues.push(q.to_string());
         true
     })?;
-    let mut out = Vec::new();
+    let mut pids: Vec<Pid> = Vec::with_capacity(LAG_PAGE);
+    let mut cursors = Vec::new();
     for queue in queues {
-        let mut pids = Vec::new();
-        r.scan_queue_partitions(tenant, &queue, None, usize::MAX, &mut |pid| {
-            pids.push(pid);
-            true
-        })?;
-        for pid in pids {
-            let Some(p) = r.partition(pid)? else { continue };
-            let mut cursors = Vec::new();
-            match only {
-                Some(g) => {
-                    if let Some(c) = r.cursor(pid, g)? {
-                        cursors.push((g.to_string(), c));
+        let mut from: Option<Pid> = None;
+        loop {
+            pids.clear();
+            r.scan_queue_partitions(tenant, &queue, from, LAG_PAGE, &mut |pid| {
+                pids.push(pid);
+                true
+            })?;
+            for &pid in &pids {
+                let Some(p) = r.partition(pid)? else { continue };
+                cursors.clear();
+                match only {
+                    Some(g) => {
+                        if let Some(c) = r.cursor(pid, g)? {
+                            cursors.push((g.to_string(), c));
+                        }
+                    }
+                    None => {
+                        r.scan_cursors(pid, usize::MAX, &mut |g, c| {
+                            cursors.push((g.to_string(), c));
+                            true
+                        })?;
                     }
                 }
-                None => {
-                    r.scan_cursors(pid, usize::MAX, &mut |g, c| {
-                        cursors.push((g.to_string(), c));
-                        true
-                    })?;
+                for (group, c) in cursors.drain(..) {
+                    let pending = p.pending_from(c.committed);
+                    let oldest = if pending > 0 {
+                        oldest_unconsumed_us(reader, tenant, pid, &p, c.committed)
+                    } else {
+                        None
+                    };
+                    each(CursorLag {
+                        queue: queue.clone(),
+                        partition: p.partition.clone(),
+                        partition_uuid: p.uuid,
+                        group,
+                        worker: c.worker.clone(),
+                        committed: c.committed,
+                        total_consumed: c.total_consumed,
+                        pending,
+                        lease_live: rows::lease_live(&c, now),
+                        oldest_unconsumed_us: oldest,
+                    });
                 }
             }
-            for (group, c) in cursors {
-                let pending = p.pending_from(c.committed);
-                let oldest = if pending > 0 {
-                    oldest_unconsumed_us(reader, tenant, pid, &p, c.committed)
-                } else {
-                    None
-                };
-                out.push(CursorLag {
-                    queue: queue.clone(),
-                    partition: p.partition.clone(),
-                    partition_uuid: p.uuid,
-                    group,
-                    worker: c.worker.clone(),
-                    committed: c.committed,
-                    total_consumed: c.total_consumed,
-                    pending,
-                    lease_live: rows::lease_live(&c, now),
-                    oldest_unconsumed_us: oldest,
-                });
+            match pids.last() {
+                Some(last) if pids.len() == LAG_PAGE && *last < Pid::MAX => from = Some(last + 1),
+                _ => break,
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// [`GroupLag`] for every group on every queue of every tenant, walking at
@@ -3227,7 +3257,9 @@ fn group_detail<R: Reads + ?Sized>(
     group: &str,
     now: i64,
 ) -> crate::rsm::store::Result<Value> {
-    let lags = cursor_lags(r, reader, tenant, Some(group), now)?;
+    // The answer names every partition of the group: here a list is the answer.
+    let mut lags = Vec::new();
+    each_cursor_lag(r, reader, tenant, Some(group), now, &mut |l| lags.push(l))?;
     let mut by_queue: std::collections::BTreeMap<String, Vec<&CursorLag>> =
         std::collections::BTreeMap::new();
     for l in &lags {
@@ -3306,16 +3338,26 @@ fn lagging_partitions<R: Reads + ?Sized>(
     now: i64,
     limit: usize,
 ) -> crate::rsm::store::Result<Vec<Value>> {
-    let mut lagging: Vec<(i64, CursorLag)> = cursor_lags(r, reader, tenant, None, now)?
-        .into_iter()
-        .filter_map(|l| {
-            let lag = l.lag_seconds(now)?;
-            (lag > min_lag_seconds && l.oldest_unconsumed_us.is_some()).then_some((lag, l))
-        })
-        .collect();
-    // Sorted and cut on the small rows, before any JSON is built.
-    lagging.sort_by(|a, b| b.0.cmp(&a.0));
-    lagging.truncate(limit);
+    // At most twice `limit` rows are held: cut to the most lagging `limit`
+    // whenever they are that many (the sort is stable, so equal lags keep the
+    // walk's order, as one sort of them all would leave them).
+    let cut = |rows: &mut Vec<(i64, CursorLag)>| {
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        rows.truncate(limit);
+    };
+    let mut lagging: Vec<(i64, CursorLag)> = Vec::new();
+    each_cursor_lag(r, reader, tenant, None, now, &mut |l| {
+        let Some(lag) = l.lag_seconds(now) else {
+            return;
+        };
+        if lag > min_lag_seconds {
+            lagging.push((lag, l));
+            if lagging.len() >= limit.saturating_mul(2) {
+                cut(&mut lagging);
+            }
+        }
+    })?;
+    cut(&mut lagging);
     let lagging: Vec<CursorLag> = lagging.into_iter().map(|(_, l)| l).collect();
     let kafka =
         kafka_groups::kafka_groups(r, tenant, lagging.iter().map(|l| l.group.as_str()), now)?;
@@ -3438,18 +3480,17 @@ fn group_view<R: Reads + ?Sized>(
     }
     let mut groups: std::collections::BTreeMap<(String, String), Agg> =
         std::collections::BTreeMap::new();
-    for l in cursor_lags(r, reader, tenant, None, now)? {
-        let a = groups
-            .entry((l.group.clone(), l.queue.clone()))
-            .or_default();
+    each_cursor_lag(r, reader, tenant, None, now, &mut |l| {
+        let lag = l.lag_seconds(now).unwrap_or(0);
+        let a = groups.entry((l.group, l.queue)).or_default();
         a.members += 1;
         if l.pending > 0 {
             a.with_lag += 1;
         }
         a.total_lag += l.pending;
-        a.max_time_lag = a.max_time_lag.max(l.lag_seconds(now).unwrap_or(0));
+        a.max_time_lag = a.max_time_lag.max(lag);
         a.max_consumed = a.max_consumed.max(l.total_consumed);
-    }
+    })?;
     let kafka = kafka_groups::kafka_groups(r, tenant, groups.keys().map(|(g, _)| g.as_str()), now)?;
     let mut out = Vec::with_capacity(groups.len());
     for ((group, queue), a) in groups {

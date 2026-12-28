@@ -1134,7 +1134,7 @@ pub async fn cors_mw(State(w): State<Arc<WebRules>>, req: Request, next: Next) -
         set_allow_origin(h, &origin, exact);
         h.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("retry-after"),
+            HeaderValue::from_static("retry-after, x-queen-incomplete"),
         );
     }
     resp

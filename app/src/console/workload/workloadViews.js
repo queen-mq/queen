@@ -348,7 +348,8 @@ function some(names, max = 4) {
  * purges it), polls that mostly find nothing, and groups where nothing
  * happened at all. A note that fits several rows is one line.
  * Without the consumer groups the rules that need them stay off (`hasGroups`):
- * a queue with no group looks just like one whose groups did not load.
+ * a queue with no group looks just like one whose groups did not load. So does
+ * one whose groups may be missing from their list (`readersUnknown`).
  *
  * @returns {{ needs: Array<object>, notes: Array<object> }} needs worst first;
  *   each { key, tone, badge, text, evidence, row, kind, dlq? }
@@ -409,7 +410,7 @@ export function findingsOf(rows, keys, { listBy = 'namespace', hasGroups = true,
       })
     }
     if (w.popEmpty >= 1000 && r.fill !== null && r.fill < 0.05) empty.push(r)
-    if (hasGroups && n.queuesTouched === 0 && r.groupsN === 0) idle.push(r)
+    if (hasGroups && n.queuesTouched === 0 && r.groupsN === 0 && !r.readersUnknown) idle.push(r)
   }
   if (empty.length) {
     const sum = (k) => empty.reduce((a, r) => a + (num(r.window?.[k]) || 0), 0)
@@ -483,7 +484,9 @@ export function tableRows(rows, keys, { listBy = 'namespace', hasGroups = true, 
     let oldest
     if (!hasGroups) oldest = { text: '–', dim: true, title: 'The consumer groups did not load' }
     else if (r.oldest !== null) oldest = { text: r.oldest > 0 ? span(r.oldest) : '0 s', dim: !(r.oldest > 0), tone: toneOf(r.lagSev), title: `${r.groupsLagging} of ${plural(r.groupsN, 'group')} behind${r.groupsInactive ? `; ${r.groupsInactive} not running` : ''}` }
+    else if (r.groupsUnknown) oldest = { text: 'not known', dim: true, title: 'The part of the cluster that knows whether anyone runs its groups did not answer' }
     else if (r.groupsN) oldest = { text: 'not running', dim: true, title: 'Every group of it is a Kafka group nobody runs: their lag is nobody’s alarm' }
+    else if (r.readersUnknown) oldest = { text: '–', dim: true, title: 'Its groups may be in the part of the cluster that is missing here' }
     else oldest = { text: 'no group', dim: true, title: 'No consumer group reads it' }
     const created = num(w.partitionsCreated)
     const deleted = num(w.partitionsDeleted)
@@ -607,10 +610,12 @@ export function groupsModel(groups, linesFor, keys = null) {
   let behind = 0
   let stopped = 0
   let idle = 0
+  let unknown = 0
   const rows = list.map((g) => {
     const st = groupState(g, linesFor)
     const sev = groupAttention(g, linesFor)
     if (st === 'inactive') idle++
+    else if (st === 'unknown') unknown++
     else if (g.state === 'Dead') stopped++
     else if (g.state === 'Lagging' || sev === 'bad' || sev === 'warn') behind++
     const cursors = num(g.partitionCursors ?? g.members)
@@ -620,7 +625,7 @@ export function groupsModel(groups, linesFor, keys = null) {
       mono: g.name !== '__QUEUE_MODE__',
       kafka: g.kind === 'kafka',
       mark: sev === 'mute' ? '' : toneOf(sev),
-      state: st === 'inactive' ? 'not running' : st === 'empty' ? 'no live member' : (STATE_WORDS[g.state] || String(g.state || '–').toLowerCase()),
+      state: st === 'inactive' ? 'not running' : st === 'empty' ? 'no live member' : st === 'unknown' ? 'not known' : (STATE_WORDS[g.state] || String(g.state || '–').toLowerCase()),
       presence: groupPresence(g, linesFor),
       oldest: num(g.maxTimeLag) ? span(g.maxTimeLag) : '0 s',
       waiting: fmt(g.totalLag || 0),
@@ -634,6 +639,7 @@ export function groupsModel(groups, linesFor, keys = null) {
   if (behind) bits.push(`${behind} behind`)
   if (stopped) bits.push(`${stopped} stopped`)
   if (idle) bits.push(`${idle} not running`)
+  if (unknown) bits.push(`${unknown} not known`)
   const n = rows.length
   const summary = !n ? '' : bits.length ? `${plural(n, 'group')}: ${bits.join(', ')}.` : n === 1 ? 'One group, keeping up.' : `${plural(n, 'group')}, all keeping up.`
   return { summary, rows, keys: order }

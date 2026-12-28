@@ -15,7 +15,6 @@
 // whole screen: a section for each namespace or task, with its queues).
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { partialText } from '@/composables/usePartial'
 import { clock, stamp, useWindow } from '@/console/useWindow'
 import { FALLBACK_TITLE, useWorkloadPage } from '@/console/useWorkloadPage'
 import { COMPARE, MEASURES, TABS, emptyName, measureOf, parts, readCall, rootName, rowName, scopeOf } from '@/console/workload/workloadViews'
@@ -209,7 +208,7 @@ const notes = computed(() => w.deeper.value.notes)
 // ---- what is missing from the numbers, else the order of the rows ----
 const says = computed(() => {
   if (w.error.value) return { needs: true, text: `The last read failed: ${w.errorText.value} These are the numbers of ${clock(w.readAt.value)}.` }
-  if (w.partial.value.length) return { needs: true, text: partialText(w.partial.value) }
+  if (w.partial.value) return { needs: true, text: w.partial.value }
   if (!w.hasGroups.value && w.groupsError.value && tab.value !== 'activity') return { needs: true, text: 'The consumer groups could not be read: nothing says who is behind.' }
   if (w.prevError.value) return { text: `${cap(w.compareLabel.value)} could not be read: ${w.prevError.value}` }
   const r = w.recorded.value

@@ -38,6 +38,12 @@
 // reads, where a queue-mode cursor that has never consumed is no reader
 // (`deadOnly`).
 //
+// While a part of the cluster does not answer, the list of groups lacks its
+// groups. A queue that no known group reads then is marked `readersUnknown`
+// (usePartial withReadersUnknown) and raises no "no reader"; and a group whose
+// `kind` is null, since nobody could say whether Kafka clients read as it, is
+// not judged by its lag: it may be one that nobody runs.
+//
 // `linesFor` is the settings store's lookup, queue name → the lines in force
 // for that queue (and its flags). Without one every queue is judged by the
 // tenant's lines.
@@ -66,8 +72,9 @@ const num = (v) => {
 // which passes the index here.
 const linesOf = (linesFor, queue) => (typeof linesFor === 'function' ? linesFor(queue) : undefined)
 
-/** A consumer group's verdict: 'bad' | 'warn' | 'ok' | 'mute' (Dead, or an inactive Kafka group). */
+/** A consumer group's verdict: 'bad' | 'warn' | 'ok' | 'mute' (Dead, an inactive Kafka group, or one of an unknown kind). */
 export function groupAttention(g, linesFor) {
+  if (g?.kind === null) return 'mute'
   const lines = linesOf(linesFor, g?.queueName)
   if (groupActivity(g, lines) === 'inactive') return 'mute'
   return consumerGroupSeverity({ state: g?.state, maxTimeLag: g?.maxTimeLag }, lines)
@@ -77,11 +84,13 @@ export function groupAttention(g, linesFor) {
  * What a group's row says, one step finer than its verdict: groupAttention's,
  * except a Kafka group with no live member — 'inactive' past the grace, and
  * 'empty' inside it while its lag is fine (its consumers stopped five minutes
- * ago: that is not "Stable"). Behind is behind, members or not.
+ * ago: that is not "Stable"). Behind is behind, members or not. 'unknown' when
+ * nobody could say what kind of group it is.
  *
- * @returns {'bad'|'warn'|'ok'|'mute'|'inactive'|'empty'}
+ * @returns {'bad'|'warn'|'ok'|'mute'|'inactive'|'empty'|'unknown'}
  */
 export function groupState(g, linesFor) {
+  if (g?.kind === null) return 'unknown'
   const activity = groupActivity(g, linesOf(linesFor, g?.queueName))
   if (activity === 'inactive') return 'inactive'
   const sev = groupAttention(g, linesFor)
@@ -171,10 +180,10 @@ export function queueAttention(queues = [], groups = [], linesFor, ops = null) {
       // A feed stream that runs may read those partitions: the broker cannot tell.
       const unread = num(q.messages?.unread) || 0
       const feedRuns = (Array.isArray(q.feedReaders) ? q.feedReaders : []).some((r) => !FEED_DOWN.has(r?.status))
-      if (unread > 0 && !feedRuns && q.kafkaTopic !== true && !linesOf(linesFor, q.name)?.noReaderOk) {
+      if (unread > 0 && !feedRuns && q.kafkaTopic !== true && !q.readersUnknown && !linesOf(linesFor, q.name)?.noReaderOk) {
         out.push({ name: q.name, sev: 'warn', reason: 'noReader', lag, pending: unread, unread, deadOnly: false, ops: hour })
       }
-    } else if (pending > 0 && live.length === 0 && !named && q.kafkaTopic !== true
+    } else if (pending > 0 && live.length === 0 && !named && q.kafkaTopic !== true && !q.readersUnknown
       && !linesOf(linesFor, q.name)?.noReaderOk) {
       // A feed stream reads without a consumer group (queuesStore `feedReaders`):
       // the queue has a reader while one of its streams runs, or was stopped on

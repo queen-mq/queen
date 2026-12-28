@@ -16,9 +16,11 @@
 # Every `#[allow]` inside that scope is boot-only or node-local and carries the
 # reason at the allow: `ApplyConfig::from_env` (read once at boot, never from
 # the apply loop), `SystemClock::now` (the store-commit and durable-point
-# cadence, which decides WHEN bytes move and never WHAT they are) and the two
+# cadence, which decides WHEN bytes move and never WHAT they are), the two
 # checkpoint settings of `rsm/store/heed_store.rs` (read once; how a checkpoint
-# is written, never what a row holds).
+# is written, never what a row holds) and `StopAt::passed` of
+# `rsm/store/until.rs` (when a request's own list ends; apply never reads
+# through it).
 disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "I2: apply has no clock; the planner stamps time (D5) and the entry carries it" },
     { path = "std::time::Instant::now", reason = "I2: apply has no clock; the cadence clock is injected through rsm::apply::Clock" },

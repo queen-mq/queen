@@ -493,10 +493,13 @@ impl QueenApi for LocalQueen {
             // `stats=lanes`: names from one walk of the queue index, not the
             // dashboard's statistics (a pass over every partition and KV row
             // of the tenant), since every node re-lists while it runs.
+            // `partial=true`: a sub-cluster that does not answer keeps the
+            // queues of no other one from their start, and the sink stops no
+            // queue because a list lacks it.
             let req = ApiReq {
                 method: "GET".to_string(),
                 path: "/api/v1/resources/queues".to_string(),
-                query: Some("stats=lanes".to_string()),
+                query: Some("stats=lanes&partial=true".to_string()),
                 body: Vec::new(),
             };
             match rsm.api(ctx, req).await {

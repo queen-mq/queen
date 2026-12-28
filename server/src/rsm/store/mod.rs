@@ -135,7 +135,8 @@
 //!   caller's deadline therefore lives one level up — the blocking task, the
 //!   request — and a stalled DISK shows up there as a slow apply, which
 //!   §11.8's gate and the readiness check of §14.1 are what turn into a
-//!   refusal. WP-1.4 owns that end.
+//!   refusal. WP-1.4 owns that end. A long walk can end between two rows, at a
+//!   moment the request brings: [`Store::read_until`].
 
 // I2, enforced rather than reviewed: `clippy.toml` lists the clock,
 // environment and randomness calls this side of the line may not make,
@@ -165,6 +166,7 @@ pub mod rows;
 mod shard_tests;
 pub(crate) mod sigbus;
 pub mod typed;
+mod until;
 pub mod watch;
 
 pub use heed_store::HeedStore;
@@ -178,6 +180,7 @@ pub use heed_store::ShardWrite;
 // the pair's other half and must not be dropped in the meantime.
 #[allow(unused_imports)]
 pub use typed::{TypedReads, TypedWrites};
+pub use until::{StopAt, Until};
 
 /// The store this build uses. D9 ratified ONE engine for every deployment
 /// shape, so this alias is the only place a second one would appear.
@@ -593,6 +596,9 @@ pub enum StoreError {
     /// the same. It is the engine's end of life, so it is FATAL rather than
     /// "anything else LMDB answered".
     EnvDead { detail: String },
+    /// The read had until a moment, and it passed ([`Until`]). What was read by
+    /// then is not the whole, so none of it is an answer.
+    OutOfTime,
     /// Anything else LMDB answered.
     Mdb(String),
     /// The data directory, the lock file, the map size rule.
@@ -605,7 +611,10 @@ impl StoreError {
     pub fn retryable(&self) -> bool {
         matches!(
             self,
-            StoreError::ReadersFull { .. } | StoreError::NestedRead | StoreError::WriterBusy
+            StoreError::ReadersFull { .. }
+                | StoreError::NestedRead
+                | StoreError::WriterBusy
+                | StoreError::OutOfTime
         )
     }
 
@@ -673,6 +682,9 @@ impl std::fmt::Display for StoreError {
                 "store: a write transaction is already open (I1: the apply thread is the \
                  only writer); refused rather than queued behind it (retryable)",
             ),
+            StoreError::OutOfTime => {
+                f.write_str("store: the read did not end in the time it had (retryable)")
+            }
             StoreError::MapFull {
                 used_bytes,
                 map_bytes,
@@ -1374,6 +1386,20 @@ pub trait Store: Send + Sync {
     /// and ends inside this call; the handle cannot escape it, and a nested
     /// call on the same thread is [`StoreError::NestedRead`].
     fn read<R>(&self, f: impl FnOnce(&Self::Read<'_>) -> Result<R>) -> Result<R>;
+
+    /// [`Store::read`] for a walk that ends at `until` (`None`: at its own
+    /// end), then with [`StoreError::OutOfTime`].
+    fn read_until<R>(
+        &self,
+        until: Option<std::time::Instant>,
+        f: impl FnOnce(&Until<'_, Self::Read<'_>>) -> Result<R>,
+    ) -> Result<R> {
+        self.read(|r| {
+            let r = Until::new(r, until);
+            let out = f(&r)?;
+            r.end(out)
+        })
+    }
 
     /// Open the write transaction. There is ONE writer — the apply thread
     /// (I1) — and this call enforces it: while a handle is out, a second

@@ -448,6 +448,17 @@ fn clip(s: &str, max: usize) -> &str {
     }
 }
 
+/// The queue list, and what it lacks.
+#[derive(Debug, Deserialize)]
+pub struct QueueList {
+    #[serde(default)]
+    pub queues: Vec<QueueRow>,
+    /// A sub-cluster did not answer, or a namespace is on its way to another
+    /// one: those queues are not here.
+    #[serde(default)]
+    pub incomplete: bool,
+}
+
 /// One queue of the queue list.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct QueueRow {
@@ -705,22 +716,17 @@ impl Queen {
             .map(|_| ())
     }
 
-    /// Every queue of the caller's tenant.
-    pub async fn queues(&self, bearer: Option<&str>) -> Result<Vec<QueueRow>, CallError> {
-        #[derive(Deserialize)]
-        struct Body {
-            #[serde(default)]
-            queues: Vec<QueueRow>,
-        }
-        let b: Body = self
-            .call_typed(
-                "GET",
-                "/api/v1/resources/queues?stats=lanes".into(),
-                bearer,
-                None,
-            )
-            .await?;
-        Ok(b.queues)
+    /// Every queue of the caller's tenant. `partial=true`: without it, the
+    /// broker refuses the whole list while one sub-cluster does not answer, and
+    /// the topics of the others would be gone with it.
+    pub async fn queues(&self, bearer: Option<&str>) -> Result<QueueList, CallError> {
+        self.call_typed(
+            "GET",
+            "/api/v1/resources/queues?stats=lanes&partial=true".into(),
+            bearer,
+            None,
+        )
+        .await
     }
 
     /// Create a queue for a Kafka topic: Queen's own defaults, but the

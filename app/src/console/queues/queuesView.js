@@ -122,7 +122,7 @@ export function queueRows({ queues = [], groups = null, ops = null, series = nul
       named: all.filter((g) => g.name !== QUEUE_MODE).length,
       groupNames: all.filter((g) => g.name !== QUEUE_MODE).map((g) => g.name),
       queueMode: all.some((g) => g.name === QUEUE_MODE),
-      groupsKnown: groups != null,
+      groupsKnown: groups != null && !q.readersUnknown,
       lag: lag && lag > 0 ? lag : null,
       inHour: hour ? num(hour.pushMessages) ?? 0 : null,
       ackHour: hour ? num(hour.ackSuccess) ?? 0 : null,

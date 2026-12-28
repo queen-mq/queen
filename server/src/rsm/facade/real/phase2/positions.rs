@@ -70,10 +70,11 @@ impl RaftFacade {
         self.linearizable(&ctx).await?;
         self.serves_now(&ctx, asked.iter().flatten().map(|(q, _)| q.as_str()))?;
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let tenant = ctx.tenant.clone();
         let group_r = group.clone();
         let entries = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
+            store.read_until(until, |r| {
                 let mut out: Vec<Value> = Vec::new();
                 let position = |pid: u64| -> crate::rsm::store::Result<Option<(i64, String)>> {
                     Ok(r.cursor(pid, &group_r)?

@@ -207,6 +207,7 @@ export function groupRows({ groups = null, queues = [], ops = null, series = nul
 /**
  * What a row's state cell says, as a kind the view words:
  *   failing   its queue's acks fail (tone)
+ *   unknown   nobody could say whether Kafka clients read as it: not judged
  *   never     a native group that has never consumed (the broker's Dead)
  *   off       a Kafka group gone past its grace: not running
  *   empty     a Kafka group with no live member, inside the grace, lag fine
@@ -219,6 +220,7 @@ export function groupRows({ groups = null, queues = [], ops = null, series = nul
 export function statusOf(row) {
   if (!row) return { kind: 'steady', tone: '' }
   if (row.need?.reason === 'acks') return { kind: 'failing', tone: row.tone }
+  if (row.state === 'unknown') return { kind: 'unknown', tone: '' }
   if (row.state === 'mute') return { kind: 'never', tone: '' }
   if (row.state === 'inactive') return { kind: 'off', tone: '' }
   if (row.state === 'empty') return { kind: 'empty', tone: '' }
@@ -238,7 +240,7 @@ export function statusOf(row) {
 // dash says nothing waits, as on the Queues list; words are for what is worth
 // a look. Shared by the Consumer groups view and a queue's Groups tab.
 export const STATE_WORDS = Object.freeze({
-  failing: 'Failing', never: 'Never consumed', off: 'Not running', empty: 'No members',
+  failing: 'Failing', unknown: 'Not known', never: 'Never consumed', off: 'Not running', empty: 'No members',
   caught: '', clearing: 'Catching up', growing: 'Not draining', steady: '', behind: 'Behind',
 })
 export const stateWords = (st) => STATE_WORDS[st?.kind] || ''
@@ -261,6 +263,7 @@ export function stateTitle(r, st) {
     const away = r.presence?.away
     return away != null ? `Last seen ${span(away)} ago.` : 'No member data to date it by.'
   }
+  if (st.kind === 'unknown') return 'The part of the cluster that knows whether anyone runs this group did not answer, so how far behind it is says nothing.'
   if (st.kind === 'never') return 'It has a cursor here, but it has never consumed.'
   const from = r.trend?.from
   const how = clearsIn(st)

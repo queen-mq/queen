@@ -81,6 +81,7 @@ async function acted({ call }) {
           <QSkelRows :rows="isStacked ? 2 : 5" line="qg" :cols="['56%', 70, { r: 30 }, { r: 50 }, { r: 50, cls: 'c-more' }, { w: 90, cls: 'c-more' }]" call="GET /api/v1/consumer-groups" />
         </template>
       </div>
+      <QState v-else-if="!rows.length && q.readersUnknown.value" title="No group of this queue is known">Its groups may be in the part of the cluster that is missing here.</QState>
       <QState v-else-if="!rows.length" :title="q.feedOnly.value ? 'No consumer group reads this queue' : 'No consumer group has read this queue yet'">
         <template v-if="q.feedOnly.value">Feed streams read it, without a group. They are under Streams.</template>
         <template v-else>A group appears with the first read that names it. A read that names none shows as queue mode.</template>

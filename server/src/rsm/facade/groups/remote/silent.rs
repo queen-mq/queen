@@ -281,6 +281,7 @@ fn not_here() -> Answer {
     Answer::Api {
         status: 404,
         body: "{}".into(),
+        lives: None,
     }
 }
 

@@ -22,7 +22,8 @@
 //! timer's change are judged where they are planned (`planner/moving.rs`,
 //! `guard_owner`; `planner/catalog.rs`), a pop by the consumption engine
 //! (`Engine::owner_guard`). A list joined from every group refuses nothing:
-//! each group leaves out what sleeps in it ([`crate::rsm::moving::Asleep`]).
+//! each group leaves out what sleeps in it ([`crate::rsm::moving::Asleep`]), and
+//! says what it has ([`crate::rsm::lives`]).
 //!
 //! Until 2026-12-22 only the Kafka facade's fetch asked. Every other read
 //! through a node with an old catalog was answered from the kept copy, whole,
@@ -134,7 +135,7 @@ impl RaftFacade {
         id: &str,
     ) -> Result<Option<Pid>, RsmError> {
         self.up_to_date(ctx).await?;
-        let pid = self.resolve_pid(&ctx.tenant, Some(id)).await?;
+        let pid = self.resolve_pid(ctx, Some(id)).await?;
         if let Some(pid) = pid {
             self.unless_elsewhere(|r| match r.partition(pid)? {
                 Some(p) => self.queue_elsewhere(r, ctx, &p.queue),

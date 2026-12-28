@@ -132,7 +132,8 @@ fn a_recorded_trace_is_read_back_by_message_by_name_and_in_the_name_list() {
     // The listing: a repeated name counts twice in `traces`, as the legacy
     // listing did; messages are distinct (pid?, txn).
     let mut stats = BTreeMap::new();
-    t.read(|r| r.name_stats("acme", &mut stats)).unwrap();
+    t.read(|r| r.name_stats("acme", &mut stats, &StopAt::new(None)))
+        .unwrap();
     assert_eq!(
         stats.keys().cloned().collect::<Vec<_>>(),
         vec!["checkout", "pay"]

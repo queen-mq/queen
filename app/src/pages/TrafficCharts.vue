@@ -14,7 +14,7 @@ import QIcon from '@/ui/QIcon.vue'
 import QRing from '@/ui/QRing.vue'
 import QSkel from '@/ui/QSkel.vue'
 import QState from '@/ui/QState.vue'
-import { partialText, withoutText } from '@/composables/usePartial'
+import { lackingText, lackingWords } from '@/composables/usePartial'
 import { plainValue } from '@/ui/chartMath'
 import { plural, wait, whole } from '@/ui/numbers'
 import { rate } from '@/console/words'
@@ -62,6 +62,7 @@ const inUnit = (v) => wait(v * unit.value.ms)
 // The least its scale reaches: a few messages on their way through are no
 // peak. Every queue together has more of them than one.
 const leastWaiting = computed(() => (props.queues == null ? 4 : 100))
+const lacking = computed(() => lackingWords(props.charts.missing, props.charts.lacks))
 const zoom = (a, b) => emit('zoom', a, b)
 </script>
 
@@ -73,8 +74,8 @@ const zoom = (a, b) => emit('zoom', a, b)
         <RouterLink v-if="trafficTo" class="tlink" :to="trafficTo" title="Traffic by namespace, in Workload">Traffic<QIcon name="right" sm /></RouterLink>
         <template v-else>Traffic</template>
       </h2>
-      <span v-if="charts.missing.length || full" class="grow" />
-      <span v-if="charts.missing.length" class="meta ell" :title="partialText(charts.missing)"><QRing class="mark" />{{ withoutText(charts.missing) }}</span>
+      <span v-if="lacking || full" class="grow" />
+      <span v-if="lacking" class="meta ell" :title="lackingText(charts.missing, charts.lacks)"><QRing class="mark" />{{ lacking }}</span>
       <button v-if="full" class="iconbtn tc-whole" type="button" title="Every namespace’s traffic, and every queue’s, on the whole screen" aria-label="Every namespace’s traffic, and every queue’s, on the whole screen" @click="emit('full', 'traffic')"><QIcon name="wide" /></button>
     </div>
     <p v-if="error && bare" class="tc-err">The history could not be read</p>
@@ -90,7 +91,7 @@ const zoom = (a, b) => emit('zoom', a, b)
       </div>
       <QChart
         :series="traffic" :from="win.from" :to="win.to" :live="win.live" :loading="loading" :format="rate" :axis="plainValue" :label="`Messages in${failing ? ', acked, and acks that failed,' : ' and acked'} a second, ${win.long}`"
-        :empty="`Nothing came in or was acked ${during}`" @zoom="zoom"
+        :empty="`${lacking ? 'No traffic is known' : 'Nothing came in or was acked'} ${during}`" @zoom="zoom"
       />
     </div>
   </component>
@@ -134,7 +135,7 @@ const zoom = (a, b) => emit('zoom', a, b)
         :series="delay" :from="win.from" :to="win.to" :live="win.live" :loading="loading" :format="inUnit" :axis="banded ? delayAxis : plainValue"
         :band="banded ? { points: charts.waiting, label: 'waiting', format: whole, axis: whole, min: leastWaiting } : null"
         :label="`${slow ? 'The slowest read, and the average' : 'Average'} time from push to read${banded ? ', with the messages waiting as bars under it' : ''}, ${win.long}`"
-        :empty="`Nothing was read ${during}`" @zoom="zoom"
+        :empty="`${lacking ? 'No read is known' : 'Nothing was read'} ${during}`" @zoom="zoom"
       />
     </div>
   </section>

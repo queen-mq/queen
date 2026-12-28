@@ -52,7 +52,7 @@ use serde_json::{json, Map, Value};
 
 use crate::namespaces::{self, PlacementRow, QueueRow, WrongGroup, CATALOG_KV_NS, CROSS_NAMESPACE};
 use crate::rsm::facade::{
-    ApiOut, ApiReq, ChangedAsk, KvCaps, KvFailure, KvListReq, KvOut, KvReq, KvUsage,
+    ApiOut, ApiReq, ChangedAsk, Deadline, KvCaps, KvFailure, KvListReq, KvOut, KvReq, KvUsage,
     PartitionsChanged, PushOut, PushReq, RecordFetch, RecordPush, RecordPushed, RecordsFetched,
     RecordsHeld, RenewOut, RenewReq, ReqCtx, Rsm, RsmError, TimerReadOut, TimersAllReq, TimersOut,
     TimersReq, TxnOut, TxnReq,
@@ -2132,6 +2132,78 @@ fn is_ok(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
+/// `QUEEN_LIST_READ_TIMEOUT_MS` (default 20,000): the time a read of every
+/// sub-cluster has, all of it. The console waits 30 s for an answer.
+pub(crate) fn list_read_timeout() -> Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(
+        *MS.get_or_init(|| crate::config::env_positive("QUEEN_LIST_READ_TIMEOUT_MS", 20_000)),
+    )
+}
+
+/// Whether `req` is a read that every sub-cluster has a part of.
+pub(crate) fn is_list_read(req: &ApiReq) -> bool {
+    let streams = req.method == "GET" && req.path.trim_matches('/') == "streams/v1/queries";
+    streams || matches!(target_of(req), Target::Read)
+}
+
+/// A sub-cluster's word that it does not have what was asked for, which is an
+/// answer as good as any. Not that of a node of a release without the route.
+fn has_not(out: &ApiOut) -> bool {
+    out.status == 404
+        && serde_json::from_str::<Value>(&out.body).map_or(true, |v| v["code"] != "no_such_route")
+}
+
+/// Whether a sub-cluster said what it has, or that it has nothing.
+fn is_answer(a: &Result<ApiOut, RsmError>) -> bool {
+    a.as_ref()
+        .is_ok_and(|out| is_ok(out.status) || has_not(out))
+}
+
+/// How long a list waits, each time, before it asks again for the parts that do
+/// not fit together. The new sub-cluster takes a namespace a few milliseconds
+/// after the old one gave it away, unless it has no leader or its node is behind.
+const HANDOVER_WAITS: [Duration; 3] = [
+    Duration::from_millis(20),
+    Duration::from_millis(80),
+    Duration::from_millis(300),
+];
+
+/// The sub-clusters whose answers do not fit together.
+fn unsettled_in(answers: &[(usize, Result<ApiOut, RsmError>)]) -> crate::rsm::lives::Unsettled {
+    let mut parts = Vec::with_capacity(answers.len());
+    for (g, a) in answers.iter().filter(|(_, a)| is_answer(a)) {
+        parts.push((*g, a.as_ref().ok().and_then(|out| out.lives.as_deref())));
+    }
+    crate::rsm::lives::unsettled(&parts)
+}
+
+/// A read that programs act on: to them a queue or a position that is not in
+/// the answer is one that is gone. So it is answered whole, or not at all.
+/// `partial=true` asks for the queues of the sub-clusters that answered.
+fn is_whole_or_nothing(req: &ApiReq) -> bool {
+    let of_query = |key| query_value(req.query.as_deref(), key);
+    match (req.method.as_str(), req.path.trim_matches('/')) {
+        ("GET", "api/v1/resources/queues") => {
+            matches!(of_query("stats").as_deref(), Some("cached" | "lanes"))
+                && of_query("partial").as_deref() != Some("true")
+        }
+        // Every position the group has, not those of the entries it names.
+        ("POST", "api/v1/consumer-groups/positions") => {
+            serde_json::from_slice::<Value>(&req.body).map_or(true, |v| v["entries"].is_null())
+        }
+        _ => false,
+    }
+}
+
+/// An answer keyed by the names of the tenant's queues (`GET
+/// /api/v1/consumer-groups/<group>`): a field of ours in it would be read as a
+/// queue of that name.
+fn is_keyed_by_name(req: &ApiReq) -> bool {
+    let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    matches!(segs.as_slice(), ["api", "v1", "consumer-groups", g] if *g != "lagging" && *g != "positions")
+}
+
 /// How long the routing call waits for one group's membership.
 const ROUTE_GROUP_WAIT: Duration = Duration::from_secs(2);
 
@@ -2226,8 +2298,8 @@ impl GroupRouter {
                 let first = self.default_group(&tenant);
                 self.api_where_found(ctx, req, first).await
             }
-            Target::Read => self.api_everywhere(ctx, req, false).await,
-            Target::Write => self.api_everywhere(ctx, req, true).await,
+            Target::Read => self.read_everywhere(ctx, req).await,
+            Target::Write => self.api_everywhere(ctx, req).await,
             Target::Subscription => self.api_subscription(ctx, req).await,
             Target::Default => self.serve(&tenant).api(ctx, req).await,
         }
@@ -2453,7 +2525,7 @@ impl GroupRouter {
         let queue = body.get("where").and(body.get("queue"));
         let Some(queue) = queue.and_then(Value::as_str) else {
             // No `where`, or a body that every group refuses.
-            return self.api_everywhere(ctx, req, true).await;
+            return self.api_everywhere(ctx, req).await;
         };
         let Some(start) = body.get("subscriptionTimestamp") else {
             return self.api_of_queue(ctx, req, queue).await;
@@ -2479,7 +2551,7 @@ impl GroupRouter {
             body: start.into_bytes(),
             ..req
         };
-        self.api_everywhere(next_ctx(&ctx), start, true).await
+        self.api_everywhere(next_ctx(&ctx), start).await
     }
 
     /// `POST /api/v1/ephemeral/configure`: to the sub-cluster of the namespace
@@ -2739,15 +2811,14 @@ impl GroupRouter {
         }
     }
 
-    /// A route asked of every group, the answers joined: `200` when one
-    /// group answered with success, its body merged with every other
-    /// successful one ([`merge_json`]). `write`: every group must succeed,
-    /// and the first other status is the answer's.
+    /// A change asked of every group: `200` when all of them succeeded, their
+    /// answers joined. Otherwise the first group that did not succeed answers
+    /// for the whole: a write repeated after it carries on (each part is
+    /// idempotent).
     pub(super) async fn api_everywhere(
         &self,
         ctx: ReqCtx,
         req: ApiReq,
-        write: bool,
     ) -> Result<ApiOut, RsmError> {
         let order = self.group_order(&ctx.tenant);
         let answers = futures_util::future::join_all(order.iter().map(|&g| {
@@ -2755,67 +2826,154 @@ impl GroupRouter {
             async move { h.api(c, r).await }
         }))
         .await;
-        let mut status: Option<u16> = None;
-        let mut failed: Option<u16> = None;
-        let mut merged: Option<Value> = None;
-        let mut first_error: Option<RsmError> = None;
-        let mut raw_first: Option<ApiOut> = None;
+        let mut outs = Vec::with_capacity(answers.len());
         for a in answers {
+            outs.push(a?);
+        }
+        if let Some(i) = outs.iter().position(|out| !is_ok(out.status)) {
+            return Ok(outs.swap_remove(i));
+        }
+        let status = outs.first().map_or(200, |out| out.status);
+        let v = super::series::merge_answers(outs.iter().map(json_of).collect());
+        Ok(joined(status, v.unwrap_or_else(|| json!({}))))
+    }
+
+    /// A read asked of every group, the answers joined: `200` when one group
+    /// answered with success, its body merged with every other successful one
+    /// ([`merge_answers`](super::series::merge_answers)). It says which
+    /// sub-clusters it lacks ([`ApiOut::missing`]): those that failed, were
+    /// refused, did not end in time, or are not known to this node yet. Until
+    /// 2026-12-28 it did not, and what lives there read as gone.
+    ///
+    /// A namespace on its way from one sub-cluster to another can be in nobody's
+    /// answer, or in both ([`crate::rsm::lives`]). The one that should have it,
+    /// or should not, is asked again ([`HANDOVER_WAITS`]), and is missing when
+    /// its answer still does not fit.
+    ///
+    /// All of it ends within [`list_read_timeout`], and what is not read by then
+    /// is missing. The walks end too, on this node and on the others. The last
+    /// tenth of the time is for the marking of the Kafka groups.
+    pub(super) async fn read_everywhere(
+        &self,
+        mut ctx: ReqCtx,
+        req: ApiReq,
+    ) -> Result<ApiOut, RsmError> {
+        let time = ctx.deadline.remaining().min(list_read_timeout());
+        ctx.deadline = Deadline::after(time);
+        let parts = ReqCtx {
+            deadline: Deadline::after(time - time / 10),
+            part_of_list: true,
+            ..ctx.clone()
+        };
+        let order = self.group_order(&ctx.tenant);
+        use futures_util::future::join_all;
+        let ask = |g: usize| {
+            let (h, c, r) = (self.group(g), parts.clone(), req.clone());
+            async move {
+                let answer = tokio::time::timeout_at(c.deadline.instant().into(), h.api(c, r));
+                (g, answer.await.unwrap_or(Err(RsmError::Timeout)))
+            }
+        };
+        let mut answers = join_all(order.into_iter().map(&ask)).await;
+        let mut unsettled = unsettled_in(&answers);
+        for wait in HANDOVER_WAITS {
+            // One that gave no answer is missing already.
+            let answered = |g: &usize| answers.iter().any(|(of, a)| of == g && is_answer(a));
+            let again: Vec<usize> = unsettled.groups.iter().copied().filter(answered).collect();
+            if again.is_empty() || parts.deadline.remaining() <= wait {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            for (g, answer) in join_all(again.into_iter().map(&ask)).await {
+                let part = answers.iter_mut().find(|(of, _)| *of == g);
+                if let (Some(part), true) = (part, is_answer(&answer)) {
+                    part.1 = answer;
+                }
+            }
+            unsettled = unsettled_in(&answers);
+        }
+        let mut status: Option<u16> = None;
+        let mut bodies: Vec<Value> = Vec::new();
+        let mut missing: Vec<usize> = Vec::new();
+        let mut refused: Option<ApiOut> = None;
+        let mut first_error: Option<RsmError> = None;
+        let mut not_found: Option<ApiOut> = None;
+        for (g, a) in answers {
             match a {
-                Ok(out) => {
-                    if !is_ok(out.status) {
-                        failed.get_or_insert(out.status);
-                        if raw_first.is_none() {
-                            raw_first = Some(out);
-                        }
-                        continue;
-                    }
+                // It has what is another's by now: what it says is old.
+                Ok(_) if unsettled.behind.contains(&g) => continue,
+                Ok(out) if is_ok(out.status) => {
                     status.get_or_insert(out.status);
-                    let v: Value = serde_json::from_str(&out.body).unwrap_or(Value::Null);
-                    merged = Some(match merged.take() {
-                        None => v,
-                        Some(m) => merge_json(m, v, ""),
-                    });
+                    bodies.push(json_of(&out));
+                    continue;
+                }
+                Ok(out) if has_not(&out) => {
+                    not_found.get_or_insert(out);
+                    continue;
+                }
+                Ok(out) => {
+                    refused.get_or_insert(out);
                 }
                 Err(e) => {
                     first_error.get_or_insert(e);
                 }
             }
+            missing.push(g);
         }
-        if write {
-            if let Some(e) = first_error {
-                return Err(e);
-            }
-            if let Some(f) = failed {
-                // The first group that did not succeed answers for the whole:
-                // a write repeated after it carries on (each part is idempotent).
-                return Ok(raw_first.unwrap_or_else(|| ApiOut::json(f, "{}")));
+        missing.extend(unsettled.groups);
+        let not_whole = || {
+            json!({
+                "error": "a part of this list is missing: a sub-cluster did not answer, or a \
+                          namespace is moving to another one. Retry",
+                "code": "list_incomplete",
+            })
+        };
+        let (Some(status), Some(mut v)) = (status, super::series::merge_answers(bodies)) else {
+            // Nobody has it. "Not found" only when everybody said so: a group
+            // that did not answer may have it.
+            return match (refused, first_error, not_found) {
+                (Some(out), _, _) => Ok(out),
+                (None, Some(e), _) => Err(e),
+                // Or the namespace that is on its way may have it.
+                (None, None, _) if !missing.is_empty() => Ok(joined(503, not_whole())),
+                (None, None, Some(out)) => Ok(out),
+                (None, None, None) => Ok(ApiOut::json(200, "{}")),
+            };
+        };
+        if !self.enrich_kafka_groups(&ctx, &req, &mut v).await {
+            // The home did not say which of these groups are Kafka's.
+            missing.push(self.default_group(&ctx.tenant));
+        }
+        let incomplete = !missing.is_empty();
+        missing.retain(|g| *g != UNKNOWN && ctx.sees_sub_clusters);
+        missing.sort_unstable();
+        missing.dedup();
+        let refuse = incomplete && is_whole_or_nothing(&req);
+        if refuse {
+            v = not_whole();
+        }
+        if let Some(o) = v.as_object_mut().filter(|_| !is_keyed_by_name(&req)) {
+            o.insert("incomplete".into(), json!(incomplete));
+            if ctx.sees_sub_clusters {
+                o.insert("subClustersMissing".into(), json!(missing));
             }
         }
-        match (status, merged) {
-            (Some(s), Some(mut v)) => {
-                if !write {
-                    self.enrich_kafka_groups(&ctx, &req, &mut v).await;
-                }
-                Ok(joined(s, v))
-            }
-            _ => match (raw_first, first_error) {
-                // The group that did not answer may have it.
-                (Some(out), Some(e)) if out.status == 404 => Err(e),
-                (Some(out), _) => Ok(out),
-                (None, Some(e)) => Err(e),
-                (None, None) => Ok(ApiOut::json(200, "{}")),
-            },
-        }
+        let mut out = joined(if refuse { 503 } else { status }, v);
+        out.missing = incomplete.then_some(missing);
+        Ok(out)
     }
 
     /// Enrich merged consumer-group console reads with Kafka group index and
     /// presence rows stored in `queen-kafka` on the tenant's default group
     /// (sub-cluster 0), so Kafka groups whose topics live on sub-clusters
     /// `1..N` report `kind: "kafka"` and live presence/state instead of `Dead`.
-    async fn enrich_kafka_groups(&self, ctx: &ReqCtx, req: &ApiReq, merged: &mut Value) {
+    ///
+    /// `false`: the home did not answer for all of them in the time of `ctx`.
+    /// Those it did not answer for have `kind: null`, as nobody can say here
+    /// whose they are. Until 2026-12-28 they stayed Queen groups.
+    async fn enrich_kafka_groups(&self, ctx: &ReqCtx, req: &ApiReq, merged: &mut Value) -> bool {
         if self.group_count() <= 1 || req.method != "GET" {
-            return;
+            return true;
         }
         let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
         enum Shape {
@@ -2827,7 +2985,7 @@ impl GroupRouter {
             ["api", "v1", "consumer-groups"] => Shape::List,
             ["api", "v1", "consumer-groups", "lagging"] => Shape::Lagging,
             ["api", "v1", "consumer-groups", g] => Shape::Detail(percent_decode(g)),
-            _ => return,
+            _ => return true,
         };
         let mut candidates: Vec<String> = Vec::new();
         match (&shape, &*merged) {
@@ -2861,17 +3019,18 @@ impl GroupRouter {
                     candidates.push(g.clone());
                 }
             }
-            _ => return,
+            _ => return true,
         }
         candidates.sort();
         candidates.dedup();
         if candidates.is_empty() {
-            return;
+            return true;
         }
 
         use crate::rsm::facade::real::{iso_ms, kafka_groups};
-        let d = self.default_group(&ctx.tenant);
         let mut kafka: HashMap<String, kafka_groups::KafkaGroup> = HashMap::new();
+        // How many of the candidates the home answered for.
+        let mut told = 0;
         for chunk in candidates.chunks(100) {
             let mut keys: Vec<String> = Vec::with_capacity(chunk.len() * 2);
             let mut idx_map: HashMap<String, String> = HashMap::with_capacity(chunk.len());
@@ -2891,17 +3050,17 @@ impl GroupRouter {
                     "keys": keys,
                 })],
             };
-            let Ok(out) = self.group(d).kv(next_ctx(ctx), kv_req).await else {
-                continue;
-            };
-            let Some(rows) = out
-                .results
-                .first()
-                .and_then(|r| r.get("rows"))
-                .and_then(Value::as_array)
+            // Wherever the home is now: this node may know it from before a move.
+            let asked = self.kv(next_ctx(ctx), kv_req);
+            let Ok(Ok(out)) = tokio::time::timeout_at(ctx.deadline.instant().into(), asked).await
             else {
-                continue;
+                break;
             };
+            let rows = out.results.first().and_then(|r| r.get("rows"));
+            let Some(rows) = rows.and_then(Value::as_array) else {
+                break;
+            };
+            told += chunk.len();
             for row in rows {
                 let Some(key) = row.get("key").and_then(Value::as_str) else {
                     continue;
@@ -2921,8 +3080,9 @@ impl GroupRouter {
                 }
             }
         }
-        if kafka.is_empty() {
-            return;
+        let untold: HashSet<String> = candidates.split_off(told).into_iter().collect();
+        if kafka.is_empty() && untold.is_empty() {
+            return true;
         }
         let now = crate::util::now_epoch_ms().saturating_mul(1_000);
         let apply_readers =
@@ -2958,6 +3118,9 @@ impl GroupRouter {
                     else {
                         continue;
                     };
+                    if untold.contains(&name) {
+                        o.insert("kind".into(), Value::Null);
+                    }
                     let Some(k) = kafka.get(&name) else {
                         continue;
                     };
@@ -2991,24 +3154,30 @@ impl GroupRouter {
                     if let Some(name) = o.get("consumer_group").and_then(Value::as_str) {
                         if kafka.contains_key(name) {
                             o.insert("kind".into(), json!("kafka"));
+                        } else if untold.contains(name) {
+                            o.insert("kind".into(), Value::Null);
                         }
                     }
                 }
             }
             (Shape::Detail(g), Value::Object(map)) => {
-                if let Some(k) = kafka.get(&g) {
-                    for (queue, entry) in map.iter_mut() {
-                        let Some(o) = entry.as_object_mut() else {
-                            continue;
-                        };
-                        if o.get("kind").and_then(Value::as_str) == Some("queen") {
-                            let _ = apply_readers(o, k, queue);
-                        }
+                for (queue, entry) in map.iter_mut() {
+                    let Some(o) = entry.as_object_mut() else {
+                        continue;
+                    };
+                    if o.get("kind").and_then(Value::as_str) != Some("queen") {
+                        continue;
+                    }
+                    if let Some(k) = kafka.get(&g) {
+                        let _ = apply_readers(o, k, queue);
+                    } else if untold.contains(&g) {
+                        o.insert("kind".into(), Value::Null);
                     }
                 }
             }
             _ => {}
         }
+        untold.is_empty()
     }
 
     // -----------------------------------------------------------------------
@@ -4041,6 +4210,10 @@ fn is_max_key(key: &str) -> bool {
     ["lag", "age", "oldest", "newest", "latest", "max", "last"]
         .iter()
         .any(|w| words.iter().any(|x| x == w))
+}
+
+fn json_of(out: &ApiOut) -> Value {
+    serde_json::from_str(&out.body).unwrap_or(Value::Null)
 }
 
 /// An [`ApiOut`] for an answer joined from every group's.

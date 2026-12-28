@@ -60,10 +60,14 @@ export function useQueuePage(name, win) {
   // queue's read pays for.
   const detail = shallowRef(null)
   const missing = ref(false)
+  // Not in the list, and why it could not be asked for by name either.
+  const unread = ref('')
 
   const row = computed(() => (qs.queues.value || []).find((q) => q.name === name.value) || null)
   const groups = computed(() => (gs.groups.value || []).filter((g) => g.queueName === name.value))
   const groupsKnown = computed(() => gs.groups.value != null)
+  // None is known, and the list of groups is not whole.
+  const readersUnknown = computed(() => !groups.value.length && gs.lacks.value != null)
   const hour = computed(() => os.ops.value?.get(name.value) || null)
   const minutes = computed(() => os.series.value?.get(name.value) || null)
   // Read by feed streams and by no consumer group: what it holds waits for nobody.
@@ -124,11 +128,11 @@ export function useQueuePage(name, win) {
     if (!row.value && qs.lastFetched.value) {
       try {
         await queuesApi.get(q, { quiet: true, probe: true })
-        if (mine()) missing.value = false
+        if (mine()) { missing.value = false; unread.value = '' }
       } catch (e) {
-        if (mine()) missing.value = e?.status === 404
+        if (mine()) { missing.value = e?.status === 404; unread.value = missing.value ? '' : describeApiError(e) }
       }
-    } else missing.value = false
+    } else { missing.value = false; unread.value = '' }
     // The causes of its dead letters, at most once a minute.
     if ((row.value?.messages?.deadLetter || 0) > 0 && (Date.now() - sigAt.value > 60_000 || !readSinceRefresh(sigAt.value))) {
       sigAt.value = Date.now()
@@ -246,13 +250,13 @@ export function useQueuePage(name, win) {
   const holds = computed(() => holdLines(route.value, { queue: name.value, options: row.value?.options, now: nowMs.value }))
 
   return {
-    row, groups, groupsKnown, hour, minutes, judged, issue, verdict, why, feedOnly,
+    row, groups, groupsKnown, readersUnknown, hour, minutes, judged, issue, verdict, why, feedOnly,
     charts, chartsLoading, chartsError, pendingNow,
     parts, partsError, sig, timers, timersOff, timersError,
     readTimers: () => readTimers(name.value, currentEpoch()),
     retryTimers: () => { timersOff.value = null; return readTimers(name.value, currentEpoch()) },
     route, routeLines, holds, missing, refresh, linesFor,
-    error: computed(() => (qs.error.value && !qs.queues.value?.length ? describeApiError(qs.error.value) : '')),
+    error: computed(() => (qs.error.value && !qs.queues.value?.length ? describeApiError(qs.error.value) : row.value ? '' : unread.value)),
     groupsError: computed(() => (gs.error.value && !groupsKnown.value ? describeApiError(gs.error.value) : '')),
   }
 }

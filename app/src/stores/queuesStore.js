@@ -37,8 +37,10 @@ import { ref, computed } from 'vue'
 import { queues as queuesApi } from '@/api'
 import { toNum } from '@/composables/useApi'
 import { currentEpoch, onClusterChange } from '@/stores/identity'
+import { withReadersUnknown } from '@/composables/usePartial'
 import { readSinceRefresh } from '@/composables/useRefresh'
 import { useFeedStore } from '@/stores/feedStore'
+import { useGroupsStore } from '@/stores/groupsStore'
 import { withFeedReaders } from '@/console/streams/feedStreams'
 import { isHiddenQueue } from '@/console/queues/routeView'
 
@@ -53,10 +55,12 @@ const DEFAULT_TTL_MS = 30_000
 // ---------------------------------------------------------------------------
 // The broker's list as it answered, and the list every page reads: each queue
 // a feed stream reads carries `feedReaders` (feedStore), which the "nobody
-// reads it" rules check, as they check `kafkaTopic`.
+// reads it" rules check, as they check `kafkaTopic`, and one whose groups may
+// be missing from their list `readersUnknown`.
 const listed = ref([])
 const feed = useFeedStore()
-const queues = computed(() => withFeedReaders(listed.value, feed.rows.value))
+const known = useGroupsStore()
+const queues = computed(() => withReadersUnknown(withFeedReaders(listed.value, feed.rows.value), known.groups.value, known.lacks.value))
 const loading = ref(false)
 const error = ref(null)
 const lastFetched = ref(0)

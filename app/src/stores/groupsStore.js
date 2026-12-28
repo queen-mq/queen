@@ -25,6 +25,7 @@ import { ref } from 'vue'
 
 import { consumers as consumersApi } from '@/api'
 import { currentEpoch, onClusterChange } from '@/stores/identity'
+import { lacksPart, withLastKind } from '@/composables/usePartial'
 import { readSinceRefresh } from '@/composables/useRefresh'
 import { shownGroups } from '@/console/queues/routeView'
 
@@ -33,6 +34,9 @@ const listOf = (d) => shownGroups(Array.isArray(d) ? d : (d?.consumer_groups || 
 const DEFAULT_TTL_MS = 60_000
 
 const groups = ref(null) // null = not read yet; [] = read, none
+// The part of the cluster this list lacks (usePartial lacksPart), else null: a
+// queue without a group in it may have one.
+const lacks = ref(null)
 const error = ref(null)
 const lastFetched = ref(0)
 let inflight = null
@@ -47,9 +51,10 @@ const fetchGroups = async ({ force = false, ttlMs = DEFAULT_TTL_MS } = {}) => {
   inflightEpoch = epochAtStart
   inflight = (async () => {
     try {
-      const d = (await consumersApi.list()).data
+      const r = await consumersApi.list()
       if (epochAtStart !== currentEpoch()) return groups.value
-      groups.value = listOf(d)
+      groups.value = withLastKind(listOf(r.data), groups.value)
+      lacks.value = lacksPart(r.headers)
       error.value = null
       lastFetched.value = Date.now()
       return groups.value
@@ -69,6 +74,7 @@ const fetchGroups = async ({ force = false, ttlMs = DEFAULT_TTL_MS } = {}) => {
 /** A page that read the listing itself hands it over, so nobody reads it twice. */
 const publish = (payload) => {
   groups.value = listOf(payload)
+  lacks.value = null
   error.value = null
   lastFetched.value = Date.now()
 }
@@ -77,6 +83,7 @@ const reset = () => {
   inflight = null
   inflightEpoch = -1
   groups.value = null
+  lacks.value = null
   error.value = null
   lastFetched.value = 0
 }
@@ -84,5 +91,5 @@ const reset = () => {
 onClusterChange(reset)
 
 export function useGroupsStore() {
-  return { groups, error, lastFetched, fetchGroups, publish, reset }
+  return { groups, lacks, error, lastFetched, fetchGroups, publish, reset }
 }

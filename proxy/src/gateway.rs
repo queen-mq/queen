@@ -177,11 +177,33 @@ fn plan_gates(
     None
 }
 
-/// Mark a request to the health score whose caller is not a live operator
-/// (config.rs `TENANT_VIEW_HEADER`), and take the mark off every other
-/// request: whatever a client sent under that name never reaches the broker.
+/// The reads that every sub-cluster of a broker has a part of
+/// (`server/src/rsm/facade/groups/nsroute.rs` `is_list_read`). One that is
+/// forgotten here goes without a mark, and the broker shows less for that.
+fn is_list_read(method: &Method, path: &str) -> bool {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match segs.as_slice() {
+        ["api", "v1", "consumer-groups", "positions"] => method == Method::POST,
+        ["streams", "v1", "queries"]
+        | ["api", "v1", "messages" | "dlq" | "status" | "consumer-groups"]
+        | ["api", "v1", "consumer-groups", _]
+        | ["api", "v1", "resources", "queues" | "partitions" | "overview" | "namespaces" | "tasks"]
+        | ["api", "v1", "status", "queues" | "analytics"]
+        | ["api", "v1", "analytics", ..]
+        | ["api", "v1", "traces", "names"]
+        | ["api", "v1", "traces", _, _] => method == Method::GET,
+        _ => false,
+    }
+}
+
+/// Mark a request whose answer shows an operator more than a tenant (config.rs
+/// `TENANT_VIEW_HEADER`): the health score, for every caller but a live
+/// operator, and a read of every sub-cluster, for both. The mark is taken off
+/// every other request: whatever a client sent under that name never reaches
+/// the broker.
 fn stamp_tenant_view(
     headers: &mut axum::http::HeaderMap,
+    method: &Method,
     path: &str,
     principal: &crate::state::Principal,
 ) {
@@ -190,10 +212,16 @@ fn stamp_tenant_view(
         principal,
         crate::state::Principal::User { operator: true, .. }
     );
-    if path == "/api/v1/status/health" && !operator {
+    let mark = match operator {
+        // Not on the health score: a broker of an older release reads any mark
+        // there as a tenant's.
+        true => is_list_read(method, path).then_some("0"),
+        false => (path == "/api/v1/status/health" || is_list_read(method, path)).then_some("1"),
+    };
+    if let Some(mark) = mark {
         headers.insert(
             crate::config::TENANT_VIEW_HEADER,
-            HeaderValue::from_static("1"),
+            HeaderValue::from_static(mark),
         );
     }
 }
@@ -801,9 +829,10 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
     for h in crate::config::BROKER_INTERNAL_HEADERS {
         parts.headers.remove(*h);
     }
-    // The health score's view is this proxy's word too (config.rs
-    // `TENANT_VIEW_HEADER`): only a live operator sees the cell's nodes.
-    stamp_tenant_view(&mut parts.headers, &path_only, &principal);
+    // What the caller may see is this proxy's word too (config.rs
+    // `TENANT_VIEW_HEADER`): only a live operator sees the cell's nodes, and
+    // the numbers of its sub-clusters.
+    stamp_tenant_view(&mut parts.headers, &parts.method, &path_only, &principal);
     // The scope is this proxy's word, never the client's: whatever the caller
     // sent under its name goes, and a scoped client's own takes its place,
     // with the same scope typed for the broker in this process (a relay to
@@ -4550,13 +4579,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Only a live operator reaches the health score without the mark; every
-    /// other principal is marked, and a client's own mark never gets through,
-    /// on this route or any other.
+    /// Only a live operator reaches the health score without the mark, and a
+    /// read of every sub-cluster with the operator's; every other principal is
+    /// marked, and a client's own mark never gets through, on these routes or
+    /// any other.
     #[test]
-    fn only_a_live_operator_sees_the_health_score_with_its_nodes() {
+    fn only_a_live_operator_sees_the_nodes_and_the_sub_clusters() {
         use crate::state::Principal;
         let marked = |path: &str, p: &Principal, sent: bool| {
+            let method = match path {
+                "/api/v1/consumer-groups/positions" | "/api/v1/push" => Method::POST,
+                _ => Method::GET,
+            };
             let mut h = HeaderMap::new();
             if sent {
                 h.insert(
@@ -4564,7 +4598,7 @@ mod tests {
                     HeaderValue::from_static("0"),
                 );
             }
-            stamp_tenant_view(&mut h, path, p);
+            stamp_tenant_view(&mut h, &method, path, p);
             h.get(crate::config::TENANT_VIEW_HEADER)
                 .map(|v| v.to_str().unwrap_or("").to_string())
         };
@@ -4584,14 +4618,52 @@ mod tests {
         // A tenant's user, even an admin, and an API key: marked.
         assert_eq!(marked(health, &user(false), false).as_deref(), Some("1"));
         assert_eq!(marked(health, &key, true).as_deref(), Some("1"));
+        // A read of every sub-cluster: a tenant's caller has the tenant's mark,
+        // whatever it sent, and the operator the operator's.
+        for path in [
+            "/api/v1/messages",
+            "/api/v1/dlq",
+            "/api/v1/consumer-groups/positions",
+            "/api/v1/traces/17/order-1",
+            "/api/v1/traces/names",
+            "/api/v1/resources/queues",
+            "/api/v1/resources/partitions",
+            "/api/v1/resources/overview",
+            "/api/v1/resources/namespaces",
+            "/api/v1/resources/tasks",
+            "/api/v1/consumer-groups",
+            "/api/v1/consumer-groups/billing",
+            "/api/v1/consumer-groups/lagging",
+            "/api/v1/status",
+            "/api/v1/status/queues",
+            "/api/v1/status/analytics",
+            "/api/v1/analytics/queue-lag",
+            "/streams/v1/queries",
+        ] {
+            assert_eq!(marked(path, &key, true).as_deref(), Some("1"), "{path}");
+            assert_eq!(
+                marked(path, &user(false), true).as_deref(),
+                Some("1"),
+                "{path}"
+            );
+            assert_eq!(
+                marked(path, &user(true), false).as_deref(),
+                Some("0"),
+                "{path}"
+            );
+        }
         // Any other route: the client's mark is gone, none is added.
-        assert_eq!(marked("/api/v1/status/queues", &key, true), None);
-        assert_eq!(marked("/api/v1/resources/queues", &user(false), true), None);
+        assert_eq!(marked("/api/v1/push", &key, true), None);
+        assert_eq!(
+            marked("/api/v1/status/queues/orders", &user(false), true),
+            None
+        );
+        assert_eq!(marked("/api/v1/raft/status", &user(true), true), None);
     }
 
     /// Through the in-process router: the dev principal (an API key) asking
-    /// for the health score reaches the broker marked, and a mark the client
-    /// put on another request does not reach it.
+    /// for the health score, or for a list, reaches the broker marked as a
+    /// tenant's, and a mark the client put on another request does not reach it.
     #[tokio::test]
     async fn the_broker_is_handed_the_proxys_mark_and_never_the_clients() {
         let dir =
@@ -4600,7 +4672,12 @@ mod tests {
         let heads = Heads::default();
         let upstream = crate::upstream::Upstream::InProcess(recording_broker(heads.clone()));
         let st = relay_st("inprocess://self", &dir, upstream).await;
-        for path in ["/api/v1/status/health", "/api/v1/resources/queues"] {
+        let paths = [
+            "/api/v1/status/health",
+            "/api/v1/resources/queues",
+            "/api/v1/resources/queues/orders",
+        ];
+        for path in paths {
             let req = Request::builder()
                 .method(Method::GET)
                 .uri(path)
@@ -4612,7 +4689,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
         }
         let seen = heads.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
         let view = |i: usize| {
             seen[i]
                 .1
@@ -4624,7 +4701,9 @@ mod tests {
         assert_eq!(seen[0].0, "/api/v1/status/health");
         assert_eq!(view(0), vec!["1".to_string()]);
         assert_eq!(seen[1].0, "/api/v1/resources/queues");
-        assert!(view(1).is_empty(), "{:?}", view(1));
+        assert_eq!(view(1), vec!["1".to_string()]);
+        assert_eq!(seen[2].0, "/api/v1/resources/queues/orders");
+        assert!(view(2).is_empty(), "{:?}", view(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5316,7 +5395,8 @@ mod tests {
                 let mut builder = axum::http::Response::builder()
                     .status(status)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-custom-keep", "ok");
+                    .header("x-custom-keep", "ok")
+                    .header("x-queen-incomplete", "true");
                 for h in crate::config::BROKER_TOPOLOGY_HEADERS {
                     builder = builder.header(*h, "42");
                 }
@@ -5492,7 +5572,8 @@ mod tests {
 
     /// Internal broker topology response headers (`BROKER_TOPOLOGY_HEADERS`)
     /// are stripped for non-operators (both buffered push responses and
-    /// streamed reads) and preserved for a live operator.
+    /// streamed reads) and preserved for a live operator. That a list is not
+    /// whole is for everyone: which sub-cluster it lacks is the topology.
     #[tokio::test]
     async fn topology_headers_are_stripped_for_non_operators_only() {
         let routes = [
@@ -5504,6 +5585,8 @@ mod tests {
             ),
         ];
 
+        let missing = "x-queen-sub-clusters-missing";
+        assert!(crate::config::BROKER_TOPOLOGY_HEADERS.contains(&missing));
         // Non-operator tenant admin and API key: every topology header stripped.
         let (st, api_key, cookie, _seen, dir) = subcluster_proxy_st(true, false).await;
         for (m, p, b) in &routes {
@@ -5530,6 +5613,8 @@ mod tests {
                         .and_then(|v| v.to_str().ok()),
                     Some("ok")
                 );
+                let incomplete = resp.headers().get("x-queen-incomplete");
+                assert_eq!(incomplete.unwrap(), "true", "{label} {m} {p}");
                 for th in crate::config::BROKER_TOPOLOGY_HEADERS {
                     assert!(
                         resp.headers().get(*th).is_none(),

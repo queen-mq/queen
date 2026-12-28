@@ -871,10 +871,11 @@ impl RaftFacade {
 
         self.linearizable(&ctx).await?;
         let store = self.store.clone();
+        let until = ctx.walks_until();
         let tenant = ctx.tenant.clone();
         let now_ms = super::super::wall_micros() / 1000;
         let body = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
+            store.read_until(until, |r| {
                 let mut found = Vec::new();
                 r.scan_streams_queries(&tenant, usize::MAX, &mut |id, row| {
                     found.push((id, row));

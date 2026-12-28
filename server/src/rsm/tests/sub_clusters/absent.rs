@@ -449,3 +449,93 @@ async fn an_answer_has_the_catalogs_version_and_every_row_up_to_it() {
     c.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One of two real sub-clusters is stopped. Each list of the other's nodes has
+/// the part that is there, and says that one is missing. The reads that programs
+/// act on are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_list_says_that_a_stopped_sub_cluster_is_missing() {
+    let (root, mut nodes) = two_sub_clusters("stopped").await;
+    let router = nodes[0].router.clone();
+    let r = &*router;
+    let place = json!({"group": 1});
+    let (s, b) = api(r, "PUT", "/api/v1/namespaces/billing", place).await;
+    assert!(s < 300, "place: {s} {b}");
+    for (queue, namespace) in [("orders", ""), ("billing.orders", "billing")] {
+        let body = json!({"queue": queue, "namespace": namespace});
+        let (s, b) = api(r, "POST", "/api/v1/configure", body).await;
+        assert!(s < 300, "configure {queue}: {s} {b}");
+    }
+    // The answer as it comes: the tests' own calls ask again on a 503.
+    let read = |path: &'static str| async move {
+        let (route, query) = path.split_once('?').unwrap_or((path, ""));
+        let (method, body) = match route.ends_with("/positions") {
+            true => ("POST", r#"{"consumerGroup":"audit"}"#),
+            false => ("GET", ""),
+        };
+        let req = ApiReq {
+            method: method.into(),
+            path: route.into(),
+            query: Some(query.into()),
+            body: body.into(),
+        };
+        let mut cx = ctx();
+        cx.sees_sub_clusters = true;
+        let out = r
+            .api(cx, req)
+            .await
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        let body: Value = serde_json::from_str(&out.body).expect("json");
+        (out.status, out.missing, body)
+    };
+    const LISTS: &[&str] = &[
+        "/api/v1/messages",
+        "/api/v1/dlq",
+        "/api/v1/traces/names",
+        "/api/v1/resources/queues",
+        "/api/v1/resources/partitions",
+        "/api/v1/resources/overview",
+        "/api/v1/resources/namespaces",
+        "/api/v1/resources/tasks",
+        "/api/v1/consumer-groups",
+        "/api/v1/consumer-groups/lagging",
+        "/api/v1/status",
+        "/api/v1/status/queues",
+        "/api/v1/status/analytics",
+        "/api/v1/analytics/queue-lag",
+        "/streams/v1/queries",
+    ];
+    const PROGRAMS: &[&str] = &[
+        "/api/v1/resources/queues?stats=cached",
+        "/api/v1/resources/queues?stats=lanes",
+        "/api/v1/consumer-groups/positions",
+    ];
+    let end = Instant::now() + Duration::from_secs(60);
+    for path in LISTS.iter().chain(PROGRAMS) {
+        // A busy machine can hold an election here.
+        while read(path).await.1.is_some() {
+            assert!(Instant::now() < end, "{path}: both are up");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    close(nodes.split_off(3)).await;
+    for path in LISTS {
+        let (status, missing, body) = read(path).await;
+        assert_eq!((status, missing), (200, Some(vec![1])), "{path}: {body}");
+    }
+    let (_, _, body) = read("/api/v1/resources/queues").await;
+    let names: Vec<&Value> = body["queues"]
+        .as_array()
+        .map(|q| q.iter().map(|q| &q["name"]).collect())
+        .unwrap_or_default();
+    assert_eq!(names, ["orders"], "{body}");
+    for path in PROGRAMS {
+        let (status, missing, body) = read(path).await;
+        assert_eq!((status, missing), (503, Some(vec![1])), "{path}: {body}");
+        assert_eq!(body["code"], "list_incomplete", "{path}: {body}");
+    }
+    drop(router);
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}

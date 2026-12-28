@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::core::{CallError, KvOp, Queen};
+use crate::errors::{NOT_LEADER_OR_FOLLOWER, UNKNOWN_TOPIC_OR_PARTITION};
 
 pub const NS: &str = "queen-kafka";
 pub const NS_PREFIX: &str = "queen-kafka.";
@@ -23,6 +24,10 @@ const TTL: Duration = Duration::from_millis(1000);
 /// asking for a topic that does not exist cannot turn every request into a
 /// queue list.
 const MISS_FLOOR: Duration = Duration::from_millis(100);
+/// How long a caller waits for a re-read while an earlier snapshot is there to
+/// serve it. A sub-cluster that hangs keeps every list waiting for the
+/// broker's whole time limit, and the topics of the others are up meanwhile.
+const PATIENCE: Duration = Duration::from_millis(500);
 const PAGE: i64 = 1000;
 const MAX_PAGES: usize = 100;
 
@@ -71,7 +76,7 @@ pub fn valid_namespace_name(name: &str) -> bool {
 }
 
 /// Every topic of one tenant at one moment: name → width, namespace, sub-cluster.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     pub widths: HashMap<String, i32>,
     /// Topics with a width row: the ones the console shows as Kafka topics.
@@ -80,6 +85,13 @@ pub struct Snapshot {
     pub namespaces: HashMap<String, String>,
     /// Owning sub-cluster ID of each topic (`0` in single-group mode).
     pub sub_clusters: HashMap<String, usize>,
+    /// The list lacks a part: a sub-cluster did not answer, or a namespace is on
+    /// its way to another one. What an earlier list had is here as it was; a
+    /// topic that is not here may have been created since.
+    pub incomplete: bool,
+    /// The list lacks a part, and no earlier one says what is in it: these are
+    /// not all the topics.
+    pub unseen: bool,
     pub at: Instant,
 }
 
@@ -91,11 +103,53 @@ impl Snapshot {
     pub fn sub_cluster(&self, topic: &str) -> usize {
         self.sub_clusters.get(topic).copied().unwrap_or(0)
     }
+
+    /// The error of a partition whose topic is not here: unknown, or, while the
+    /// topic may be in the part that the list lacks, one that every client reads
+    /// its metadata again on.
+    pub fn absent(&self) -> i16 {
+        match self.incomplete {
+            true => NOT_LEADER_OR_FOLLOWER,
+            false => UNKNOWN_TOPIC_OR_PARTITION,
+        }
+    }
+
+    /// Take over from `last` the topics that this incomplete list does not have,
+    /// as Kafka goes on naming a topic that is offline. One that was deleted
+    /// meanwhile is among them until a list is whole, but for a delete made here
+    /// ([`Topics::forget`]): nothing tells it from one that is on its way from a
+    /// sub-cluster that answered to another.
+    fn keep(&mut self, last: &Snapshot) {
+        for (name, width) in &last.widths {
+            if self.widths.contains_key(name) {
+                continue;
+            }
+            self.widths.insert(name.clone(), *width);
+            if last.declared.contains(name) {
+                self.declared.insert(name.clone());
+            }
+            if let Some(ns) = last.namespaces.get(name) {
+                self.namespaces.insert(name.clone(), ns.clone());
+            }
+            if let Some(sc) = last.sub_clusters.get(name) {
+                self.sub_clusters.insert(name.clone(), *sc);
+            }
+        }
+    }
 }
 
 struct Entry {
     at: Instant,
     snap: Arc<Snapshot>,
+}
+
+/// A re-read under way for one caller's topics, until it ends in any way.
+struct Rereading<'a>(&'a Topics, &'a Option<String>);
+
+impl Drop for Rereading<'_> {
+    fn drop(&mut self) {
+        self.0.rereading().remove(self.1);
+    }
 }
 
 pub struct Topics {
@@ -104,6 +158,8 @@ pub struct Topics {
     dedup_window_seconds: i64,
     cache: Mutex<HashMap<Option<String>, Entry>>,
     refreshing: tokio::sync::Mutex<()>,
+    /// Whose topics a task of its own re-reads now ([`Topics::snapshot`]).
+    rereading: Mutex<std::collections::HashSet<Option<String>>>,
     /// Topics whose dedup window this process has checked.
     deduped: Mutex<std::collections::HashSet<String>>,
     /// Topics this process gave a width row.
@@ -118,6 +174,7 @@ impl Topics {
             dedup_window_seconds,
             cache: Mutex::new(HashMap::new()),
             refreshing: tokio::sync::Mutex::new(()),
+            rereading: Mutex::new(std::collections::HashSet::new()),
             deduped: Mutex::new(std::collections::HashSet::new()),
             marked: Mutex::new(std::collections::HashSet::new()),
         }
@@ -213,11 +270,41 @@ impl Topics {
         (!fresh || e.at.elapsed() < TTL).then(|| Arc::clone(&e.snap))
     }
 
-    /// The topics, at most [`TTL`] old.
-    pub async fn snapshot(&self, bearer: Option<&str>) -> Result<Arc<Snapshot>, CallError> {
+    /// The topics, at most [`TTL`] old, or the last ones while a re-read takes
+    /// longer than [`PATIENCE`]: the re-read goes on without its caller, and
+    /// meanwhile no other caller waits for it.
+    pub async fn snapshot(
+        self: &Arc<Self>,
+        bearer: Option<&str>,
+    ) -> Result<Arc<Snapshot>, CallError> {
         if let Some(s) = self.cached(bearer, true) {
             return Ok(s);
         }
+        let Some(last) = self.cached(bearer, false) else {
+            return self.reread(bearer).await;
+        };
+        let who = bearer.map(str::to_string);
+        if !self.rereading().insert(who.clone()) {
+            return Ok(last);
+        }
+        let me = Arc::clone(self);
+        let read = tokio::spawn(async move {
+            let _done = Rereading(&me, &who);
+            me.reread(who.as_deref()).await
+        });
+        match tokio::time::timeout(PATIENCE, read).await {
+            Ok(Ok(read)) => read,
+            Ok(Err(e)) => Err(CallError::Transport(format!("the topic list ended: {e}"))),
+            Err(_) => Ok(last),
+        }
+    }
+
+    fn rereading(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<Option<String>>> {
+        self.rereading.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The topics read now, or by another caller while this one waited.
+    async fn reread(&self, bearer: Option<&str>) -> Result<Arc<Snapshot>, CallError> {
         let _one = self.refreshing.lock().await;
         if let Some(s) = self.cached(bearer, true) {
             return Ok(s);
@@ -229,9 +316,11 @@ impl Topics {
     /// another node just created is not answered unknown for the rest of a TTL.
     /// The re-read waits until the snapshot is [`MISS_FLOOR`] old (a topic
     /// created within the floor is found too), and one that another request
-    /// made meanwhile serves this one.
+    /// made meanwhile serves this one. No re-read while a sub-cluster does not
+    /// answer: it would wait for that one, and [`Snapshot::absent`] has the
+    /// client ask again.
     pub async fn covering<'a>(
-        &self,
+        self: &Arc<Self>,
         bearer: Option<&str>,
         names: impl IntoIterator<Item = &'a str>,
     ) -> Result<Arc<Snapshot>, CallError> {
@@ -239,7 +328,7 @@ impl Topics {
         let missing = names
             .into_iter()
             .any(|n| valid_topic_name(n) && !snap.widths.contains_key(n));
-        if !missing {
+        if !missing || snap.incomplete {
             return Ok(snap);
         }
         if let Some(wait) = MISS_FLOOR.checked_sub(snap.at.elapsed()) {
@@ -275,7 +364,8 @@ impl Topics {
         // before it creates the queue, so a queue this list holds has its row
         // in the read that follows. Read side by side, a row written between
         // the two reads went missing and its topic took the default width.
-        let queues = self.queen.queues(bearer).await?;
+        let list = self.queen.queues(bearer).await?;
+        let queues = list.queues;
         let declared = match self.declared(bearer).await {
             Ok(d) => d,
             // Unreadable rows never become default widths (Metadata would
@@ -289,6 +379,9 @@ impl Topics {
                 return match cache.get_mut(&bearer.map(str::to_string)) {
                     Some(last) => {
                         last.at = Instant::now();
+                        if list.incomplete {
+                            Arc::make_mut(&mut last.snap).incomplete = true;
+                        }
                         Ok(Arc::clone(&last.snap))
                     }
                     None => Err(e),
@@ -322,13 +415,23 @@ impl Topics {
             }
             widths.insert(q.name, width);
         }
-        let snap = Arc::new(Snapshot {
+        let mut snap = Snapshot {
             declared: declared_set,
             widths,
             namespaces,
             sub_clusters,
+            incomplete: list.incomplete,
+            unseen: false,
             at: Instant::now(),
-        });
+        };
+        if list.incomplete {
+            let last = self.cached(bearer, false);
+            snap.unseen = last.as_ref().is_none_or(|last| last.unseen);
+            if let Some(last) = last {
+                snap.keep(&last);
+            }
+        }
+        let snap = Arc::new(snap);
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
             bearer.map(str::to_string),
             Entry {
@@ -405,12 +508,23 @@ impl Topics {
         self.queen.kv(bearer, &ops).await.map(|_| ())
     }
 
+    /// `topic` was deleted: so is what the last list said of it, and its width
+    /// row.
     pub async fn forget(
         &self,
         bearer: Option<&str>,
         topic: &str,
         namespace: &str,
     ) -> Result<(), CallError> {
+        let who = bearer.map(str::to_string);
+        if let Some(last) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&who)
+        {
+            Arc::make_mut(&mut last.snap).widths.remove(topic);
+        }
         let kv_ns = kafka_kv_ns(namespace);
         let ops = [KvOp::Delete {
             ns: kv_ns,

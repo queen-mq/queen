@@ -706,6 +706,125 @@ mod tests {
     // it in this process.
     // -----------------------------------------------------------------------
 
+    /// A single binary in this process: the proxy, a real broker of one node,
+    /// and the tenant `acme` with one cluster in the proxy's store (the broker's
+    /// own KV).
+    struct Binary {
+        facade: Arc<crate::rsm::facade::real::RaftFacade>,
+        proxy: queen_proxy::state::St,
+        /// The router of PORT, and the broker's own behind it.
+        public: Router,
+        inner: Router,
+        cluster: queen_proxy::store::data::ClusterRow,
+        /// The tenant's whole-cluster key.
+        key: String,
+        dir: std::path::PathBuf,
+    }
+
+    impl Binary {
+        /// `around`: what the broker and the proxy reach the node's state
+        /// machine through.
+        async fn start(
+            tag: &str,
+            around: impl FnOnce(Arc<dyn crate::rsm::facade::Rsm>) -> Arc<dyn crate::rsm::facade::Rsm>,
+        ) -> Binary {
+            use queen_proxy::store::data;
+
+            // The proxy's own settings come from the environment; this one is
+            // read by nothing else in this process.
+            std::env::set_var("QUEEN_PROXY_JWT_SECRET", "scope-e2e-secret-of-some-length");
+            std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+            let dir = std::env::temp_dir().join(format!(
+                "queen-proxy-embed-{tag}-{}-{}",
+                std::process::id(),
+                uuid_free_suffix()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let facade = Arc::new(
+                crate::rsm::facade::real::RaftFacade::open(&crate::rsm::facade::RsmBuildCtx {
+                    data_dir: dir.display().to_string(),
+                    notifier: crate::notify::Notifier::new(false),
+                    disk_high_pct: 99.0,
+                    disk_low_pct: 98.0,
+                })
+                .expect("open facade"),
+            );
+            let rsm = around(facade.clone());
+            let mut cfg = crate::config::load();
+            cfg.tenancy_header = true;
+            let state = crate::handlers::raft::build_raft_state_with(&cfg, Some(rsm.clone()))
+                .expect("state");
+            let inner = broker_router(&state, true);
+            let (proxy, public) = super::public_router(rsm, inner.clone()).expect("embedded proxy");
+
+            // A tenant and its cluster, in the proxy's store.
+            let store = proxy.store.clone();
+            let mut tries = 0;
+            while data::seed_default_plans(&store).await.is_err() {
+                tries += 1;
+                assert!(tries < 200, "the KV never answered");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            // The proxy seeds its own cell at boot, concurrently: an upsert that
+            // loses that race is simply run again.
+            let spec = data::CellSpec {
+                slug: "local".into(),
+                region: "local".into(),
+                base_url: "inprocess://self".into(),
+                class: "shared".into(),
+                capacity_slots: 1,
+                cell_secret: None,
+            };
+            let mut cell = data::upsert_cell(&store, &spec).await;
+            for _ in 0..20 {
+                if cell.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                cell = data::upsert_cell(&store, &spec).await;
+            }
+            let cell = cell.expect("cell");
+            let out = data::bootstrap_tenant(
+                &store,
+                &data::Bootstrap {
+                    tenant_slug: "acme".into(),
+                    tenant_name: None,
+                    cluster_slug: "acme".into(),
+                    plan_code: "pro".into(),
+                    cell: Some(cell),
+                    admin_email: "admin@acme.test".into(),
+                    password: None,
+                    key_name: None,
+                },
+            )
+            .await
+            .expect("tenant");
+            let data::Lookup::Found(cluster) =
+                data::cluster_row(&store, &data::ClusterKey::Slug("acme".into())).await
+            else {
+                panic!("the cluster resolves");
+            };
+            let key = out["api_key"].as_str().expect("a key").to_string();
+            Binary {
+                facade,
+                proxy,
+                public,
+                inner,
+                cluster,
+                key,
+                dir,
+            }
+        }
+
+        async fn stop(self) {
+            drop((self.proxy, self.public, self.inner));
+            if let Ok(f) = Arc::try_unwrap(self.facade) {
+                f.shutdown().await;
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     /// A scoped key mints a token; the token pushes to its own partition and
     /// is refused another, by the broker, with the scope the proxy handed it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -713,87 +832,9 @@ mod tests {
         use queen_proxy::store::data;
         use serde_json::json;
 
-        // The proxy's own settings come from the environment; this one is
-        // read by nothing else in this process.
-        std::env::set_var("QUEEN_PROXY_JWT_SECRET", "scope-e2e-secret-of-some-length");
-        std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
-        let dir = std::env::temp_dir().join(format!(
-            "queen-proxy-embed-scope-{}-{}",
-            std::process::id(),
-            uuid_free_suffix()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let facade = Arc::new(
-            crate::rsm::facade::real::RaftFacade::open(&crate::rsm::facade::RsmBuildCtx {
-                data_dir: dir.display().to_string(),
-                notifier: crate::notify::Notifier::new(false),
-                disk_high_pct: 99.0,
-                disk_low_pct: 98.0,
-            })
-            .expect("open facade"),
-        );
-        let rsm: Arc<dyn crate::rsm::facade::Rsm> = facade.clone();
-        let mut cfg = crate::config::load();
-        cfg.tenancy_header = true;
-        let state =
-            crate::handlers::raft::build_raft_state_with(&cfg, Some(rsm.clone())).expect("state");
-        let mut auth = crate::config::load().auth;
-        auth.enabled = false;
-        let inner = crate::handlers::raft::build_raft_router(
-            state,
-            crate::auth::Authenticator::new(auth),
-            true,
-        );
-        let (proxy, _public) = super::public_router(rsm, inner).expect("embedded proxy");
-
-        // A tenant, its cluster and a device role, in the proxy's store (the
-        // broker's own KV).
+        let binary = Binary::start("scope", |rsm| rsm).await;
+        let (proxy, cluster) = (binary.proxy.clone(), &binary.cluster);
         let store = proxy.store.clone();
-        let mut tries = 0;
-        while data::seed_default_plans(&store).await.is_err() {
-            tries += 1;
-            assert!(tries < 200, "the KV never answered");
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        // The proxy seeds its own cell at boot, concurrently: an upsert that
-        // loses that race is simply run again.
-        let spec = data::CellSpec {
-            slug: "local".into(),
-            region: "local".into(),
-            base_url: "inprocess://self".into(),
-            class: "shared".into(),
-            capacity_slots: 1,
-            cell_secret: None,
-        };
-        let mut cell = data::upsert_cell(&store, &spec).await;
-        for _ in 0..20 {
-            if cell.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            cell = data::upsert_cell(&store, &spec).await;
-        }
-        let cell = cell.expect("cell");
-        let out = data::bootstrap_tenant(
-            &store,
-            &data::Bootstrap {
-                tenant_slug: "acme".into(),
-                tenant_name: None,
-                cluster_slug: "acme".into(),
-                plan_code: "pro".into(),
-                cell: Some(cell),
-                admin_email: "admin@acme.test".into(),
-                password: None,
-                key_name: None,
-            },
-        )
-        .await
-        .expect("tenant");
-        let data::Lookup::Found(cluster) =
-            data::cluster_row(&store, &data::ClusterKey::Slug("acme".into())).await
-        else {
-            panic!("the cluster resolves");
-        };
         let role_key = queen_proxy::auth::generate_api_key("test");
         data::ensure_scoped_key(
             &store,
@@ -886,15 +927,207 @@ mod tests {
             "its own commands: {s}"
         );
         // The tenant's whole-cluster key still reaches every partition.
-        let admin = out["api_key"].as_str().unwrap();
-        let (s, v) = send(Method::POST, "/api/v1/push", admin, Some(push("dev2"))).await;
+        let (s, v) = send(
+            Method::POST,
+            "/api/v1/push",
+            &binary.key,
+            Some(push("dev2")),
+        )
+        .await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
 
         drop(proxy);
-        if let Ok(f) = Arc::try_unwrap(facade) {
-            f.shutdown().await;
+        binary.stop().await;
+    }
+
+    /// Sub-cluster 1 of a cell, as its other nodes reach it: it holds the queue
+    /// `billing.orders` of 5,000 bytes, or is down.
+    fn with_billing(
+        own: Arc<dyn crate::rsm::facade::Rsm>,
+        down: Arc<std::sync::atomic::AtomicBool>,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<dyn crate::rsm::facade::Rsm> {
+        use crate::rsm::facade::{ApiOut, RsmError};
+        use std::sync::atomic::Ordering::SeqCst;
+        let billing = crate::rsm::tests::parts::Part::new(move |_, req| {
+            if req.path != "/api/v1/resources/queues" {
+                return Some(Err(RsmError::NoLeader));
+            }
+            asked.fetch_add(1, SeqCst);
+            if down.load(SeqCst) {
+                return Some(Err(RsmError::NoLeader));
+            }
+            let row = r#"{"name":"billing.orders","partitions":3,"retainedBytes":5000}"#;
+            Some(Ok(ApiOut::json(200, format!(r#"{{"queues":[{row}]}}"#))))
+        });
+        Arc::new(crate::rsm::facade::groups::GroupRouter::with_namespaces(
+            vec![own, Arc::new(billing)],
+            1,
+            Default::default(),
+        ))
+    }
+
+    /// While a sub-cluster is down, a tenant reads through the proxy that its
+    /// lists are not whole, and never which sub-cluster it is: not in a header,
+    /// not in a body, on none of the reads, whatever mark it sends itself.
+    /// (`/api/v1/status` is not here: the proxy keeps it for operators.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_tenant_reads_that_a_list_is_not_whole_and_no_number() {
+        let down = Arc::new(true.into());
+        let binary = Binary::start("incomplete", |own| {
+            with_billing(own, down, Default::default())
+        })
+        .await;
+        let bearer = format!("Bearer {}", binary.key);
+        let push = serde_json::json!({"items": [{"queue": "orders", "payload": {"n": 1}}]});
+        let head = [("host", "acme.local"), ("authorization", bearer.as_str())];
+        let (s, v) = call(
+            &binary.public,
+            Method::POST,
+            "/api/v1/push",
+            &head,
+            Some(push),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+
+        let send = |router: Router, path: &'static str, headers: Vec<(&'static str, String)>| async move {
+            let (method, body) = match path {
+                "/api/v1/consumer-groups/positions" => {
+                    (Method::POST, r#"{"consumerGroup":"audit"}"#)
+                }
+                _ => (Method::GET, ""),
+            };
+            let mut req = Request::builder().method(method).uri(path);
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let req = req.header("content-type", "application/json");
+            let resp = queen_proxy::upstream::Upstream::InProcess(router)
+                .call(req.body(Body::from(body)).unwrap())
+                .await
+                .expect("in-process call");
+            let (parts, body) = resp.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.expect("body");
+            (parts, String::from_utf8_lossy(&body).into_owned())
+        };
+        for path in [
+            "/api/v1/messages",
+            "/api/v1/dlq",
+            "/api/v1/traces/names",
+            "/api/v1/resources/queues",
+            "/api/v1/resources/queues?stats=cached",
+            "/api/v1/resources/queues?stats=lanes",
+            "/api/v1/resources/partitions",
+            "/api/v1/resources/overview",
+            "/api/v1/resources/namespaces",
+            "/api/v1/resources/tasks",
+            "/api/v1/consumer-groups",
+            "/api/v1/consumer-groups/lagging",
+            "/api/v1/consumer-groups/positions",
+            "/api/v1/status/queues",
+            "/api/v1/status/analytics",
+            "/api/v1/analytics/queue-lag",
+            "/api/v1/analytics/queue-ops",
+            "/api/v1/analytics/workload",
+            "/api/v1/analytics/retention",
+            "/api/v1/analytics/partition-liveness",
+            "/streams/v1/queries",
+        ] {
+            let program = path.contains("stats=") || path.ends_with("/positions");
+            let want = match program {
+                true => StatusCode::SERVICE_UNAVAILABLE,
+                false => StatusCode::OK,
+            };
+            let tenant = vec![
+                ("host", "acme.local".to_string()),
+                ("authorization", bearer.clone()),
+                (crate::config::TENANT_VIEW_HEADER, "0".to_string()),
+            ];
+            let (parts, body) = send(binary.public.clone(), path, tenant).await;
+            assert_eq!(parts.status, want, "{path}: {body}");
+            assert_eq!(parts.headers["x-queen-incomplete"], "true", "{path}");
+            let number = |name: &axum::http::HeaderName| name.as_str().contains("sub-cluster");
+            assert!(!parts.headers.keys().any(number), "{path}: {parts:?}");
+            assert!(!body.contains("subCluster"), "{path}: {body}");
+            let v: Value = serde_json::from_str(&body).expect("json");
+            if v.is_object() {
+                assert_eq!(v["incomplete"], true, "{path}: {body}");
+            }
+
+            // The same read has the number for the cell's operator, so there
+            // was one to hide.
+            let operator = vec![
+                (TENANT_HEADER, binary.cluster.broker_tenant_uuid.to_string()),
+                (crate::config::TENANT_VIEW_HEADER, "0".to_string()),
+            ];
+            let (parts, body) = send(binary.inner.clone(), path, operator).await;
+            assert_eq!(parts.status, want, "{path}: {body}");
+            assert_eq!(parts.headers["x-queen-sub-clusters-missing"], "1", "{path}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        binary.stop().await;
+    }
+
+    /// A tenant whose queues are in a sub-cluster that is down has its queues:
+    /// the proxy keeps its rows of them and the block on its storage, and the
+    /// tenant does not count as purged. Until 2026-12-28 the list came without
+    /// them, with a 200.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_tenant_with_a_sub_cluster_down_keeps_its_queues_in_the_proxy() {
+        use queen_proxy::store::data;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+        const TOKEN: &str = "the-control-planes-token";
+        // Read by nothing else in this process.
+        std::env::set_var("QUEEN_PROXY_RECONCILE_MS", "100");
+        std::env::set_var("QUEEN_PROXY_CP_TOKEN", TOKEN);
+        let down = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let binary =
+            Binary::start("kept", |own| with_billing(own, down.clone(), asked.clone())).await;
+        let (store, id) = (binary.proxy.store.clone(), binary.cluster.id);
+        let cap = serde_json::json!({"max_retained_bytes": 1000});
+        data::set_limit_override(&store, id, Some(&cap))
+            .await
+            .expect("a cap");
+        let blocked = || binary.proxy.registry.over_storage().contains(&id);
+        for _ in 0..200 {
+            if blocked() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let rows = || async { data::live_queues(&store, id).await.expect("rows") };
+        let has = vec![("billing.orders".to_string(), 3)];
+        assert!(blocked(), "over its cap");
+        assert_eq!(rows().await, has);
+
+        down.store(true, SeqCst);
+        let before = asked.load(SeqCst);
+        // Several passes: a queue that is not listed is swept on the second one.
+        for _ in 0..200 {
+            if asked.load(SeqCst) >= before + 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(asked.load(SeqCst) >= before + 5, "the passes went on");
+        assert_eq!(rows().await, has, "its rows stay");
+        assert!(blocked(), "so does the block");
+
+        let cp = [("x-queen-cp-token", TOKEN)];
+        let tenant = "/api/cp/tenants/acme";
+        let deleting = Some(serde_json::json!({"status": "deleting"}));
+        let status = format!("{tenant}/status");
+        let (s, v) = call(&binary.public, Method::PUT, &status, &cp, deleting).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (s, v) = call(&binary.public, Method::DELETE, tenant, &cp, None).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "not purged: {v}");
+        assert!(data::tenant_by_slug(&store, "acme")
+            .await
+            .unwrap()
+            .is_some());
+        binary.stop().await;
     }
 
     /// A per-test suffix without a uuid crate: nanoseconds since the epoch.

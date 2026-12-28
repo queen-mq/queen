@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::rsm::facade::*;
+use crate::rsm::lives::Lives;
 use crate::rsm::replicator::raft::rpc_client::{self, Fail, HttpClient};
 
 use super::asking::Asking;
@@ -587,6 +588,10 @@ enum Answer {
     Api {
         status: u16,
         body: String,
+        /// [`ApiOut::lives`], which follows the answer in its frame
+        /// ([`frame_of_answer`]).
+        #[serde(skip)]
+        lives: Option<Vec<Lives>>,
     },
     Done,
     /// A namespace move's answer (`crate::rsm::moving::MoveOut`, postcard).
@@ -621,7 +626,28 @@ fn decode<T: for<'de> Deserialize<'de>>(b: &[u8]) -> Result<T, String> {
 pub(crate) async fn serve(group: &dyn Rsm, frame: &[u8]) -> Result<Vec<u8>, String> {
     let (ctx, call) = read_frame(frame)?;
     let answer = run(group, ctx, call).await;
-    encode(&answer)
+    frame_of_answer(&answer)
+}
+
+/// The frame of `answer`. What is newer than the answer itself follows it: a
+/// node of an older build reads the answer and leaves the rest.
+fn frame_of_answer(answer: &Answer) -> Result<Vec<u8>, String> {
+    match answer {
+        Answer::Api {
+            lives: Some(lives), ..
+        } => encode(&(answer, lives)),
+        _ => encode(answer),
+    }
+}
+
+/// The answer off a frame.
+fn read_answer(frame: &[u8]) -> Result<Answer, String> {
+    let (mut answer, rest) =
+        postcard::take_from_bytes::<Answer>(frame).map_err(|e| format!("decode: {e}"))?;
+    if let (Answer::Api { lives, .. }, false) = (&mut answer, rest.is_empty()) {
+        *lives = Some(decode(rest)?);
+    }
+    Ok(answer)
 }
 
 fn values(text: &str) -> Result<Vec<serde_json::Value>, String> {
@@ -945,24 +971,27 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
             path,
             query,
             body,
-        } => match g
-            .api(
-                ctx,
-                ApiReq {
-                    method,
-                    path,
-                    query,
-                    body,
+        } => {
+            let req = ApiReq {
+                method,
+                path,
+                query,
+                body,
+            };
+            // The node that asked waits no longer than this: nor does the walk.
+            let ctx = ReqCtx {
+                part_of_list: super::nsroute::is_list_read(&req),
+                ..ctx
+            };
+            match g.api(ctx, req).await {
+                Ok(o) => Answer::Api {
+                    status: o.status,
+                    body: o.body,
+                    lives: o.lives,
                 },
-            )
-            .await
-        {
-            Ok(o) => Answer::Api {
-                status: o.status,
-                body: o.body,
-            },
-            Err(e) => err(e),
-        },
+                Err(e) => err(e),
+            }
+        }
         Call::Cluster { req } => {
             let req: crate::rsm::catalog::ClusterReq = match serde_json::from_str(&req) {
                 Ok(r) => r,
@@ -1009,6 +1038,7 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
                 Ok(o) => Answer::Api {
                     status: o.status,
                     body: o.body,
+                    lives: o.lives,
                 },
                 Err(e) => err(e),
             }
@@ -1017,6 +1047,7 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
             Ok(o) => Answer::Api {
                 status: o.status,
                 body: o.body,
+                lives: o.lives,
             },
             Err(e) => err(e),
         },
@@ -1153,7 +1184,7 @@ impl RemoteGroup {
             }
             match self.ask(i, frame.clone(), ctx.deadline).await {
                 Ok(answer) => {
-                    let answer = decode::<Answer>(&answer).map_err(RsmError::Internal)?;
+                    let answer = read_answer(&answer).map_err(RsmError::Internal)?;
                     // A member that does not lead says so before anything
                     // runs: the next member is asked.
                     if let Answer::Err(WireErr::Retry(_) | WireErr::NoLeader) = &answer {
@@ -1683,14 +1714,21 @@ impl Rsm for RemoteGroup {
             body: req.body,
         };
         match self.send(&ctx, call).await? {
-            Answer::Api { status, body } => Ok(ApiOut::json(status, body)),
+            Answer::Api {
+                status,
+                body,
+                lives,
+            } => Ok(ApiOut {
+                lives,
+                ..ApiOut::json(status, body)
+            }),
             Answer::Err(e) => Err(e.error()),
             other => Err(unexpected(&other)),
         }
     }
     async fn raft_membership(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
         match self.send(&ctx, Call::RaftMembership).await? {
-            Answer::Api { status, body } => Ok(ApiOut::json(status, body)),
+            Answer::Api { status, body, .. } => Ok(ApiOut::json(status, body)),
             Answer::Err(e) => Err(e.error()),
             other => Err(unexpected(&other)),
         }
@@ -1704,7 +1742,7 @@ impl Rsm for RemoteGroup {
         let change =
             serde_json::to_string(&change).map_err(|e| RsmError::Internal(e.to_string()))?;
         match self.send(&ctx, Call::ChangeMembership { change }).await? {
-            Answer::Api { status, body } => Ok(ApiOut::json(status, body)),
+            Answer::Api { status, body, .. } => Ok(ApiOut::json(status, body)),
             Answer::Err(e) => Err(e.error()),
             other => Err(unexpected(&other)),
         }
@@ -1784,6 +1822,39 @@ mod tests {
         }
     }
 
+    /// The node that is asked for its part of a list ends its walk when the one
+    /// that asks stops waiting. Another call it does to its end, as before.
+    #[tokio::test]
+    async fn a_member_ends_the_walk_of_a_list_at_the_time_of_the_call() {
+        use crate::rsm::tests::parts::Part;
+        for (path, ends) in [
+            ("/api/v1/resources/queues", true),
+            ("/streams/v1/queries", true),
+            ("/api/v1/resources/queues/orders", false),
+        ] {
+            let member = Part::new(|ctx, _| {
+                let until = ctx.walks_until().map(|at| at <= ctx.deadline.instant());
+                Some(Ok(ApiOut::json(200, format!("{until:?}"))))
+            });
+            let ctx = ReqCtx::new("acme", Deadline::after(Duration::from_secs(3)));
+            let call = Call::Api {
+                method: "GET".into(),
+                path: path.into(),
+                query: None,
+                body: Vec::new(),
+            };
+            let frame = frame_of(&ctx, call).unwrap();
+            let said = serve(&member, &frame).await.expect("an answer");
+            match decode::<Answer>(&said).expect("an answer") {
+                Answer::Api { body, .. } => {
+                    let want = ends.then_some(true);
+                    assert_eq!(body, format!("{want:?}"), "{path}");
+                }
+                other => panic!("{path}: {other:?}"),
+            }
+        }
+    }
+
     /// During an upgrade a member of the build before reads the frames of a
     /// newer one, and the other way round.
     #[test]
@@ -1811,6 +1882,48 @@ mod tests {
             assert!(!back.placed_here);
         }
         assert!(read_frame(&[]).is_err());
+    }
+
+    /// A part of a list says which namespaces it has across nodes too. A node of
+    /// the build before reads the answer alone, and sends one alone.
+    #[tokio::test]
+    async fn a_part_of_a_list_says_what_it_has_across_builds() {
+        use crate::rsm::tests::parts::Part;
+        let lives = vec![Lives {
+            namespace: "billing".into(),
+            group: 1,
+            version: 2,
+            here: true,
+            changed: false,
+        }];
+        let said = lives.clone();
+        let member = Part::new(move |ctx, _| {
+            Some(Ok(ApiOut {
+                lives: ctx.part_of_list.then(|| said.clone()),
+                ..ApiOut::json(200, "{}")
+            }))
+        });
+        let ctx = ReqCtx::new("acme", Deadline::after(Duration::from_secs(3)));
+        let ask = |path: &str| {
+            let call = Call::Api {
+                method: "GET".into(),
+                path: path.into(),
+                query: None,
+                body: Vec::new(),
+            };
+            frame_of(&ctx, call).unwrap()
+        };
+        let queues = ask("/api/v1/resources/queues");
+        let frame = serve(&member, &queues).await.expect("an answer");
+        let lives_of = |answer: Answer| match answer {
+            Answer::Api { lives, .. } => lives,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(lives_of(read_answer(&frame).unwrap()), Some(lives));
+        assert_eq!(lives_of(decode(&frame).unwrap()), None);
+        let one = ask("/api/v1/resources/queues/q");
+        let frame = serve(&member, &one).await.expect("an answer");
+        assert_eq!(lives_of(read_answer(&frame).unwrap()), None);
     }
 
     /// Where partitions are is asked of a group whose nodes are elsewhere as

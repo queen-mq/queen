@@ -86,7 +86,7 @@ impl GroupRouter {
         let path = req.path.trim_matches('/');
         match (req.method.as_str(), path) {
             ("POST", "streams/v1/queries") => self.stream_register(ctx, req).await,
-            ("GET", "streams/v1/queries") => self.api_everywhere(ctx, req, false).await,
+            ("GET", "streams/v1/queries") => self.read_everywhere(ctx, req).await,
             _ => self.stream_call(ctx, req).await,
         }
     }

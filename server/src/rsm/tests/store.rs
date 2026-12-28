@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::rsm::dedup;
 use crate::rsm::effect::{CursorRow, GarbageScope, GroupMeta, SubscriptionMode};
@@ -226,6 +227,71 @@ fn every_message_path_keyspace_round_trips_through_a_commit() {
         Ok(())
     })
     .unwrap();
+}
+
+/// A walk ends in its middle once its time has passed, and gives no part of what
+/// it read as if it were all: also when whoever walks passes over an error.
+#[test]
+fn a_walk_ends_at_its_time() {
+    const ROWS: u64 = 1_000;
+    let t = TempStore::new();
+    let s = t.s();
+    {
+        let mut w = s.write().unwrap();
+        for pid in 1..=ROWS {
+            let key = keys::queue_partitions("t1", "a", pid);
+            w.put_raw(Keyspace::QueuePartitions, &key, rows::UNIT)
+                .unwrap();
+        }
+        w.commit().unwrap();
+    }
+    // Its time passes at the first row.
+    let walk = |until: Option<Instant>, reverse: bool| {
+        let mut seen = 0;
+        let out = s.read_until(until, |r| {
+            let mut row = |_: &[u8], _: &[u8]| {
+                seen += 1;
+                while until.is_some_and(|at| Instant::now() < at) {
+                    std::thread::yield_now();
+                }
+                true
+            };
+            let prefix = keys::queue_partitions_prefix("t1", "a");
+            let n = match reverse {
+                true => r.scan_rev_raw(Keyspace::QueuePartitions, &[], &prefix, 5_000, &mut row),
+                false => r.scan_raw(Keyspace::QueuePartitions, &[], &prefix, 5_000, &mut row),
+            };
+            // As a walk does that skips a row it cannot read.
+            Ok(n.unwrap_or(0))
+        });
+        (out, seen)
+    };
+    for reverse in [false, true] {
+        let soon = Instant::now() + std::time::Duration::from_millis(20);
+        let (out, seen) = walk(Some(soon), reverse);
+        assert!(matches!(out, Err(StoreError::OutOfTime)), "{out:?}");
+        assert!((1..ROWS / 2).contains(&seen), "it went on for {seen} rows");
+        let (out, seen) = walk(None, reverse);
+        assert_eq!((out.unwrap() as u64, seen), (ROWS, ROWS));
+        let far = Instant::now() + std::time::Duration::from_secs(3_600);
+        let all = s.read_until(Some(far), |r| {
+            let prefix = keys::queue_partitions_prefix("t1", "a");
+            r.scan_raw(
+                Keyspace::QueuePartitions,
+                &[],
+                &prefix,
+                5_000,
+                &mut |_, _| true,
+            )
+        });
+        assert_eq!(all.unwrap() as u64, ROWS);
+    }
+    // Neither does a read of one row begin once it is over.
+    let over = Some(Instant::now());
+    let one = s.read_until(over, |r| {
+        r.get_raw(Keyspace::QueuePartitions, b"x").map(|_| ())
+    });
+    assert!(matches!(one, Err(StoreError::OutOfTime)), "{one:?}");
 }
 
 #[test]
@@ -1337,10 +1403,11 @@ fn every_error_the_store_answers_is_classified_on_purpose() {
     // a decision, never an oversight. `Mdb` and `Io` are the two deliberate
     // "the caller decides" cases, and the conditions that used to hide in them
     // (a failed durable point, `MDB_PANIC`) are named variants now.
-    let cases: [(StoreError, bool, bool); 10] = [
+    let cases: [(StoreError, bool, bool); 11] = [
         (StoreError::NestedRead, true, false),
         (StoreError::ReadersFull { max_readers: 4 }, true, false),
         (StoreError::WriterBusy, true, false),
+        (StoreError::OutOfTime, true, false),
         (
             StoreError::MapFull {
                 used_bytes: 1,

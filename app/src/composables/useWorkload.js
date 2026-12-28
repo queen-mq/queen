@@ -60,11 +60,12 @@ const pad = (n) => String(n).padStart(2, '0')
  * @param {(queue: string) => (string|null)} keyOfQueue maps a queue to the row key
  * @param {string} key the row's key
  * @param {(queue: string) => object} [linesFor] the lines in force for a queue
- * @returns {{lagging: number, maxLag: number|null, groups: number, inactive: number, bad: Array<{group: object, queue: string}>, sev: 'bad'|'warn'|null}}
+ * @returns {{lagging: number, maxLag: number|null, groups: number, inactive: number, unknown: number, bad: Array<{group: object, queue: string}>, sev: 'bad'|'warn'|null}}
  *          `maxLag` is seconds (the list's `maxTimeLag`), null when no group
  *          matched or every one that did is an inactive Kafka group.
  *          `groups` counts every group, `inactive` those; an inactive group
- *          is in none of the other figures (see the header).
+ *          is in none of the other figures (see the header). Nor is one of
+ *          `unknown`: nobody could say whether it is such a group.
  *          `sev` is the worst group, each judged by the lag lines of ITS queue:
  *          a row may hold several queues, and the oldest message of the row
  *          may sit on the one that is expected to run behind.
@@ -74,6 +75,7 @@ export function groupLag(groupsByQueue, keyOfQueue, key, linesFor) {
   let maxLag = null
   let groups = 0
   let inactive = 0
+  let unknown = 0
   let sev = null
   const bad = []
   for (const [q, gs] of groupsByQueue) {
@@ -81,6 +83,7 @@ export function groupLag(groupsByQueue, keyOfQueue, key, linesFor) {
     const lines = lagLines(linesFor, q)
     for (const g of gs) {
       groups++
+      if (g.kind === null) { unknown++; continue }
       if (groupActivity(g, lines) === 'inactive') { inactive++; continue }
       const isLag = g.state === 'Lagging' || (g.partitionsWithLag || 0) > 0
       if (isLag) { lagging++; bad.push({ group: g, queue: q }) }
@@ -90,7 +93,7 @@ export function groupLag(groupsByQueue, keyOfQueue, key, linesFor) {
       if (v && (SEV_RANK[v] > (SEV_RANK[sev] || 0))) sev = v
     }
   }
-  return { lagging, maxLag, groups, inactive, bad, sev }
+  return { lagging, maxLag, groups, inactive, unknown, bad, sev }
 }
 
 /**
@@ -147,10 +150,10 @@ export function severity(row) {
  *
  * @param {object} payload GET /api/v1/analytics/workload response
  * @param {Map<string, Array<object>>} groupsByQueue queue -> consumer-group rows ('' / empty map when unknown)
- * @param {Map<string, {namespace: string, task: string, kafkaTopic?: boolean, feedRead?: boolean}>} queueMeta queue -> its namespace/task, whether the Kafka facade created it, and whether a feed stream reads it
+ * @param {Map<string, {namespace: string, task: string, kafkaTopic?: boolean, feedRead?: boolean, readersUnknown?: boolean}>} queueMeta queue -> its namespace/task, whether the Kafka facade created it, whether a feed stream reads it, and whether its groups may be missing from their list
  * @param {'namespace'|'task'|'queue'} level how the rows are keyed
  * @param {(queue: string) => object} [linesFor] the lines in force for a queue
- * @returns {Array<object>} the payload rows plus name/level/acks/fetched/reads/kafkaOnly/share/ackOk/fill/oldest/lagSev/noGroupExpected/groupsLagging/groupsN/groupsInactive/laggingGroups/touched/sev
+ * @returns {Array<object>} the payload rows plus name/level/acks/fetched/reads/kafkaOnly/share/ackOk/fill/oldest/lagSev/noGroupExpected/readersUnknown/groupsLagging/groupsN/groupsInactive/groupsUnknown/laggingGroups/touched/sev
  */
 export function enrichRows(payload, groupsByQueue, queueMeta, level, linesFor) {
   if (!payload || !Array.isArray(payload.rows)) return []
@@ -168,7 +171,9 @@ export function enrichRows(payload, groupsByQueue, queueMeta, level, linesFor) {
   // say which ones are without a group, so the row is let off only when EVERY
   // group-less queue of it is one of those.
   // A feed stream reads without a consumer group (queuesStore `feedReaders`).
-  const expected = (q) => lagLines(linesFor, q).noReaderOk === true || meta.get(q)?.kafkaTopic === true || meta.get(q)?.feedRead === true
+  // One whose groups may be missing from their list is no alarm either.
+  const unknown = (q) => meta.get(q)?.readersUnknown === true
+  const expected = (q) => lagLines(linesFor, q).noReaderOk === true || meta.get(q)?.kafkaTopic === true || meta.get(q)?.feedRead === true || unknown(q)
   const groupless = new Map()
   if (level !== 'queue') {
     for (const q of meta.keys()) {
@@ -183,6 +188,7 @@ export function enrichRows(payload, groupsByQueue, queueMeta, level, linesFor) {
     const queues = groupless.get(key) || []
     return queues.length > 0 && queues.every(expected)
   }
+  const readersUnknown = (key) => (level === 'queue' ? unknown(key) : (groupless.get(key) || []).some(unknown))
   const tenantReads = readsOf(payload.tenant?.window)
   const fallbackName = level === 'task' ? '(no task)' : '(no namespace)'
   return payload.rows.map((r) => {
@@ -206,9 +212,11 @@ export function enrichRows(payload, groupsByQueue, queueMeta, level, linesFor) {
       oldest: gl.groups ? gl.maxLag : null,
       lagSev: gl.groups ? gl.sev : null,
       noGroupExpected: noGroupExpected(r.key),
+      readersUnknown: readersUnknown(r.key),
       groupsLagging: gl.lagging,
       groupsN: gl.groups,
       groupsInactive: gl.inactive,
+      groupsUnknown: gl.unknown,
       laggingGroups: gl.bad,
       touched: n.queuesTouched > 0,
     }

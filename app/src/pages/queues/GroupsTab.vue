@@ -212,6 +212,7 @@ const said = computed(() => {
         <QSkelRows v-if="isPhone" :rows="9" line="small-row" :cols="['60%', { r: 40 }, '70%', { r: 60 }]" call="GET /api/v1/consumer-groups" />
         <QSkelRows v-else :rows="16" line="gl" :cols="['70%', { w: '74%', cls: 'c-queue' }, null, { r: 26 }, { r: 48 }]" call="GET /api/v1/consumer-groups" />
       </div>
+      <QState v-else-if="!g.rows.value.length && g.lacks.value" title="No consumer group in what was read">There may be some in the part of the cluster that is missing here.</QState>
       <QState v-else-if="!g.rows.value.length" title="No consumer group has read a queue yet">A group appears with the first read that names it. A read that names none shows as queue mode.</QState>
 
       <div v-else ref="box" class="list-s scroll" :role="isPhone ? undefined : 'table'" aria-label="Consumer groups" tabindex="-1">
@@ -245,6 +246,7 @@ const said = computed(() => {
 
       <div v-if="g.loaded.value && g.rows.value.length" class="card-f">
         <template v-if="g.stale.value"><QRing /><span class="ink2">The last read failed. These are the groups of {{ clock(g.stale.value.at) }}.</span></template>
+        <template v-else-if="missing && g.lacks.value"><span class="ink2" role="status">No consumer group called <span class="mono">{{ missing }}</span> in what was read.</span></template>
         <template v-else-if="missing"><span class="ink2" role="status">There is no consumer group called <span class="mono">{{ missing }}</span>.</span></template>
         <template v-else>
           <span>{{ said }}</span>
