@@ -4,7 +4,8 @@
 
   `request!` never retries. It returns {:status s, :body parsed-json}, with
   :served the raft group or sub-cluster that answered when the broker names
-  one (the x-queen-sub-cluster / x-queen-group headers), or throws
+  one (the x-queen-sub-cluster / x-queen-group headers) and :incomplete? true
+  when the answer says that it lacks a part (x-queen-incomplete), or throws
   ex-info whose :type says whether the request can have reached the server:
 
     ::refused  the TCP connection was never established (definite: not sent)
@@ -143,7 +144,9 @@
       (let [resp (.send c req (HttpResponse$BodyHandlers/ofString))]
         (cond-> {:status (.statusCode resp)
                  :body   (parse-body (.body resp))}
-          (served resp) (assoc :served (served resp))))
+          (served resp) (assoc :served (served resp))
+          (= "true" (.orElse (.firstValue (.headers resp) "x-queen-incomplete") nil))
+          (assoc :incomplete? true)))
       (catch HttpConnectTimeoutException e
         (throw (ex-info "connect timeout" {:type ::refused, :msg (str e)})))
       (catch HttpTimeoutException e

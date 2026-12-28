@@ -38,6 +38,7 @@
                                    [dlqops :as dlqops]
                                    [queueopts :as queueopts]
                                    [kvttl :as kvttl]
+                                   [lists :as lists]
                                    [seek :as seek]
                                    [lifecycle :as lifecycle]
                                    [connectors :as connectors]
@@ -86,7 +87,8 @@
    :s3sink   connectors/s3sink-workload   ; W30, the S3 sink
    :duppush  duppush/workload   ; W31, copies of one push sent together (dedup in flight)
    :txnelle  txnelle/workload   ; W32, Elle over /api/v1/transaction
-   :bank     bank/workload})    ; W33, transfers across namespaces (--namespace-groups)
+   :bank     bank/workload      ; W33, transfers across namespaces (--namespace-groups)
+   :lists    lists/workload})   ; W34, a list says when it lacks a part
 
 (def all-faults
   #{:pause :kill :partition :clock :pause-kill :part-kill :bridge :leader-deaf
@@ -977,7 +979,7 @@
     :parse-fn #(mapv keyword (remove str/blank? (str/split % #",")))
     :validate [#(every? #{:push :multi :multi-twice :txn} %) "push, multi, multi-twice, txn"]]
 
-   ["-w" "--workload NAME" "Workload: log (W1), queue (W2), register (W3), counter (W3b), claim (W3c), elle (W4), pipeline (W5), dedup (W6), dlq (W7), retention (W8), streams (W9), timers (W10), locks (W11), semaphore (W11b), failover (W12), feed (W13), kafka (W14), filtered (W15), reading (W16), link (W17), txnmix (W18), feedstream (W19), ephemeral (W20), tenants (W21), scoped (W22), dlqops (W23), queueopts (W24), kvttl (W25), seek (W26), lifecycle (W27), pgsource (W28), pgsink (W29), s3sink (W30), duppush (W31), txnelle (W32), bank (W33)."
+   ["-w" "--workload NAME" "Workload: log (W1), queue (W2), register (W3), counter (W3b), claim (W3c), elle (W4), pipeline (W5), dedup (W6), dlq (W7), retention (W8), streams (W9), timers (W10), locks (W11), semaphore (W11b), failover (W12), feed (W13), kafka (W14), filtered (W15), reading (W16), link (W17), txnmix (W18), feedstream (W19), ephemeral (W20), tenants (W21), scoped (W22), dlqops (W23), queueopts (W24), kvttl (W25), seek (W26), lifecycle (W27), pgsource (W28), pgsink (W29), s3sink (W30), duppush (W31), txnelle (W32), bank (W33), lists (W34)."
     :default :log
     :parse-fn keyword
     :validate [workloads (cli/one-of workloads)]]])
