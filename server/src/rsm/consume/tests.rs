@@ -813,7 +813,7 @@ impl H {
 
 pub(super) fn claims(o: &Outcome) -> Vec<PopClaim> {
     match o {
-        Outcome::Pop(PopOutcome { claims }) => claims.clone(),
+        Outcome::Pop(PopOutcome { claims, .. }) => claims.clone(),
         other => panic!("not a pop outcome: {other:?}"),
     }
 }
@@ -1056,18 +1056,11 @@ fn a_pop_right_behind_a_push_to_a_busy_shard_finds_it() {
         parked.push(h.later(Command::PopWildcard(c)));
     }
 
-    // The serve thread is done with what the loads above woke it for: once it
-    // has seen the nudge it is past the groups it took before. (Still at
-    // `slow` when the lock below is taken, it never took the push's wake, and
-    // the test waited for that for good.)
+    // The serve thread is done with what the loads above woke it for. (Still
+    // at `slow` when the lock below is taken, it never took the push's wake,
+    // and the test waited for that for good.)
     let e = h.e.clone();
-    while !lock(&e.waking.q).gids.is_empty() {
-        std::thread::yield_now();
-    }
-    e.nudge();
-    while lock(&e.waking.q).nudged {
-        std::thread::yield_now();
-    }
+    serve_thread_rests(&e);
 
     // The serve thread is at work on group `slow` until this lets go.
     let slow = {
@@ -1652,6 +1645,157 @@ fn a_parked_pop_is_answered_empty_when_its_wait_ends() {
     let took = start.elapsed();
     assert!(took >= std::time::Duration::from_millis(80), "{took:?}");
     assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}
+
+/// A look in whose very microsecond a wait ends answers it: that look uses up
+/// the pop's due entry, and no other comes for it. Up to 2.12.3 such a pop
+/// stayed parked, and its caller's deadline answered it `timeout`.
+#[test]
+fn a_wait_that_ends_in_the_microsecond_of_a_look_is_answered() {
+    let mut h = H::new("park-exact");
+    h.queue("q", qcfg());
+    assert!(h.wildcard("q", "g", "w1").is_empty());
+    let mut c = h.pop_cmd("q", "g", "w1");
+    c.wait = true;
+    // Far off: only this test's looks get there, never the engine's thread.
+    c.deadline_us = wall_us() + 60_000_000;
+    let end = c.deadline_us - h.e.k.margin_us;
+    h.now = wall_us();
+    let mut rx = h.later(Command::PopWildcard(c));
+    serve_thread_rests(&h.e);
+    h.e.tick(end - 1);
+    assert!(rx.try_recv().is_err(), "its wait is not over");
+    h.e.tick(end);
+    match rx.try_recv() {
+        Ok(Reply::Done {
+            outcome: Outcome::Pop(p),
+            ..
+        }) => assert!(p.claims.is_empty()),
+        other => panic!("its wait is over: {other:?}"),
+    }
+}
+
+/// Two threads look for the pops whose wait is over. One look can come while
+/// the other has the pop out of its line, to see once more whether there is
+/// something for it: that look uses up the pop's due entry and does not find
+/// the pop. It is answered all the same, by the next one.
+#[test]
+fn a_wait_that_ends_while_the_pop_is_out_of_its_line_is_answered() {
+    let mut h = H::new("park-out");
+    h.queue("q", qcfg());
+    assert!(h.wildcard("q", "g", "w1").is_empty());
+    let mut c = h.pop_cmd("q", "g", "w1");
+    c.wait = true;
+    c.deadline_us = wall_us() + 60_000_000;
+    c.wait_until_us = Some(wall_us() + 300_000);
+    h.now = wall_us();
+    let mut rx = h.later(Command::PopWildcard(c));
+    serve_thread_rests(&h.e);
+    let g = super::state::read(&h.e.reg).get(T, "q", "g");
+    let g = g.expect("the group");
+    // No look gets past its first step until this goes.
+    let fence = super::state::write(&h.e.serving);
+    let look = std::thread::spawn({
+        let (e, g) = (h.e.clone(), g.clone());
+        move || e.serve_group(&g)
+    });
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed().as_secs() < 20, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    until("the look takes the pop out", &|| g.parked() == 0);
+    until("the engine's own thread looks when the wait ends", &|| {
+        super::state::lock(&h.e.waking.q).due.is_empty()
+    });
+    assert!(rx.try_recv().is_err(), "nobody had it to answer it");
+    drop(fence);
+    look.join().expect("the look");
+    let got = claims_within(&mut h, &mut rx, 5_000);
+    assert_eq!(got.expect("its wait is over: answered").len(), 0);
+}
+
+/// Every answer that found nothing says whether its group conflates: what is
+/// stored, not what the pop asks. A follower that sent the pop on answers from
+/// it alone, however far behind it is.
+#[test]
+fn an_answer_that_found_nothing_says_whether_its_group_conflates() {
+    fn said(r: Reply) -> Option<bool> {
+        match r {
+            Reply::Done {
+                outcome: Outcome::Pop(p),
+                ..
+            } if p.claims.is_empty() => p.conflation,
+            other => panic!("it found nothing: {other:?}"),
+        }
+    }
+    let mut h = H::new("says-conflation");
+    h.queue("q", qcfg());
+    h.create_partition("q", "p0");
+    for (group, on) in [("each", false), ("latest", true)] {
+        for asks in [on, true, false] {
+            let case = format!("{group}, asked {asks}");
+            let cmd = |h: &mut H, wait: bool, ends: i64| {
+                let mut c = h.pop_cmd("q", group, "w1");
+                c.conflate = asks;
+                c.wait = wait;
+                c.deadline_us = ends;
+                c
+            };
+            let now = wall_us();
+            let far = now + 60_000_000;
+            h.now = now;
+            // At once: the first of these registers the group.
+            let c = cmd(&mut h, false, far);
+            assert_eq!(said(h.serve(Command::PopWildcard(c))), Some(on), "{case}");
+            // By a partition's name, one that is there and one that is not.
+            for name in ["p0", "nowhere"] {
+                let mut c = cmd(&mut h, false, far);
+                c.partition = Some(name.into());
+                let r = h.serve(Command::PopPinned(c));
+                assert_eq!(said(r), Some(on), "{case}, {name}");
+            }
+            // Too late to look at all.
+            let c = cmd(&mut h, false, now);
+            assert_eq!(said(h.serve(Command::PopWildcard(c))), Some(on), "{case}");
+            // After a wait.
+            let mut c = cmd(&mut h, true, far);
+            c.wait_until_us = Some(now + 20_000);
+            let rx = h.later(Command::PopWildcard(c));
+            let r = rx.blocking_recv().expect("answered");
+            assert_eq!(said(r), Some(on), "{case}");
+        }
+    }
+    // The group goes while a pop waits, and what it had stored with it.
+    let mut c = h.pop_cmd("q", "latest", "w1");
+    c.wait = true;
+    c.deadline_us = wall_us() + 60_000_000;
+    h.now = wall_us();
+    let rx = h.later(Command::PopWildcard(c));
+    h.e.on_effect(
+        &Effect::GroupDelete {
+            tenant: T.into(),
+            queue: "q".into(),
+            group: "latest".into(),
+        },
+        0,
+    );
+    let r = rx.blocking_recv().expect("answered");
+    assert_eq!(said(r), Some(false), "as the pop asked");
+}
+
+/// Returns once the serve thread is done with what it was woken for: once it
+/// has seen the nudge it is past the groups it took before.
+fn serve_thread_rests(e: &Engine) {
+    while !super::state::lock(&e.waking.q).gids.is_empty() {
+        std::thread::yield_now();
+    }
+    e.nudge();
+    while super::state::lock(&e.waking.q).nudged {
+        std::thread::yield_now();
+    }
 }
 
 /// What `rx` answers within `ms`, checkpoints committing meanwhile.

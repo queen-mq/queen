@@ -92,6 +92,18 @@ impl QueenError {
         }
     }
 
+    /// The broker did not have the answer by the call's deadline (its 503 of
+    /// code `timeout`). Of a poll it says nothing but that: the next one asks
+    /// again, and what this one had leased comes back when the lease ends.
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            QueenError::Status {
+                code: 503, body, ..
+            } => serde_json::from_str::<Value>(body).is_ok_and(|v| v["code"] == "timeout"),
+            _ => false,
+        }
+    }
+
     /// How long the broker asked to wait, if it did.
     pub fn retry_after_ms(&self) -> Option<u64> {
         match self {
@@ -723,6 +735,22 @@ pub trait QueenApi: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_answer_is_told_from_the_other_errors() {
+        let e = |code: u16, body: &str| QueenError::Status {
+            code,
+            body: body.into(),
+            retry_after_ms: Some(1_000),
+        };
+        let late = r#"{"error":"the request deadline elapsed","code":"timeout"}"#;
+        assert!(e(503, late).is_timeout());
+        assert!(!e(500, late).is_timeout());
+        assert!(!e(503, r#"{"error":"a timeout","code":"no_leader"}"#).is_timeout());
+        assert!(!e(503, r#""timeout""#).is_timeout());
+        assert!(!e(503, "timeout").is_timeout());
+        assert!(!QueenError::Transport("timeout".into()).is_timeout());
+    }
 
     #[test]
     fn a_fenced_put_says_forever_expect_and_required() {

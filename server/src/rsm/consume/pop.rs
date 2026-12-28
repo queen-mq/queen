@@ -175,11 +175,7 @@ pub(crate) fn claim_one<R: Reads + ?Sized>(
     let budget = budget.max(1);
     let tail = pi.tail;
     let log_start = pi.log_start;
-    // The STORED policy wins over the request.
-    let conflate = match &cfg.meta {
-        Some(m) => m.conflation,
-        None => req.conflate,
-    };
+    let conflate = cfg.conflates(req.conflate);
     let q = &cfg.queue;
     let has_live = tail >= log_start as i64;
 
@@ -605,6 +601,18 @@ fn off_runtime<T>(f: impl FnOnce() -> T) -> T {
 }
 
 impl Engine {
+    /// Whether the group `c` names conflates ([`GroupCfg::conflates`]): the
+    /// one the look stopped at, else the registry's. A group this engine does
+    /// not hold is not registered, or not looked at yet: the request's own
+    /// value.
+    fn conflates(&self, c: &PopCommand, place: Option<&Place>) -> bool {
+        if let Some(p) = place {
+            return p.g.cfg().conflates(c.conflate);
+        }
+        let g = super::state::read(&self.reg).get(&c.tenant, &c.queue, &c.group);
+        g.map_or(c.conflate, |g| g.cfg().conflates(c.conflate))
+    }
+
     /// A pop command (the three entry points).
     pub(crate) fn pop(
         &self,
@@ -614,7 +622,7 @@ impl Engine {
         sink: &mut Option<oneshot::Sender<Reply>>,
     ) -> std::result::Result<Option<Reply>, Refusal> {
         if expired(c, now, self.k.margin_us) {
-            return Ok(Some(Engine::empty_pop()));
+            return Ok(Some(Engine::empty_pop(self.conflates(c, None))));
         }
         let qlog = self.log_reader();
         let gen = self.gen.load(Ordering::Acquire);
@@ -641,7 +649,7 @@ impl Engine {
         match step {
             PopStep::Taken => Ok(None),
             PopStep::Refuse(r) => Err(r),
-            PopStep::Walked(walk, place) => {
+            PopStep::Walked(walk, mut place) => {
                 let Walk {
                     claims,
                     deps,
@@ -657,7 +665,8 @@ impl Engine {
                     // Nothing: hold a long poll (its group's registration
                     // commits meanwhile), answer the rest empty — once a
                     // registration it made is durable.
-                    if let (true, Some(place)) = (c.wait && kind != Kind::Discover, place) {
+                    let waits = c.wait && kind != Kind::Discover && sink.is_some();
+                    if let Some(place) = place.take_if(|_| waits) {
                         if let Some(tx) = sink.take() {
                             #[cfg(test)]
                             self.parking();
@@ -666,11 +675,13 @@ impl Engine {
                         }
                     }
                     if deps.cats.is_empty() {
-                        return Ok(Some(Engine::empty_pop()));
+                        let on = self.conflates(c, place.as_ref());
+                        return Ok(Some(Engine::empty_pop(on)));
                     }
                 }
+                let conflation = claims.is_empty().then(|| self.conflates(c, place.as_ref()));
                 let reply = Reply::Done {
-                    outcome: Outcome::Pop(PopOutcome { claims }),
+                    outcome: Outcome::Pop(PopOutcome { claims, conflation }),
                     at: None,
                 };
                 Ok(self.answer(reply, deps, sink))
@@ -1405,7 +1416,7 @@ impl Engine {
             return None;
         }
         if expired(&w.cmd, now, self.k.margin_us) {
-            let _ = w.sink.send(Engine::empty_pop());
+            w.found_nothing(Some(&g.cfg()));
             return None;
         }
         // Not leading any more, or draining to hand the leadership over: a
@@ -1513,9 +1524,14 @@ impl Engine {
             }
             return Some(w);
         }
+        let conflation = walk
+            .claims
+            .is_empty()
+            .then(|| g.cfg().conflates(w.cmd.conflate));
         let reply = Reply::Done {
             outcome: Outcome::Pop(PopOutcome {
                 claims: walk.claims,
+                conflation,
             }),
             at: None,
         };

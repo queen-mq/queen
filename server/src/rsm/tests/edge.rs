@@ -2,11 +2,12 @@
 //! waits for before it answers, and how its commands reach the leader.
 //!
 //! - **answer at commit** ([`a_follower_knows_a_reply_committed_with_its_term_or_superseded`],
-//!   [`only_pushes_and_acks_that_render_from_their_outcome_answer_at_commit`]):
-//!   a push or an ack answered by the leader is answered by the follower once
-//!   it knows the entry committed with the reply's term — a reply whose index
-//!   holds another term's entry (Jepsen W3c) is `Superseded`, never answered;
-//!   pops and duplicate pushes still wait for the follower's own apply.
+//!   [`only_what_renders_from_its_outcome_is_answered_at_commit`]):
+//!   a push, an ack or a pop that found nothing, answered by the leader, is
+//!   answered by the follower once it knows the entry committed with the
+//!   reply's term — a reply whose index holds another term's entry (Jepsen
+//!   W3c) is `Superseded`, never answered; pops with claims and duplicate
+//!   pushes still wait for the follower's own apply.
 //! - **batched forwarding** ([`a_follower_serves_push_pop_ack_over_its_streams`]):
 //!   the follower's commands travel over its streams to the leader, and the
 //!   whole push/pop/ack round trip works through them, duplicate included.
@@ -21,7 +22,9 @@ use serde_json::Value;
 use crate::encryption::Encryption;
 use crate::rsm::apply::SystemClock;
 use crate::rsm::batcher::{Command, Reply};
-use crate::rsm::entry::{encode_entry, AckOutcome, Outcome, PopOutcome, PushOutcome, PushVerdict};
+use crate::rsm::entry::{
+    encode_entry, AckOutcome, Outcome, PopClaim, PopOutcome, PushOutcome, PushVerdict,
+};
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{AckReq, Deadline, PopReq, PushReq, ReqCtx, Rsm};
 use crate::rsm::qlog::{Fsync, QLogOptions};
@@ -345,6 +348,37 @@ fn push_cmd() -> Command {
     })
 }
 
+/// The three ways to pop.
+fn pop_cmds() -> [Command; 3] {
+    let c = crate::rsm::planner::PopCommand {
+        request_id: [6; 16],
+        tenant: "t".into(),
+        queue: "q".into(),
+        partition: None,
+        group: "g".into(),
+        worker: "w".into(),
+        budget: 1,
+        max_parts: 1,
+        lease_seconds: 60,
+        auto_ack: false,
+        conflate: false,
+        sub: Default::default(),
+        skip_window_debounce: false,
+        namespace: String::new(),
+        task: String::new(),
+        create_cfg: None,
+        deadline_us: 0,
+        wait: true,
+        wait_us: None,
+        wait_until_us: None,
+    };
+    [
+        Command::PopWildcard(c.clone()),
+        Command::PopPinned(c.clone()),
+        Command::PopDiscover(c),
+    ]
+}
+
 fn done(outcome: Outcome) -> Reply {
     Reply::Done {
         outcome,
@@ -353,7 +387,7 @@ fn done(outcome: Outcome) -> Reply {
 }
 
 #[test]
-fn only_pushes_and_acks_that_render_from_their_outcome_answer_at_commit() {
+fn only_what_renders_from_its_outcome_is_answered_at_commit() {
     let created = PushVerdict::Created {
         pid: 1,
         offset: 0,
@@ -434,13 +468,39 @@ fn only_pushes_and_acks_that_render_from_their_outcome_answer_at_commit() {
         ),
         "an outcome of another kind: no"
     );
+    let found = |claims: Vec<PopClaim>, conflation: Option<bool>| {
+        done(Outcome::Pop(PopOutcome { claims, conflation }))
+    };
     assert!(
-        !RaftFacade::answers_at_commit(
-            &push_cmd(),
-            &done(Outcome::Pop(PopOutcome { claims: Vec::new() }))
-        ),
+        !RaftFacade::answers_at_commit(&push_cmd(), &found(Vec::new(), Some(false))),
         "an outcome of another kind: no"
     );
+    // A pop that found nothing reads nothing here either.
+    for pop in pop_cmds() {
+        for says in [Some(false), Some(true)] {
+            assert!(RaftFacade::answers_at_commit(
+                &pop,
+                &found(Vec::new(), says)
+            ));
+        }
+        assert!(
+            !RaftFacade::answers_at_commit(&pop, &found(Vec::new(), None)),
+            "an older leader does not say whether the group conflates: read here"
+        );
+        let claim = PopClaim {
+            pid: 1,
+            start_offset: 0,
+            end_offset: 0,
+            worker: "w".into(),
+            lease_expires_at_us: Some(1),
+            delivery_attempt: 1,
+            conflated: false,
+        };
+        assert!(
+            !RaftFacade::answers_at_commit(&pop, &found(vec![claim], None)),
+            "a claim's messages are read from this node's queue log"
+        );
+    }
     assert!(!RaftFacade::answers_at_commit(
         &push_cmd(),
         &Reply::Retry { hint: None }

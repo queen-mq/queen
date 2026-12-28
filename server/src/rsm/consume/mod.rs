@@ -1479,10 +1479,14 @@ impl Engine {
         lock(&self.waking.q).clear();
     }
 
-    /// The empty pop answer.
-    pub(crate) fn empty_pop() -> Reply {
+    /// The empty pop answer, of a group that conflates or not
+    /// ([`PopOutcome::conflation`]).
+    pub(crate) fn empty_pop(conflation: bool) -> Reply {
         Reply::Done {
-            outcome: Outcome::Pop(PopOutcome::default()),
+            outcome: Outcome::Pop(PopOutcome {
+                claims: Vec::new(),
+                conflation: Some(conflation),
+            }),
             at: None,
         }
     }

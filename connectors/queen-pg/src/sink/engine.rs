@@ -23,7 +23,9 @@
 //! else: a missing table or column, a revoked privilege, a broken trigger) →
 //! back off and retry, re-reading the table's shape, and NEVER dead-letter: a
 //! dropped column must stall the sink with an error status, not file the
-//! whole queue in the DLQ.
+//! whole queue in the DLQ. A *late poll* (the broker's 503 `timeout`: a node
+//! that is behind its leader, an election) is none of these: the worker polls
+//! again, and only the third in a row is shown as a failure.
 //!
 //! **Leases.** A batch extends its leases every third of `leaseSeconds`
 //! while an attempt is in flight (a slow statement, a long isolation) and
@@ -61,12 +63,17 @@ use crate::config::SinkMode;
 use crate::error::{Error, Result};
 use crate::pg::catalog::{table_info, TableInfo};
 use crate::pg::connect::{classify, connect, EgressPolicy};
-use crate::queen::{AckItem, AckRequest, AckStatus, PopRequest, Popped};
+use crate::queen::{AckItem, AckRequest, AckStatus, PopRequest, Popped, QueenError};
 use crate::stop::Stop;
 
 /// The long poll of a pop: the broker answers as soon as messages are ready,
 /// at the latest after this.
 pub const POP_WAIT_MS: u64 = 10_000;
+
+/// Polls in a row that the broker does not answer in time until the sink is
+/// shown as failing: each lasts [`POP_WAIT_MS`], so half a minute without an
+/// answer. One late answer now and then is not a failing sink.
+const LATE_POLLS: u32 = 3;
 
 /// Back-off of a failing worker (connect, pop, a batch that keeps failing):
 /// 1 s doubling to 30 s, reset by the first success.
@@ -595,6 +602,8 @@ pub(super) struct Worker {
     conn: Option<Conn>,
     /// Whether this worker's last step failed (counted in `Shared::failing`).
     failing: bool,
+    /// Polls in a row that the broker did not answer in time.
+    late_polls: u32,
     backoff: Backoff,
 }
 
@@ -606,6 +615,7 @@ impl Worker {
             stop,
             conn: None,
             failing: false,
+            late_polls: 0,
             backoff: Backoff::new(),
         }
     }
@@ -618,6 +628,18 @@ impl Worker {
             self.sh.failing.fetch_add(1, Ordering::SeqCst);
         }
         self.sh.status.set_phase("error");
+    }
+
+    /// A poll was answered with an error.
+    fn poll_failed(&mut self, e: QueenError) {
+        if e.is_timeout() {
+            self.late_polls += 1;
+            if self.late_polls < LATE_POLLS {
+                tracing::info!(target: "queen-pg", connector = %self.sh.ctx.name, worker = self.id, in_a_row = self.late_polls, "the broker did not answer a poll in time; polling again");
+                return;
+            }
+        }
+        self.failed(&Error::Queen(e));
     }
 
     fn recovered(&mut self) {
@@ -685,10 +707,13 @@ impl Worker {
                 // applied once.
                 _ = self.stop.wait() => return Ok(()),
             };
+            if answer.is_ok() {
+                self.late_polls = 0;
+            }
             match answer {
                 Err(e) => {
                     let wait = e.retry_after_ms().map(Duration::from_millis);
-                    self.failed(&Error::Queen(e));
+                    self.poll_failed(e);
                     let d = wait.unwrap_or_else(|| self.backoff.next_delay());
                     if self.stop.sleep(d).await {
                         return Ok(());

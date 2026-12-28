@@ -535,6 +535,12 @@ pub(crate) struct GroupCfg {
 }
 
 impl GroupCfg {
+    /// Whether the group conflates: its STORED policy wins over the
+    /// request's, which holds only for a group not registered yet.
+    pub fn conflates(&self, requested: bool) -> bool {
+        self.meta.as_ref().map_or(requested, |m| m.conflation)
+    }
+
     /// The subscription instant a first contact seeds from, when the group is
     /// registered (`None`: `all`, the floor).
     pub fn seed_instant(&self) -> Option<i64> {
@@ -557,6 +563,16 @@ pub(crate) struct Waiter {
     pub sink: oneshot::Sender<Reply>,
     /// When it is answered empty; `None` for a pop without a deadline.
     pub until_us: Option<i64>,
+}
+
+impl Waiter {
+    /// Answer it empty. `cfg` is its group's; `None`: the group is gone, and
+    /// its policy with it.
+    pub fn found_nothing(self, cfg: Option<&GroupCfg>) {
+        let asked = self.cmd.conflate;
+        let on = cfg.map_or(asked, |c| c.conflates(asked));
+        let _ = self.sink.send(super::Engine::empty_pop(on));
+    }
 }
 
 /// A command held until the group finished loading (or the leader's pause).

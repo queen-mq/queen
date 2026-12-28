@@ -10,10 +10,11 @@
 //! every other command. The reply comes back with the index its entry landed
 //! at (or the leader's applied index, for an answer from memory), and the
 //! follower waits until it has applied that far itself before it answers — so
-//! a pop reads its payloads from the follower's own queue logs. A push or an ack whose answer renders from its
-//! outcome alone waits less: until the follower knows the entry committed with
-//! the reply's term, one append after the leader's commit, however far behind
-//! its apply runs (`QUEEN_RAFT_FOLLOWER_ANSWER_AT_DONE`, `RaftFacade::submit_offloaded`).
+//! a pop reads its payloads from the follower's own queue logs. A push, an ack
+//! or a pop that found nothing, whose answer renders from its outcome alone,
+//! waits less: until the follower knows the entry committed with the reply's
+//! term, one append after the leader's commit, however far behind its apply
+//! runs (`QUEEN_RAFT_FOLLOWER_ANSWER_AT_DONE`, `RaftFacade::submit_offloaded`).
 //! A read of this node's state after such an answer takes the read barrier,
 //! as a read after another node's answer always had to.
 //!
@@ -98,6 +99,14 @@ const DLQ_HEADERS_MAGIC: &[u8; 4] = b"QDH1";
 /// ([`crate::rsm::planner::PopCommand::wait_us`], kept out of the serde
 /// shape). A leader that predates it lets the pop wait until its deadline.
 const POP_WAIT_MAGIC: &[u8; 4] = b"QPW1";
+
+/// First bytes of what may follow the encoded reply to a pop that found
+/// nothing: one byte, whether its group conflates
+/// ([`crate::rsm::entry::PopOutcome::conflation`], kept out of the outcome's
+/// codec). A follower that predates it never looks past the reply. A leader
+/// that predates it does not send it, and the follower catches up and reads
+/// its own state, as before.
+const POP_CONFLATION_MAGIC: &[u8; 4] = b"QPC1";
 
 fn pop_of(command: &mut Command) -> Option<&mut crate::rsm::planner::PopCommand> {
     match command {
@@ -244,6 +253,13 @@ fn take_stored_forms(rest: &[u8]) -> &[u8] {
 }
 
 fn encode_reply(r: Result<Reply, RsmError>, seen: u64) -> Vec<u8> {
+    let conflation = match &r {
+        Ok(Reply::Done {
+            outcome: Outcome::Pop(p),
+            ..
+        }) => p.conflation,
+        _ => None,
+    };
     let w = match r {
         Ok(Reply::Done { outcome, at }) => WireReply::Done {
             outcome: outcome.encode(),
@@ -269,23 +285,37 @@ fn encode_reply(r: Result<Reply, RsmError>, seen: u64) -> Vec<u8> {
             },
         },
     };
-    postcard::to_stdvec(&w).unwrap_or_default()
+    let mut out = postcard::to_stdvec(&w).unwrap_or_default();
+    if let Some(on) = conflation {
+        out.extend_from_slice(POP_CONFLATION_MAGIC);
+        out.push(u8::from(on));
+    }
+    out
 }
 
 /// The reply a follower got back, as its own batcher would have answered, and
 /// the index it must have applied before it answers from it.
 pub(super) fn decode_reply(b: &[u8]) -> Result<(Reply, u64), RsmError> {
-    let w: WireReply = postcard::from_bytes(b)
+    let (w, rest) = postcard::take_from_bytes::<WireReply>(b)
         .map_err(|e| RsmError::Internal(format!("the leader's reply does not decode: {e}")))?;
     match w {
-        WireReply::Done { outcome, at, seen } => Ok((
-            Reply::Done {
-                outcome: Outcome::decode(&outcome)
-                    .map_err(|e| RsmError::Internal(format!("the leader's outcome: {e:?}")))?,
-                at: at.map(|(index, term)| AppliedAt { index, term }),
-            },
-            at.map_or(seen, |(index, _)| index),
-        )),
+        WireReply::Done { outcome, at, seen } => {
+            let mut outcome = Outcome::decode(&outcome)
+                .map_err(|e| RsmError::Internal(format!("the leader's outcome: {e:?}")))?;
+            if let Outcome::Pop(p) = &mut outcome {
+                p.conflation = rest
+                    .strip_prefix(POP_CONFLATION_MAGIC.as_slice())
+                    .and_then(|b| b.first())
+                    .map(|on| *on != 0);
+            }
+            Ok((
+                Reply::Done {
+                    outcome,
+                    at: at.map(|(index, term)| AppliedAt { index, term }),
+                },
+                at.map_or(seen, |(index, _)| index),
+            ))
+        }
         WireReply::Refused(r) => Ok((Reply::Refused(r), 0)),
         WireReply::Retry { hint } => Ok((Reply::Retry { hint }, 0)),
         WireReply::Error {
@@ -1009,6 +1039,48 @@ mod tests {
             let (mut req, rest) = postcard::take_from_bytes::<SubmitReq>(&bytes).expect("decode");
             take_pop_wait(rest, &mut req.command);
             assert_eq!(pop_of(&mut req.command).expect("a pop").wait_us, wait_us);
+        }
+    }
+
+    /// What a pop that found nothing says of its group travels behind the
+    /// reply, whose own bytes stay what an older follower reads. An older
+    /// leader's reply says nothing of it.
+    #[test]
+    fn a_reply_that_found_nothing_says_whether_its_group_conflates() {
+        let reply = |conflation: Option<bool>| Reply::Done {
+            outcome: Outcome::Pop(crate::rsm::entry::PopOutcome {
+                claims: Vec::new(),
+                conflation,
+            }),
+            at: Some(AppliedAt { index: 9, term: 2 }),
+        };
+        let plain = encode_reply(Ok(reply(None)), 12);
+        for says in [None, Some(false), Some(true)] {
+            let bytes = encode_reply(Ok(reply(says)), 12);
+            assert_eq!(&bytes[..plain.len()], &plain[..]);
+            assert_eq!(bytes.len() == plain.len(), says.is_none());
+            // Up to 2.12 a follower decoded the reply with this call.
+            match postcard::from_bytes::<WireReply>(&bytes).expect("an older follower") {
+                WireReply::Done { outcome, at, seen } => {
+                    assert_eq!((at, seen), (Some((9, 2)), 12));
+                    let read = Outcome::decode(&outcome).expect("its outcome");
+                    assert!(matches!(read, Outcome::Pop(p) if p.claims.is_empty()));
+                }
+                _ => panic!("an older follower reads another reply"),
+            }
+            match decode_reply(&bytes).expect("decodes") {
+                (
+                    Reply::Done {
+                        outcome: Outcome::Pop(p),
+                        at: Some(at),
+                    },
+                    upto,
+                ) => {
+                    assert_eq!((at.index, at.term, upto), (9, 2, 9));
+                    assert_eq!((p.claims.len(), p.conflation), (0, says));
+                }
+                other => panic!("{other:?}"),
+            }
         }
     }
 }

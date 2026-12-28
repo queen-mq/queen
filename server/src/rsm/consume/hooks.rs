@@ -698,7 +698,7 @@ impl Engine {
             }
         }
         for w in waiters {
-            let _ = w.sink.send(Engine::empty_pop());
+            w.found_nothing(None);
         }
         match waiting {
             Waiting::Settle => {

@@ -952,6 +952,7 @@ fn every_field_has_its_own_slot() {
             delivery_attempt: 6,
             conflated: true,
         }],
+        conflation: None,
     });
     let mut e = Entry::new(1, 2, 3);
     e.add_command(uuid(1), o, vec![Effect::Noop]).unwrap();

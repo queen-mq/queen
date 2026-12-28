@@ -63,7 +63,7 @@ use crate::rsm::batcher::{
     Batcher, BatcherConfig, Command, CommandTx, MultiPushCommand, Reply, Submission,
 };
 use crate::rsm::effect::{Pid, QueueConfig};
-use crate::rsm::entry::{Outcome, PopClaim, PushVerdict, RequestId};
+use crate::rsm::entry::{Outcome, PopClaim, PopOutcome, PushVerdict, RequestId};
 use crate::rsm::link::wire::Placement;
 use crate::rsm::planner::timers::{
     check_payloads, list_limit, list_row_json, parse_timer_ops, peek_json, timers_results, TimerOp,
@@ -1707,13 +1707,14 @@ impl RaftFacade {
     /// A cluster node's submit: planned here while this node leads, otherwise
     /// sent to the leader as a prepared command. A `Done` reply is returned
     /// once THIS node has applied its entry, so the caller renders it from
-    /// local state exactly as on the leader — or, for a push or an ack whose
-    /// answer renders from the outcome alone ([`RaftFacade::answers_at_commit`]),
-    /// once this node knows the entry committed with the reply's term, which
-    /// is one append after the leader commits instead of wherever this node's
-    /// apply has got to. Leader changes, a lost answer, "not leader" replies
-    /// and a batcher's `unavailable` refusals ([`RaftFacade::retries_refusal`])
-    /// are retried (same request id) until the deadline.
+    /// local state exactly as on the leader — or, for a push, an ack or a pop
+    /// that found nothing, whose answer renders from the outcome alone
+    /// ([`RaftFacade::answers_at_commit`]), once this node knows the entry
+    /// committed with the reply's term, which is one append after the leader
+    /// commits instead of wherever this node's apply has got to. Leader
+    /// changes, a lost answer, "not leader" replies and a batcher's
+    /// `unavailable` refusals ([`RaftFacade::retries_refusal`]) are retried
+    /// (same request id) until the deadline.
     async fn submit_offloaded(&self, ctx: &ReqCtx, command: &Command) -> Result<Reply, RsmError> {
         use crate::rsm::replicator::raft::{Landed, RemoteError};
         use crate::rsm::replicator::Role;
@@ -1912,8 +1913,11 @@ impl RaftFacade {
     /// alone (the consumption ones are the engine's, answered from the
     /// leader's memory: `at` is their checkpoint's entry, or `None`). Not a
     /// push with a duplicate (its answer reads the original message id from
-    /// this node's queue log), and never a pop (its answer reads the claimed
-    /// payloads from this node's own state).
+    /// this node's queue log), and not a pop with claims (its answer reads
+    /// their payloads from this node's own state). A pop that found nothing
+    /// has nothing to read here once the leader said whether its group
+    /// conflates: a node that fell behind says "nothing" as soon as it knows,
+    /// where it used to wait for its own apply and answer `timeout`.
     pub(crate) fn answers_at_commit(command: &Command, reply: &Reply) -> bool {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             crate::config::env_bool("QUEEN_RAFT_FOLLOWER_ANSWER_AT_DONE", true)
@@ -1945,6 +1949,13 @@ impl RaftFacade {
                     ..
                 },
             ) => true,
+            (
+                Command::PopWildcard(_) | Command::PopPinned(_) | Command::PopDiscover(_),
+                Reply::Done {
+                    outcome: Outcome::Pop(p),
+                    ..
+                },
+            ) => p.claims.is_empty() && p.conflation.is_some(),
             _ => false,
         }
     }
@@ -4278,6 +4289,8 @@ impl RaftFacade {
         // The leader said that the group filters this queue, and this node has
         // looked up the group's own queue again.
         let mut looked_again = false;
+        // The last answer that found nothing, for what it says of the group.
+        let mut nothing = PopOutcome::default();
         let mut attempt: u32 = 0;
         loop {
             // PLAN_RAFT_DRAIN_FIX P1.1: a re-poll that cannot come back before the
@@ -4291,7 +4304,7 @@ impl RaftFacade {
                         &group,
                         &worker,
                         auto_ack,
-                        Vec::new(),
+                        nothing,
                         options.conflate_requested,
                         last_plan,
                         filtered,
@@ -4385,9 +4398,9 @@ impl RaftFacade {
                 &crate::rsm::dbgctr::C.pop_h_submit_us,
                 t_submit.elapsed().as_micros() as u64,
             );
-            let claims = match reply {
+            let found = match reply {
                 Reply::Done { outcome, .. } => match outcome {
-                    Outcome::Pop(o) => o.claims,
+                    Outcome::Pop(o) => o,
                     other => {
                         return Err(RsmError::Internal(format!(
                             "pop got a non-pop outcome: {other:?}"
@@ -4398,7 +4411,9 @@ impl RaftFacade {
                 // it moved away. This call's router asked the catalog, which
                 // still sends it here: the queue is nowhere, and a pop of it
                 // finds nothing.
-                Reply::Refused(r) if ctx.placed_here && here::asks_the_home(&r) => Vec::new(),
+                Reply::Refused(r) if ctx.placed_here && here::asks_the_home(&r) => {
+                    PopOutcome::default()
+                }
                 // This node had not applied that the group filters the queue.
                 // It catches up and pops the queue the group reads. Once: a
                 // second refusal is answered, and the client asks again.
@@ -4417,17 +4432,18 @@ impl RaftFacade {
                 other => return Err(reply_error(other)),
             };
 
-            if claims.is_empty() {
+            if found.claims.is_empty() {
                 crate::rsm::dbgctr::inc(&crate::rsm::dbgctr::C.pop_h_submit_empty, 1);
-            }
-            if !claims.is_empty() {
+                nothing = found;
+            } else {
                 if let (true, Some(plan)) = (options.auto_parts, last_plan.as_mut()) {
                     // The echo reports the width the engine used.
-                    plan.partitions = claims.len().min(u32::MAX as usize) as u32;
+                    plan.partitions = found.claims.len().min(u32::MAX as usize) as u32;
                 }
                 if auto && !auto_ack {
                     // The lease's drain clock starts (the batch's input).
-                    let n: u64 = claims
+                    let n: u64 = found
+                        .claims
                         .iter()
                         .map(|c| c.end_offset.saturating_sub(c.start_offset) + 1)
                         .sum();
@@ -4442,7 +4458,7 @@ impl RaftFacade {
                         &group,
                         &worker,
                         auto_ack,
-                        claims,
+                        found,
                         options.conflate_requested,
                         last_plan,
                         filtered,
@@ -4465,7 +4481,7 @@ impl RaftFacade {
                         &group,
                         &worker,
                         auto_ack,
-                        Vec::new(),
+                        nothing,
                         options.conflate_requested,
                         last_plan,
                         filtered,
@@ -4491,7 +4507,7 @@ impl RaftFacade {
                         &group,
                         &worker,
                         auto_ack,
-                        Vec::new(),
+                        nothing,
                         options.conflate_requested,
                         last_plan,
                         filtered,
@@ -4522,7 +4538,7 @@ impl RaftFacade {
                         &group,
                         &worker,
                         auto_ack,
-                        Vec::new(),
+                        nothing,
                         options.conflate_requested,
                         last_plan,
                         filtered,
@@ -4543,13 +4559,13 @@ impl RaftFacade {
         group: &str,
         worker: &str,
         auto_ack: bool,
-        claims: Vec<PopClaim>,
+        found: PopOutcome,
         requested: Option<bool>,
         plan: Option<super::autopilot::Plan>,
         filtered: bool,
     ) -> Result<PopOut, RsmError> {
         let on = self
-            .effective_conflation(ctx, queue, group, &claims, requested)
+            .effective_conflation(ctx, queue, group, &found, requested)
             .await;
         let conflict = group != QUEUE_MODE_GROUP && matches!(requested, Some(r) if r != on);
         let echo = PopEcho {
@@ -4558,14 +4574,17 @@ impl RaftFacade {
             plan,
             filtered,
         };
-        self.render_claims(ctx, queue, group, worker, auto_ack, claims, echo)
+        self.render_claims(ctx, queue, group, worker, auto_ack, found.claims, echo)
             .await
     }
 
     /// The group's EFFECTIVE conflation policy for this answer (§3.3). With claims
     /// it is what they applied: the planner already let the stored policy win,
     /// or used the request's when this pop registered the group. Without, it is
-    /// the stored policy, or the request's when the group is not registered.
+    /// the stored policy, or the request's when the group is not registered, as
+    /// the leader said it ([`PopOutcome::conflation`]): this node may be behind,
+    /// and what it holds of the group old. Read here only when the leader did
+    /// not say (an older one, or none was asked), once this node caught up.
     /// Queue mode has no group to hang a policy on. A discovery pop spans
     /// queues, so an empty one answers with the request's value.
     async fn effective_conflation(
@@ -4573,14 +4592,17 @@ impl RaftFacade {
         ctx: &ReqCtx,
         queue: &str,
         group: &str,
-        claims: &[PopClaim],
+        found: &PopOutcome,
         requested: Option<bool>,
     ) -> bool {
         if group == QUEUE_MODE_GROUP {
             return false;
         }
-        if !claims.is_empty() {
-            return claims.iter().any(|c| c.conflated);
+        if !found.claims.is_empty() {
+            return found.claims.iter().any(|c| c.conflated);
+        }
+        if let Some(on) = found.conflation {
+            return on;
         }
         let requested = requested.unwrap_or(false);
         if queue.is_empty() {

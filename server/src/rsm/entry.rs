@@ -478,6 +478,13 @@ pub struct PopClaim {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct PopOutcome {
     pub claims: Vec<PopClaim>,
+    /// What an answer without claims says of its group's conflation: the
+    /// stored policy, or the pop's own for a group that has none (claims say
+    /// it themselves, [`PopClaim::conflated`]). It is all such an answer
+    /// needs, so a follower given it answers without its own state. `None`:
+    /// the leader did not say. Never in the codec: a forwarded reply carries
+    /// it behind the outcome (`facade/remote.rs`).
+    pub conflation: Option<bool>,
 }
 
 /// One (partition, group) target of an ack (005). Serde: it rides a
@@ -955,7 +962,10 @@ impl Outcome {
                         conflated: r.bool("conflated")?,
                     });
                 }
-                Outcome::Pop(PopOutcome { claims })
+                Outcome::Pop(PopOutcome {
+                    claims,
+                    conflation: None,
+                })
             }
             tag::ACK => {
                 let n = r.u32("ack results")?;

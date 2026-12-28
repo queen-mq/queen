@@ -464,6 +464,7 @@ pub fn outcome_samples() -> Vec<Outcome> {
                     conflated: true,
                 },
             ],
+            conflation: None,
         }),
         Outcome::Ack(AckOutcome {
             results: vec![AckResult {
@@ -541,6 +542,7 @@ pub fn entry_sample() -> Entry {
                 delivery_attempt: 1,
                 conflated: false,
             }],
+            conflation: None,
         }),
         vec![
             effect_sample(Kind::GroupUpsert),

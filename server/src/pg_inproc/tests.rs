@@ -501,6 +501,24 @@ async fn refusals_are_the_routes_statuses() {
     assert!(matches!(e, QueenError::Status { code: 400, .. }), "{e:?}");
 }
 
+/// A sink tells a poll answered too late from the other errors by what the
+/// broker writes: this is what it writes.
+#[tokio::test]
+async fn a_deadline_that_passed_reaches_the_connectors_as_a_late_answer() {
+    let late = rsm_error(RsmError::Timeout).await;
+    assert!(late.is_timeout() && late.is_retryable(), "{late:?}");
+    for other in [
+        RsmError::NoLeader,
+        RsmError::Retry { leader_hint: None },
+        RsmError::InDoubt,
+        RsmError::Standby,
+        RsmError::Overloaded { retry_after_s: 1 },
+    ] {
+        let e = rsm_error(other).await;
+        assert!(!e.is_timeout(), "{e:?}");
+    }
+}
+
 /// A follower of a cluster with `QUEEN_RAFT_CLIENT_OFFLOAD=false`: it serves
 /// no typed call.
 struct Follower;

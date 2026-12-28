@@ -201,7 +201,10 @@ impl Engine {
         });
         let (out, deps, claims) = res.map_err(Refusal::from_store)?;
         let reply = Reply::Done {
-            outcome: Outcome::Pop(PopOutcome { claims }),
+            outcome: Outcome::Pop(PopOutcome {
+                claims,
+                conflation: None,
+            }),
             at: None,
         };
         let (tx, rx) = oneshot::channel();

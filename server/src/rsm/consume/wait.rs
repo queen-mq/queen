@@ -145,7 +145,8 @@ impl Engine {
                      are answered empty at once (QUEEN_MAX_PARKED_POPS)"
                 );
             }
-            let _ = sink.send(Engine::empty_pop());
+            let on = place.g.cfg().conflates(cmd.conflate);
+            let _ = sink.send(Engine::empty_pop(on));
             return;
         }
         let Place { g, pinned, seq } = place;
@@ -158,7 +159,7 @@ impl Engine {
             until_us,
         });
         if self.line(&g, pinned, |q| q.extend(w.take())).is_none() {
-            let _ = w.expect("not parked").sink.send(Engine::empty_pop());
+            w.expect("not parked").found_nothing(None);
             return;
         }
         self.waking.parked.fetch_add(1, Ordering::AcqRel);
@@ -264,16 +265,18 @@ impl Engine {
                     None => continue,
                 };
                 for pid in woken {
-                    self.serve_line(g, Some(pid));
+                    self.serve_line(g, Some(pid), None);
                 }
             }
         }
-        self.serve_line(g, None);
+        self.serve_line(g, None, None);
     }
 
     /// Serve one line of a group, its oldest pop first, until one finds
-    /// nothing: then there is nothing for those behind it either.
-    fn serve_line(&self, g: &Arc<Group>, pid: Option<Pid>) {
+    /// nothing: then there is nothing for those behind it either. `sweep`: the
+    /// instant of the sweep that serves it, which looks at the line right
+    /// after and answers the waits over by then.
+    fn serve_line(&self, g: &Arc<Group>, pid: Option<Pid>, sweep: Option<i64>) {
         loop {
             let seq = g.wake_seq.load(Ordering::SeqCst);
             let Some(Some(w)) = self.line(g, pid, |q| q.pop_front()) else {
@@ -281,17 +284,24 @@ impl Engine {
             };
             self.waking.parked_sub(1);
             let mut w = self.retry_waiter(g, w, self.now_us());
-            if w.is_none() {
+            let Some(until_us) = w.as_ref().map(|w| w.until_us) else {
                 continue; // answered: the next one
-            }
+            };
             if self
                 .line(g, pid, |q| q.push_front(w.take().expect("one")))
                 .is_none()
             {
-                let _ = w.expect("not parked").sink.send(Engine::empty_pop());
+                w.expect("not parked").found_nothing(None);
                 return;
             }
             self.waking.parked.fetch_add(1, Ordering::AcqRel);
+            // Its wait may have ended while it was out of the line: another
+            // sweep (two threads run them) that came for it then used up its
+            // due entry and did not find it. The next one comes again.
+            let unseen = |at: &i64| sweep.is_none_or(|by| *at > by) && *at <= self.now_us();
+            if let Some(at) = until_us.filter(unseen) {
+                lock(&self.waking.q).due.push(Reverse((at, g.id, pid)));
+            }
             if g.wake_seq.load(Ordering::SeqCst) == seq {
                 return;
             }
@@ -339,7 +349,7 @@ impl Engine {
             // the last look, which so covers what the load brought in.
             let loads = pid.is_none() && lock(&g.st).load == Load::Loading;
             if pid.is_none() {
-                self.serve_line(g, None);
+                self.serve_line(g, None, Some(now));
             }
             let over = self.line(g, *pid, |q| {
                 let (mut over, mut keep) = (Vec::new(), VecDeque::with_capacity(q.len()));
@@ -362,8 +372,9 @@ impl Engine {
             });
             let over = over.unwrap_or_default();
             self.waking.parked_sub(over.len());
+            let cfg = g.cfg();
             for w in over {
-                let _ = w.sink.send(Engine::empty_pop());
+                w.found_nothing(Some(&cfg));
             }
         }
         if !again.is_empty() {

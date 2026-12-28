@@ -1,9 +1,10 @@
 //! Live tests of the sink (PLAN §5): a real PostgreSQL, the in-memory broker
 //! double ([`FakeQueen`]) as the queue.
 //!
-//! Run only when `QUEEN_PG_TEST_DSN` is set (libpq key=value form, e.g.
-//! `host=127.0.0.1 port=55432 user=queen_test password=queen_test_pw
-//! dbname=queen_test`); otherwise every test prints a skip note and passes.
+//! Run only when `QUEEN_PG_TEST_DSN` is set (a URL, as CI sets it, or libpq's
+//! key=value form, e.g. `host=127.0.0.1 port=55432 user=queen_test
+//! password=queen_test_pw dbname=queen_test`); otherwise every test prints a
+//! skip note and passes.
 //! The role must be able to create a schema. Each test works in its own
 //! schema (random suffix) — target tables AND its progress table — dropped at
 //! the end, so the tests run in parallel with each other and with the other
@@ -15,6 +16,7 @@
 //! equal exactly what the progress rows say was applied.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,30 +34,29 @@ const TENANT: &str = "tenant-live";
 
 fn dsn() -> Option<ConnectionSpec> {
     let dsn = std::env::var("QUEEN_PG_TEST_DSN").ok()?;
-    let mut spec = ConnectionSpec {
+    if dsn.trim().is_empty() {
+        return None;
+    }
+    // One it cannot read fails: skipping would pass without a test run.
+    let cfg = tokio_postgres::Config::from_str(&dsn).expect("QUEEN_PG_TEST_DSN does not parse");
+    let host = match cfg.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(h)) => h.clone(),
+        _ => "127.0.0.1".into(),
+    };
+    Some(ConnectionSpec {
         url: None,
-        host: "127.0.0.1".into(),
-        port: 5432,
-        database: String::new(),
-        user: String::new(),
-        password: None,
+        host,
+        port: cfg.get_ports().first().copied().unwrap_or(5432),
+        database: cfg.get_dbname().unwrap_or_default().into(),
+        user: cfg.get_user().unwrap_or_default().into(),
+        password: cfg
+            .get_password()
+            .map(|p| String::from_utf8_lossy(p).into_owned()),
         password_sealed: None,
         ssl_mode: SslMode::Disable,
         ssl_root_cert: None,
         connect_timeout_ms: 5_000,
-    };
-    for kv in dsn.split_whitespace() {
-        let (k, v) = kv.split_once('=')?;
-        match k {
-            "host" => spec.host = v.into(),
-            "port" => spec.port = v.parse().ok()?,
-            "user" => spec.user = v.into(),
-            "password" => spec.password = Some(v.into()),
-            "dbname" => spec.database = v.into(),
-            _ => {}
-        }
-    }
-    Some(spec)
+    })
 }
 
 macro_rules! live {
@@ -893,6 +894,80 @@ async fn stopping_and_restarting_at_random_moments_applies_everything_once() {
     );
     effects_match_progress(&db, "restart").await;
     assert_eq!(db.progress("restart").await, max_offsets(&fake, "stream"));
+    db.drop_schema().await;
+}
+
+/// A poll that the broker answers too late (its 503 of code `timeout`) says
+/// nothing of the sink: it polls again and reports nothing. The third in a row
+/// is a failure, and any other error is one at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_polls_are_a_failure_only_from_the_third_in_a_row() {
+    let spec = live!();
+    let db = Db::new(spec).await;
+    let statement = counters(&db, 5).await;
+    let fake = FakeQueen::new();
+    let sink = new_sink(
+        &db,
+        "late",
+        &fake,
+        "n1",
+        json!({"queue": "late", "table": db.t("counters"), "mode": "sql", "statement": statement,
+               "params": ["$.id"], "batch": 100, "leaseSeconds": 30, "workers": 1}),
+    );
+    let run = start(&sink);
+    let refuse = |body: &str, retry_after_ms: u64| {
+        let e = QueenError::Status {
+            code: 503,
+            body: body.into(),
+            retry_after_ms: Some(retry_after_ms),
+        };
+        fake.inject(FakeCall::Pop, Fault::Fail(e));
+    };
+    let late = r#"{"error":"the request deadline elapsed","code":"timeout"}"#;
+
+    // Two late ones, an answer, two late ones, an answer: nothing is reported.
+    for _ in 0..2 {
+        let before = fake.calls(FakeCall::Pop);
+        refuse(late, 100);
+        refuse(late, 100);
+        // Those two, the poll that was answered, and the one after it.
+        wait_until!(
+            "an answer after the late ones",
+            60,
+            fake.calls(FakeCall::Pop) >= before + 4
+        );
+    }
+    let st = sink.status();
+    assert_eq!(st["phase"], "running", "{st}");
+    assert!(st["error"].is_null() && st["lastError"].is_null(), "{st}");
+
+    // Three: reported, until the next answer.
+    for retry_after_ms in [100, 100, 3_000] {
+        refuse(late, retry_after_ms);
+    }
+    wait_until!("reported", 30, sink.status()["phase"] == "error");
+    let st = sink.status();
+    let said = |e: &Value| e["message"].as_str().unwrap_or_default().to_string();
+    assert!(said(&st["error"]).contains("deadline elapsed"), "{st}");
+    wait_until!("recovered", 30, sink.status()["phase"] == "running");
+    let st = sink.status();
+    assert!(st["error"].is_null(), "{st}");
+    assert!(said(&st["lastError"]).contains("deadline elapsed"), "{st}");
+
+    // Another error: at once.
+    refuse(r#"{"error":"no leader","code":"no_leader"}"#, 3_000);
+    wait_until!("reported", 30, sink.status()["phase"] == "error");
+    let st = sink.status();
+    assert!(said(&st["error"]).contains("no_leader"), "{st}");
+
+    // And the sink applies what comes.
+    for i in 0..10 {
+        fake.push_raw("late", "p", &format!(r#"{{"id":{}}}"#, i % 5), None);
+    }
+    wait_until!("the messages", 60, drained(&fake, "late", "pg-late"));
+    wait_until!("recovered", 30, sink.status()["phase"] == "running");
+    run.stop().await;
+    effects_match_progress(&db, "late").await;
     db.drop_schema().await;
 }
 

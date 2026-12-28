@@ -561,6 +561,7 @@ fn two_commands_cannot_share_a_request_id() {
                 delivery_attempt: 1,
                 conflated: false,
             }],
+            conflation: None,
         }),
         vec![Effect::Noop],
     )
