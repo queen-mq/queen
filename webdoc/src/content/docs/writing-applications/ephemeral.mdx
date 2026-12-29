@@ -60,11 +60,16 @@ verifiedBy:
 # its group was last seen, so its new owner keeps it only for a group seen within that window.
 # handlers/ephemeral.rs writes and reads two more fields per group in the broker-to-broker
 # hand-over (`prefilled`, `seen`), which older brokers ignore. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): ephemeral.rs and handlers/ephemeral.rs: a queue lives
+# with its namespace, and a move drops what is in memory. The page says so. main.rs, config.rs and
+# metrics.rs change nothing it states.
 ---
 
 Ephemeral queues live in memory, outside the log, for request/reply. The worker answers on whatever inbox a request names; the caller makes a private inbox and waits on it. There is no transaction or replay here, and a crash loses what is in flight.
 
 A partition keeps its order while one node owns it. When that node restarts or is cut off from the others, the partition moves to another node, and a message pushed during the move can come out before one pushed just before it. Each consumer group's place moves with the partition: what a group already took is not handed to it again, and what it held unacknowledged comes back.
+
+On a cluster with [sub-clusters](/architecture/sub-clusters/), an ephemeral queue lives where its [namespace](/writing-applications/namespaces/) lives, and any node still takes the call. When that namespace moves to another sub-cluster, the messages in memory at that moment are lost, as in a crash.
 
 The worker:
 
@@ -74,7 +79,7 @@ The caller:
 
 <SdkCode id="caller" />
 
-<Why>a request that waits for an answer ("what is the price of A-1, now?") needs speed more than history. Writing it to disk, replicating it and keeping it for days would cost time for nothing. Ephemeral queues keep the same groups, leases and acks, and skip the log. Use a regular queue for anything that must survive a crash.</Why>
+<Why>A request that waits for an answer ("what is the price of A-1, now?") needs speed more than history. Writing it to disk, replicating it and keeping it for days would cost time for nothing. Ephemeral queues keep the same groups, leases and acks, and skip the log. Use a regular queue for anything that must survive a crash.</Why>
 
 <Fig id="ephemeral-reply" caption="Request and reply over ephemeral queues, with a private inbox." />
 

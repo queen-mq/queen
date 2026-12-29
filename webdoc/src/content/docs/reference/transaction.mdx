@@ -140,13 +140,18 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): facade/real.rs, planner/ and consume/: a step over two
+# sub-clusters, its answers and its reasons are new on the page, each one tried on two
+# sub-clusters. Inside one nothing changes but the reason `limit` of an increment.
 ---
 
 `POST /api/v1/transaction` is the call QueenMQ was built around. It writes a worker's whole step
 (the acks of what it took, the events it produces, the KV state it changes, the timers it sets,
 where a consumer group should read next) as one entry of the replicated log, so all of it applies
 or none of it does. There is no outbox table to poll and no idempotency table to consult before
-you act: the step and its effects are the same write.
+you act: the step and its effects are the same write. A transaction whose parts live in two
+[sub-clusters](/architecture/sub-clusters/) commits whole too: see
+[over two sub-clusters](#over-two-sub-clusters).
 
 It answers HTTP 200 both when it commits (`success: true`) and when it rolls back
 (`success: false` with a `reason`), because a rollback is a verdict about your data, not a failure
@@ -202,7 +207,7 @@ dedup window rolls the whole transaction back** with `reason: "duplicate"`.
 | `partitionId` | yes | The popped message's `partitionId`: a JSON string of digits, as the pop returns it. |
 | `consumerGroup` | no | The group the message was popped for. Default `__QUEUE_MODE__` (queue mode). |
 | `leaseId` | no | The pop's `leaseId`. |
-| `status` | no | `completed` (default), `failed`, `retry` or `dlq`. Any other value reads as `completed`. |
+| `status` | no | `completed` (default; `success`, `acked` and `ok` mean the same), `failed`, `retry` or `dlq`. Any other word counts as `failed`. |
 | `error` | no | The reason recorded on a dead letter (`failed`, `dlq`). |
 
 `failed` counts one attempt: the message is redelivered while the queue's `retryLimit` lasts, each
@@ -299,10 +304,7 @@ branch on what it reads: to act on a value, read it first and put `expect` on th
 is at version N, `expect: 0` while it is absent, and `expect` is mandatory. The `guard` that
 `POST /api/v1/locks` answers is one, with `required: true`, on the row of the lock the caller
 holds: put it in `kv` and the transaction commits only while the lock is still the caller's (the
-SDKs' `.guard(lock)` does that). See [locks](/writing-applications/kv-locks-timers/). A cluster serves `check` from
-format version 5, which it reaches once every node runs a release that has it; before that a
-transaction carrying one answers HTTP 503 with `reason: "kv_check_needs_cluster_version_5"` and has
-written nothing.
+SDKs' `.guard(lock)` does that). See [locks](/writing-applications/kv-locks-timers/).
 
 `ns` matches `^[a-z0-9][a-z0-9._-]{0,63}$`, a key is 1 to 512 bytes with no NUL, and a key may be
 written once per call. A transaction carries at most 64 KV operations naming at most 256 keys.
@@ -317,7 +319,7 @@ written once per call. A transaction carries at most 64 KV operations naming at 
 | `partition` | no | Partition of the fired message, default `Default`. |
 | `delayMs` | schedule | A delay in milliseconds, counted on the leader when it plans the transaction. Zero or negative fires on the next tick. |
 | `txn` | schedule | The fired message's `transactionId`. On a cancel, echoed back. |
-| `payload` | schedule | The message payload, base64. |
+| `payload` | schedule | The message payload: one JSON document, in base64. Anything else is rejected with `timers_payload_not_json`. |
 | `payloadZstd` | no | `true` when `payload` is zstd-compressed; the broker decompresses it. |
 | `headers` | no | The fired message's [headers](/writing-applications/headers/): an object of strings. |
 
@@ -349,7 +351,7 @@ A position set here releases any lease the group holds on that partition. At mos
 position results also carry `opIndex`, their place in their own array. The top-level
 `transactionId` is minted for this call; it is not a dedup key.
 
-From 2.3.0 the route also reads a [binary body](/reference/http/#a-binary-transaction): the same
+The route also reads a [binary body](/reference/http/#a-binary-transaction): the same
 fields with the pushes as compressed frames. It answers in the same shape, with the pushes after
 the other `operations`; the SDKs that send it put the results back in the order above.
 
@@ -458,7 +460,6 @@ A lost `required` KV operation adds the operation that lost:
 | `reason` | HTTP | When | What to do |
 |---|---|---|---|
 | `kv_precondition` | 200 | A `required` KV operation lost. The body adds `failedIndex`, `kvReason`, `version`, `value`. | A marker that exists: the step already happened, and the ack rolled back with it, so ack the input on its own (`POST /api/v1/ack`). A lock's guard that lost: the lock is somebody else's, or gone; stop, do not retry. |
-| `kv_check_needs_cluster_version_5` | 503 | The transaction carries a `check` and a node of the cluster still runs a release without it. | Retry once the upgrade is done. |
 | `duplicate` | 200 | A pushed item's `transactionId` is already in its partition, inside the queue's `dedupWindowSeconds`. | The step already happened. Ack the input on its own; do not retry. |
 | `rejected_ack` | 200 | A fenced ack's lease is not the partition's live lease, or its message is outside the leased batch; an ack's message is not found after the cursor; or the `partitionId` is unknown or belongs to another tenant. | Do not retry: the message is redelivered to whoever holds it, or was already done. |
 | `reserved` | 200 | Another transaction, or the engine's checkpoint, held a cursor this transaction acks or positions for the whole wait. A hold lasts one commit, so the leader tries the transaction again (2 ms first, doubling up to 50 ms between tries) until 100 ms before its deadline (`QUEEN_STMT_TIMEOUT_MS`, 30 s), and answers this only if the cursor stayed held. Nothing was written. | Retry. |
@@ -469,6 +470,7 @@ A lost `required` KV operation adds the operation that lost:
 | `bad_request` | 400 or 200 | 400: the body is not valid JSON of this shape, an operation `type` is missing or not `push`/`ack`, or a timer op is invalid. 200: no parts at all, an inline push without `queue` or `payload`, a non-numeric `partitionId`, an invalid position, or `encrypted` on a timer for a queue that encrypts at rest. | Fix the request. |
 | `timers_server_owned_field` | 400 | A timer op carries `producerSub` or a field starting with `_`. | Remove it. |
 | `timers_too_many_ops`, `timer_horizon_exceeded`, `timers_payload_too_large` | 400 | A timer op is past what `POST /api/v1/timers` takes: more than 256 timer ops, a delay beyond `QUEEN_TIMERS_MAX_HORIZON_S` (90 days), a payload over `QUEEN_TIMERS_MAX_PAYLOAD_BYTES` (1 MiB). | Split the timers, or shorten them. |
+| `timers_payload_not_json` | 400 | A timer's payload isn't one JSON document. | Send JSON. Other bytes fit in a JSON string, as base64 for example. |
 | `kv_*` | 400, 413 | A KV operation fails validation: `kv_bad_request`, `kv_unknown_op`, `kv_bad_namespace`, `kv_bad_key`, `kv_bad_ttl`, `kv_expiry_not_specified`, `kv_bad_expect`, `kv_too_many_ops`, `kv_too_many_keys`, `kv_duplicate_key_in_call`, `kv_tenant_not_an_input`, `kv_get_prefix_not_allowed_in_transaction`; 413 for `kv_key_too_large` and `kv_value_too_large`. | Fix the request. |
 | `source_gone`, `source_mismatch` | 200 | A link's message is no longer kept at its source, or the `transactionId` at that offset is another one. | Push the message instead, or name the right one. |
 | `reading_queue` | 200 | A link into a reading queue, or a push into one. | Push or link to its source. |
@@ -478,10 +480,37 @@ A lost `required` KV operation adds the operation that lost:
 
 Some failures use the engine's error body `{"error", "code"}` instead, with no `reason`: 413
 `name_too_long` (a pushed queue or partition name over the key budget), 400 `bad_request` (a
-`transactionId` over 65,535 bytes), 429 `overloaded` (also from a node near its memory limit; a
-node of 2.11 or older answers that one 503 `memory_pressure`), 503 `retry`, `no_leader` or
+`transactionId` over 65,535 bytes), 429 `overloaded` (also from a node near its memory limit), 503 `retry`, `no_leader` or
 `timeout`, 503 `standby` on a [standby cluster](/manage/standby/), 507 `storage_full`, 500
 `internal`, and the 401/403 of authentication. See [errors](/reference/errors/).
+
+## Over two sub-clusters
+
+When the queues, keys and timers of a transaction live in two [sub-clusters](/architecture/sub-clusters/),
+the request is the same and so is the promise: all of it, or none of it. The node that takes the
+call prepares a part in each, writes one decision, and applies the parts. What is different in the
+response:
+
+- A commit says `"groups": 2`, the number of sub-clusters that took part. The results are in the
+  same order. A result with `"pending": true` belongs to a part that has committed and that its
+  sub-cluster is still applying.
+- A lost KV condition and a duplicate have the reason `cross_vote_no`, and the body has no
+  `failedIndex`, `kvReason`, `version` or `value`. A lost lease is `rejected_ack`, as always.
+
+| `reason` or `code` | HTTP | When | What to do |
+|---|---|---|---|
+| `cross_vote_no` | 200 | One part can't commit. `error` starts with the cause: `duplicate`, `kv_precondition`, or `cross_step_too_large` for a part over 1 MiB (`QUEEN_CROSS_STEP_PART_MAX_BYTES`). | What the cause asks for in [the table above](#rollback-reasons). |
+| `cross_vote_busy` | 200 | Another transaction over two sub-clusters holds a key, a partition or a consumer position this one needs, or a namespace has just moved. Nothing was written. | Send it again. |
+| `cross_step_unsupported` | 400 or 200 | It carries a `link`, a KV read of a key it also writes, a position on a partition that doesn't exist yet, or a position with `offset: null`. | Do that part in a call of its own. |
+| `single_node_cross_step`, `single_node_decider` | 400 | One of the sub-clusters has a single node, so one copy of its data. | Allow it with `QUEEN_SINGLE_NODE_CROSS_STEPS=1`, or keep the two namespaces together. |
+| `outcome_unknown` | 503 | The call ended before its outcome was known. | As after any 503: send it again, with a gate. |
+
+<Aside type="caution">
+{/* FAULT 11, 2026-12-29: remove this when the broker honours a condition without `required` here (planner/cross.rs, `unconditional`). */}
+Over two sub-clusters, a KV condition counts only with `required: true`. An `expect` or a
+`putIfAbsent` without it isn't checked: the write replaces the value that is there, and its result
+says `applied: true`.
+</Aside>
 
 ## Retries
 
@@ -506,8 +535,8 @@ SDK calls too. See [dedup](/writing-applications/push/).
 
 - One call, one tenant. There is no interactive BEGIN and COMMIT: a transaction cannot read a value
   and branch on it. `expect` and `required` are the conditions it can carry.
-- The timer horizon (`QUEEN_TIMERS_MAX_HORIZON_S`, 90 days), the 1 MiB timer payload ceiling and
-  the 256-op cap of `POST /api/v1/timers` are not applied to the `timers` array of a transaction.
+- The `timers` array has the limits of `POST /api/v1/timers`: 256 operations, a horizon of 90 days
+  (`QUEEN_TIMERS_MAX_HORIZON_S`) and payloads up to 1 MiB.
 - Throughput and commit latency, measured against Kafka, Redpanda and Pulsar on the same machines,
   are on the [transactions benchmark](/benchmarks/transactions/).
 - An external side effect, such as an HTTP call to a payment provider, is outside the commit.

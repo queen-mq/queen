@@ -1,0 +1,97 @@
+---
+title: "Namespaces: name what belongs together"
+description: "A namespace holds the queues, KV keys and locks of one application. It lives in one sub-cluster, commits in one log, and is what moves when the cluster grows."
+type: how-to
+tier: use
+sidebar:
+  label: "Namespaces"
+  order: 3.5
+sourceOfTruth:
+  - server/src/namespaces.rs
+  - server/src/rsm/planner/timers.rs
+  - server/src/rsm/planner/moving.rs
+  - server/src/rsm/facade/groups/nsroute.rs
+verifiedBy:
+  - examples/tutorials/run.sh
+  - examples/tutorials/js/book-client-guide.mjs
+  - examples/tutorials/py/book_client_guide.py
+  - examples/tutorials/go/book-client-guide/main.go
+  - examples/tutorials/rust/src/bin/book_client_guide.rs
+  - examples/tutorials/php/book-client-guide.php
+  - examples/tutorials/cpp/book-client-guide.cpp
+---
+
+A namespace is the name of what one application owns: its queues, its KV keys, its locks. You give it when you create them. After that a queue's name is enough, and pushes, pops and acks don't change.
+
+<SdkCode id="namespaces" />
+
+<Why>On a cluster with one log, a namespace groups queues. On a cluster with several [sub-clusters](/architecture/sub-clusters/), it decides where the data lives. Name it early, and you can add machines later without changing the application.</Why>
+
+## What belongs to a namespace
+
+| What | Its namespace |
+| --- | --- |
+| Queue | The one it was created with. See [the three rules](#how-a-queue-gets-its-namespace) below. |
+| Partitions, consumer groups, dead letters, timers | The namespace of their queue. |
+| KV key | Its KV namespace, the `ns` of every KV call. The KV namespace `billing` and the namespace `billing` of a queue are the same one. |
+| Lock, semaphore | The `namespace` option of the lock. Without it, the lock is in the default namespace. |
+| Kafka topic | The topic setting `queen.namespace`. See [Kafka protocol](/reference/kafka/). |
+
+A name uses lowercase letters, digits, `.`, `_` and `-`. It starts with a letter or a digit, has at most 52 characters, and can't start with `queen-`. A queue takes other names too, such as `Shop`, but a namespace with such a name can't move to another sub-cluster.
+
+## How a queue gets its namespace
+
+1. **You create it with one.** `.namespace('billing')` puts the queue in `billing`.
+2. **A push creates it.** The namespace is the part of the queue name before the first dot: `eu.orders.new` goes to `eu`. A name without a dot is its own namespace: `jobs` goes to `jobs`. A pop or a timer that creates a queue follows the same rule.
+3. **You create it without one.** The queue goes to the default namespace, which has an empty name. It can't move on its own: it stays in the tenant's [home sub-cluster](/architecture/sub-clusters/#the-home-of-a-tenant).
+
+To see where a queue is, read `namespace` in `GET /api/v1/resources/queues/<queue>`, or open the queue in the dashboard.
+
+To change it, configure the queue again with the new name. That works as long as both namespaces live in the tenant's home sub-cluster, so it always works on a cluster with one. Once a namespace has moved to another sub-cluster, its queues can't leave it, and the broker returns `namespace_conflict`.
+
+<Why>Queues that existed before you thought about namespaces already have one, from their names. You can move them to a new sub-cluster without renaming or recreating anything.</Why>
+
+## How to choose
+
+- **Keep together what one transaction touches.** Inside a namespace, a transaction is one entry in one log. Across two namespaces it's still all or nothing. It costs more only when they live in [different sub-clusters](/architecture/sub-clusters/#a-transaction-across-two-sub-clusters).
+- **Keep each namespace smaller than a sub-cluster.** One namespace can't be split over two, so its whole load has to fit behind one leader. One namespace per service is a good start: `billing`, `tracking`, `emails`.
+- **Split a service that's too big where its transactions don't cross**, for example into `tracking-eu` and `tracking-us`.
+- **Don't make one per customer.** A customer is a [partition](/writing-applications/queues/). Customers who must not see each other's data are [tenants](/manage/tenants/).
+
+## Calls that name two namespaces
+
+When both namespaces live in the same sub-cluster, every call works as if they were one. When they live in different ones:
+
+| Call | What happens |
+| --- | --- |
+| Transaction | Commits in both or in neither. [What it can't carry](/architecture/sub-clusters/#a-transaction-across-two-sub-clusters) is a short list. |
+| Push to several queues, ack of messages from several queues | Each sub-cluster stores its own part. If one can't answer, the call returns 503 and the other part may be stored: send it again with the same `transactionId`s. |
+| Lists and searches | One merged list. If a sub-cluster doesn't answer, the list says `"incomplete": true`. |
+| A timers call or a KV call over several namespaces, a [feed](/writing-applications/streams/) over several queues | Rejected with `cross_namespace`. Send one call per namespace, or put the timers and the KV writes in a transaction. |
+| A [reading queue](/writing-applications/routing/), a `link`, a stream | The source queue and the target queue must live in the same sub-cluster. A reading queue is rejected with `source_not_found`, a `link` with `cross_step_unsupported`. |
+
+## Save a hop
+
+Every node accepts every call and forwards it to the right sub-cluster, so clients need no change. If you want to skip that hop, set the client's load balancing strategy to `namespace`: it reads the map of namespaces from the broker and sends each call straight to a node that holds the data.
+
+| Client | Setting |
+| --- | --- |
+| JavaScript, PHP | `loadBalancingStrategy: 'namespace'` |
+| Python | `load_balancing_strategy="namespace"` |
+| Go | `LoadBalancingStrategy: "namespace"` |
+| Rust | `LoadBalancingStrategy::Namespace` |
+| C++ | `load_balancing_strategy = "namespace"` |
+
+The default stays `affinity`. A client that can't place a call sends it to any node, as before.
+
+## Traps
+
+- **A push doesn't create a queue in a namespace that has moved.** Once `billing` lives outside the tenant's home sub-cluster, a push to a new queue `billing.refunds` creates it in the home, in the default namespace. Create new queues of a moved namespace with `.namespace('billing')`.
+- **KV names that differ from the queue names.** If the service `shop` keeps its state in the KV namespace `carts`, the two move separately. Bind them with an [alias](/manage/sub-clusters/#before-the-move) before you move `shop`.
+- **A lock without a namespace.** It lives in the tenant's home. A `.guard(lock)` on it still works from any namespace, but the transaction then crosses two sub-clusters.
+
+## See also
+
+- [Sub-clusters](/architecture/sub-clusters/): how one cluster has several leaders, and what a move does.
+- [Scale out with sub-clusters](/manage/sub-clusters/): adding machines and moving a namespace, step by step.
+- [Transactions](/writing-applications/transactions/): acks, pushes and state in one commit.

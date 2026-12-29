@@ -124,11 +124,13 @@ sourceOfTruth:
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written; facade/real/phase2.rs starts a reading queue's catch-up
 # with no instant, and gains a test hook that submits effects. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): every step of this page was run on 3.0 (main.rs,
+# node.rs, cluster.rs, phase2.rs), and its output is of that run.
 ---
 
 A cluster is three copies of the same broker, each on its own machine, each told where the other two are. Together they keep one log. The leader puts every write in that log and sends it to the others, and a write is answered only when a majority of the nodes (two of three) has it on disk. Any node serves any client: it prepares the work of its own clients and sends the leader only the prepared command.
 
-<Why>a machine can die, and with it the disk. With three nodes, losing one costs nothing: the other two keep working, and no message they acknowledged is lost. The price is three machines, and a write that waits for a second disk.</Why>
+<Why>A machine can die, and with it the disk. With three nodes, losing one costs nothing: the other two keep working, and no message they acknowledged is lost. The price is three machines, and a write that waits for a second disk.</Why>
 
 <Fig id="cluster-write" caption="A write is answered when two of three nodes have it on disk." />
 
@@ -163,7 +165,7 @@ const queen = new Queen({
 })
 ```
 
-Every SDK takes a list of URLs the same way ([Client SDKs](/writing-applications/clients/)). With node 1 stopped, ten pushes through this client took 64 ms in total, and a consumer read all twenty messages, the ten pushed before the stop included.
+Every SDK takes a list of URLs the same way ([Client SDKs](/writing-applications/clients/)). With one node stopped, ten pushes through this client all went through, and a consumer read all twenty messages, the ten pushed before the stop included.
 
 ## Stop the leader
 
@@ -182,7 +184,7 @@ queen-2 leader
 Node 2 leads now. Node 3's log says how long the change took:
 
 ```text
-INFO rsm: raft: leadership handed off to=2 ms=28
+INFO rsm: raft: leadership handed off to=2 ms=333
 ```
 
 Start node 3 again. It gets the writes it missed from the new leader:
@@ -193,12 +195,12 @@ curl -s localhost:36632/health | jq -c '.raft | {role, applied, commit, lag}'
 ```
 
 ```json
-{"role":"follower","applied":56,"commit":56,"lag":0}
+{"role":"follower","applied":81,"commit":81,"lag":0}
 ```
 
 `applied` equal to `commit` means node 3 has caught up. `docker compose down -v` removes the containers and their volumes when you are done.
 
-<Why>a planned stop should cost nothing. When a leader gets SIGTERM, it hands its job to the most up-to-date follower before it exits, so clients see no gap. A crash (kill -9, a lost machine) costs more: the others wait one to two seconds, then elect a new leader, at most about four seconds in our tests.</Why>
+<Why>A planned stop should cost nothing. When a leader gets SIGTERM, it hands its job to the most up-to-date follower before it exits, so clients see no gap. A crash (kill -9, a lost machine) costs more: the others wait one to two seconds, then elect a new leader, at most about four seconds in our tests.</Why>
 
 <Fig id="failover" caption="The leader stops: a planned hand-off, or an election after a crash." />
 
@@ -220,7 +222,7 @@ docker run -d --name queen --hostname queen-1 \
   -e QUEEN_RAFT_NODE_ID=1 \
   -e QUEEN_RAFT_PEERS="$PEERS" \
   -e QUEEN_RAFT_TOKEN="$TOKEN" \
-  ghcr.io/queen-mq/queen:2.12.3
+  ghcr.io/queen-mq/queen:3.0.0
 ```
 
 | Setting | Default | What it does |
@@ -233,7 +235,7 @@ docker run -d --name queen --hostname queen-1 \
 
 The Docker flags matter too. `--stop-timeout 60` gives a stopping node time to hand over its work (Docker's default of 10 seconds can kill it halfway). `--restart unless-stopped` brings a node back after a crash, and after the one planned exit a node makes: when it was away so long that the leader sent it a snapshot, it exits with code 75 and loads the snapshot when it starts again. `--hostname` gives the node a stable name in the logs and the dashboard.
 
-<Why>the peer list is how a new cluster is born: every node reads the same list on an empty directory, and they elect a leader. After that first start the list lives in the log, and the nodes change it only through the membership API (see [Recovery](/manage/recovery/)).</Why>
+<Why>The peer list is how a new cluster is born: every node reads the same list on an empty directory, and they elect a leader. After that first start the list lives in the log, and the nodes change it only through the membership API (see [Recovery](/manage/recovery/)).</Why>
 
 ## Five things to know
 
@@ -242,3 +244,9 @@ The Docker flags matter too. `--stop-timeout 60` gives a stopping node time to h
 - **One node does not grow into a cluster.** To go from one node to three, start a new cluster beside the old one and move the clients to it.
 - **Give every node the same disk size.** A node refuses its own clients' writes at 85% full, but writes accepted by the other nodes keep arriving until its disk is full.
 - **Run NTP on every machine.** Leases are timed on the leader's clock, and they stay exclusive across a leader change only while the clocks agree within half a second.
+
+## Next steps
+
+- [Scale out with sub-clusters](/manage/sub-clusters/): more leaders in the same cluster, when one isn't enough. Its Compose file runs six nodes on your laptop.
+- [Kubernetes](/manage/kubernetes/): the same three nodes as a StatefulSet.
+- [Upgrades and monitoring](/manage/upgrades-monitoring/): one node at a time, and what to watch.

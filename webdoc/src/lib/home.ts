@@ -12,13 +12,19 @@
  * Voice: plain and short. Every number with its conditions, or a link to the
  * page that gives them. No em dashes (scripts/check-prose.mjs reads this file).
  *
- * BEFORE THE RELEASE OF 3.0. The page is written for the release and measured
- * on alphas of it:
- *   1. the numbers here and in home-runs.ts, measured again on the release;
- *   2. the list of tests, from a campaign where all held (scripts/home-tests.mjs);
+ * BEFORE THE RELEASE OF 3.0. This page, the docs, the README, the book and the
+ * talk are written for the release and measured on alphas of it. On the day:
+ *   1. the numbers here and in home-runs.ts, measured again on the release, and
+ *      with them benchmarks/sub-clusters.mdx, the README and the talk;
+ *   2. the list of tests, from a campaign where all held (scripts/home-tests.mjs),
+ *      and benchmarks/jepsen.mdx, which names the commit that was tested;
  *   3. the console's picture, taken again from those runs, wide and phone;
- *   4. the image below: its tag does not exist yet;
- *   5. the talk the footer links (webdoc/talks/): it still says 2.8, with that version's numbers.
+ *   4. the image below, which every command of the docs runs: its tag does not
+ *      exist yet, so .github/workflows/terraform-provider.yml still starts 2.12.3;
+ *   5. CHANGELOG.md: "Unreleased" becomes "3.0.0 - <date>", with the clients;
+ *   6. reference/queenctl.mdx: the version of the archive it downloads;
+ *   7. the book: `book/build.sh --publish`, which takes the version from
+ *      server/server.json (edition.json was set to 3.0.0 by hand).
  */
 
 import { existsSync } from "node:fs";

@@ -150,6 +150,9 @@ digest: >-
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): membership calls name their raft group in a cluster with
+# sub-clusters (raft/admin.rs), and a restored group asks before it serves (raft/mod.rs,
+# local.rs). The page says so. The replacement of a node was run again on 3.0.
 ---
 
 Most failures need nothing from you. A node that crashes catches up from the leader when it starts again. A leader that gets SIGTERM hands its job to a peer before it stops. A node that was away too long gets a snapshot from the leader, exits with code 75, and loads it when it starts again. This section is for the rest: a lost disk, a lost majority, a full disk, a bad day.
@@ -229,11 +232,13 @@ curl -s -X POST http://10.0.0.11:6632/api/v1/system/raft/membership/promote \
   -H 'content-type: application/json' -d '{"ids":[3]}'
 ```
 
-Step 1 answers `"ok":true` with the voters left, `[1,2]`. A `409 no_quorum` means too few nodes are live: stop, and look again. At step 3 the empty node answers 503 and logs `this fresh node joins an existing cluster`: `QUEEN_RAFT_JOIN` makes it wait to be added instead of starting a cluster of its own. A learner copies the log but does not vote; if the promotion answers `409 learner_behind`, it is still copying, so try again a few seconds later. It is done when the members list three voters with `lag` 0. On the operator, one annotation does all four steps (pod `queen-2` is node 3): `kubectl -n queen annotate queencluster queen queenmq.com/replace-pod=queen-2`.
+Step 1 returns the membership with the voters left, `[1,2]`. A `409 no_quorum` means too few nodes are live: stop, and look again. At step 3 the empty node answers 503 and logs `this fresh node joins an existing cluster`: `QUEEN_RAFT_JOIN` makes it wait to be added instead of starting a cluster of its own. A learner copies the log but does not vote; if the promotion answers `409 learner_behind`, it is still copying, so try again a few seconds later. It is done when the members list three voters with `lag` 0. On the operator, one annotation does all four steps (pod `queen-2` is node 3): `kubectl -n queen annotate queencluster queen queenmq.com/replace-pod=queen-2`.
 
-<Why>the order keeps the cluster whole: out of the members first, then the disk, then back in as a learner that votes only once it has caught up. A node wiped while still a member would count in the majority with an empty log.</Why>
+<Why>The order keeps the cluster whole: out of the members first, then the disk, then back in as a learner that votes only once it has caught up. A node wiped while still a member would count in the majority with an empty log.</Why>
 
 <Fig id="replace-node" caption="Replacing a node: out of the members, wipe, back in as a learner." />
+
+**In a cluster with [sub-clusters](/architecture/sub-clusters/)**, every membership call names its raft group, or it returns `group_required`. The group is the sub-cluster's number: `.../membership/members/3?group=1`, `.../learners?group=1`, `.../promote?group=1`, and `.../membership?group=1` to read it. A node of sub-cluster 0 is also a member of the catalog, so make each call twice, the second time with `?group=catalog`.
 
 ## A majority is down, the disks are fine
 
@@ -277,6 +282,8 @@ To restore a single node, stop it, unpack the copy into an empty directory, and 
 
 <Fig id="backup-restore" caption="One copy of one node rebuilds the whole cluster." />
 
-<Why>a restore goes back to the moment of the copy, consumers included: what they acked after it is delivered again. Producers can push what was lost again, and deduplication writes only what is missing, within the queue's dedup window. Take copies as often as you can afford to lose, keep several, and restore one now and then on a spare machine: the first restore you run should not be the one during an outage.</Why>
+<Why>A restore goes back to the moment of the copy, consumers included: what they acked after it is delivered again. Producers can push what was lost again, and deduplication writes only what is missing, within the queue's dedup window. Take copies as often as you can afford to lose, keep several, and restore one now and then on a spare machine: the first restore you run should not be the one during an outage.</Why>
+
+A cluster with sub-clusters needs one copy of each: [Backups](/manage/backups/#a-cluster-with-sub-clusters) has the steps.
 
 Two things are never in a backup: ephemeral queues, which live in memory, and the settings, among them `QUEEN_RAFT_TOKEN` and `QUEEN_ENCRYPTION_KEY`. Keep those apart, with the same care.

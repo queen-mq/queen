@@ -125,6 +125,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): with sub-clusters the majority is the one of the
+# namespace's sub-cluster, and a transaction over two is answered after both applied it (local.rs,
+# log_store.rs, facade/real.rs). The page says so, and gives the Jepsen campaign on 3.0. The
+# order, dedup, lease and ephemeral promises are as before (consume/, dedup.rs, ephemeral.rs).
 ---
 
 When a broker promises "all or nothing," that promise only counts when things break. We test QueenMQ using the Jepsen library on five-node clusters under `kill -9`, network partitions, paused processes, clock jumps, simulated power loss, and corrupted files. This page spells out what each API guarantees, what a confirmed write actually means, and where those guarantees end.
@@ -139,19 +143,19 @@ When a broker promises "all or nothing," that promise only counts when things br
 | KV `incr` | No lost or doubled increments for any committed call. |
 | Push and reads by offset | No acknowledged message lost or duplicated. Every reader sees the same order per partition, with contiguous offsets and no gaps. |
 | Pop and ack | No acknowledged message lost, none acked twice, and none redelivered after a successful ack. Leases are exclusive in real time, and per-partition ordering has no skips. |
-| Transactions | Atomic, with each input's effects applied at most once. |
+| Transactions | Atomic, with each input's effects applied at most once. The same holds for a transaction over two [sub-clusters](/architecture/sub-clusters/). |
 | `transactionId` deduplication | Retries return the original offset, even across leader changes. |
 | Locks | One `acquire` wins, every subsequent holder gets a higher fencing token, and a guarded transaction only commits while its token is still current. |
 | Timers | Fires at most once, never after a successful cancel, and never earlier than its scheduled delay. |
 | Every confirmed write (except the two cases below) | Survives `kill -9` and power loss. |
 
-On 2.12 (`1b0a7ab1c`), we ran our entire 568-test suite across 28 VMs, covering standby failovers, the Kafka facade, and zero-copy routing, and all 568 tests passed (one S3 sink test needed a rerun because its test rig had no bucket on the first try). Earlier campaigns, including the full 568-test run on 2.9.0, are documented in detail on [Jepsen](/benchmarks/jepsen/), along with every fault model and every bug those runs caught and we fixed.
+On the code of 3.0 we ran 1,006 tests on 84 machines. 241 of them ran on clusters with sub-clusters, and in 229 of those namespaces moved while nodes were killed, cut off or paused. 1,004 were valid at their first run. The other two led to one fix in the broker and one in a test, and 36 repeats of those tests and their neighbors were all valid. Every campaign, every fault and every bug those runs caught is on [Jepsen](/benchmarks/jepsen/).
 
 <Why>Claims like "exactly once" and "zero data loss" are easy to write and hard to keep. Killing, partitioning, and pausing real nodes while checking every recorded history is the only reliable way we know to verify them.</Why>
 
 ## What a confirmed write means
 
-The broker only confirms a write after its log entry commits: a majority of nodes have written it and synced it to disk (`fsync`). A single-node broker fsyncs to local disk before responding.
+The broker only confirms a write after its log entry commits: a majority of nodes have written it and synced it to disk (`fsync`). A single-node broker fsyncs to local disk before responding. In a cluster with sub-clusters, the majority is the one of the sub-cluster where the namespace lives. A transaction over two of them is confirmed after both have applied it.
 
 <Fig id="cluster-write" caption="A write is confirmed only after a majority of nodes have fsynced it to disk." />
 
@@ -167,7 +171,7 @@ An HTTP `503` response means the outcome is unknown: the write may still commit 
 | Layer | What holds |
 | --- | --- |
 | Delivery | At-least-once. An expired lease, a nack, or a worker crash will redeliver a message. |
-| Effects inside QueenMQ | Exactly-once, using [transactions](/writing-applications/transactions/) (the ack and writes commit as one log entry, fenced by the lease) and `transactionId` deduplication. |
+| Effects inside QueenMQ | Exactly-once, using [transactions](/writing-applications/transactions/) (the ack and the writes commit together, fenced by the lease) and `transactionId` deduplication. |
 | Lost responses | Retrying a step that already committed won't apply writes twice as long as the transaction includes a gate: a deterministic push `transactionId` or a `once` marker. Without one, a retry can reapply KV writes and timers. |
 | External calls | Outside the commit. A call to a payment provider or email API isn't part of QueenMQ's transaction, so pass an idempotency key derived from the message. |
 
@@ -176,8 +180,8 @@ An HTTP `503` response means the outcome is unknown: the write may still commit 
 ## Where the guarantees stop
 
 - **Testing isn't formal proof.** Jepsen is great at finding bugs, not at proving none exist.
-- **Not every code path is in the suite.** The campaigns cover the HTTP API, the Kafka port, and multi-Raft-group nodes (16 tests), but no test currently exercises multi-partition pops (`autopilot`), consumer groups starting at `new` or a timestamp, KV `delete` or `getPrefix`, or the MySQL source connector.
+- **Not every code path is in the suite.** The campaigns cover the HTTP API, the Kafka port, sub-clusters and moves. No test exercises multi-partition pops (`autopilot`), consumer groups starting at `new` or a timestamp, KV `delete` or `getPrefix`, the MySQL source connector, or a [standby](/manage/standby/) of a cluster with several sub-clusters.
 - **Clock skew.** Keep node clocks within 500 ms of each other (`QUEEN_RAFT_MAX_CLOCK_SKEW_MS`); lease exclusivity across leader failovers depends on it. Under extreme skew (our tests jump clocks by several minutes), no data is lost or double-committed, but two edge-case responses can be misleading: a lock renewal can return `lost` while the lock is still active (the owner's next `acquire` then returns `already: true` with the same token, and guarded transactions still fence stale writers), and a transaction relayed during a leader change can report a rollback even though its first attempt committed once.
-- **Disk failures.** Permanently losing a majority of disks can lose acknowledged data. Raft tolerates losing a minority of nodes, and no more.
+- **Disk failures.** Permanently losing a majority of disks can lose acknowledged data. Raft tolerates losing a minority of nodes, and no more. With sub-clusters this counts for each one: losing two of the three nodes of sub-cluster 1 for good loses what lives there, however many nodes the others have.
 - **Standby clusters.** A standby replays the primary asynchronously, slightly behind live traffic. Promoting it after losing the primary forfeits any acknowledged writes it hadn't replicated yet.
 - **`/health` doesn't test writes.** A node cut off from its quorum keeps returning `200` on `/health` for up to five seconds. To confirm a cluster can actually commit, run a small write (see [Upgrades and monitoring](/manage/upgrades-monitoring/)).

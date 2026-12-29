@@ -46,6 +46,8 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): frames.rs, facade/real.rs, remote.rs, planner/timers.rs
+# and kafka_inproc.rs carry headers as this page says.
 ---
 
 A message can carry headers: a map of strings, stored beside its payload.
@@ -60,7 +62,7 @@ await queen.queue('orders').partition('order-9137').push([{
 
 The headers come back on every read of the message: a pop, a fetch, the feed, the message browser and the dead-letter list.
 
-<Why>without headers, an application puts its trace context and its routing facts inside the payload, which forces every payload to be a JSON object, makes every filter parse the body, and leaves tools that must not read the body (it may hold personal data) with nothing to read.</Why>
+<Why>Without headers, an application puts its trace context and its routing facts inside the payload, which forces every payload to be a JSON object, makes every filter parse the body, and leaves tools that must not read the body (it may hold personal data) with nothing to read.</Why>
 
 | Rule | |
 | --- | --- |
@@ -90,4 +92,4 @@ A record produced through the Kafka facade keeps its headers exactly as they cam
 
 A push item, a push operation of a transaction, a timer's schedule and a stream cycle's push item take `"headers": {"name": "value"}`. A client that sends frames (the framed push, the binary transaction) marks a frame with flag `8` and puts the block after the transaction id: `u16 length | u16 count | (u8 name length | name | u16 value length | value) × count`, names sorted. A framed pop answers in JSON for any record that holds headers, so a client that reads frames never meets a flag it does not know.
 
-All of this needs every node on a broker that reads catalogue version 8; before that, headers are refused with `cluster_version`.
+Headers need every node on 2.9 or later. During an upgrade from an older release they are rejected with `cluster_version` until the last node is upgraded.

@@ -31,6 +31,9 @@ sourceOfTruth:
   - server/src/rsm/body_edge.rs
   - server/src/rsm/facade/real/phase2/delete.rs
   - server/src/rsm/facade/gate.rs
+  - server/src/namespaces.rs
+  - server/src/rsm/planner/catalog.rs
+  - server/src/rsm/facade/groups/nsroute.rs
 # sourceOfTruth re-read 2026-10-03 (cb0329f74): the JS transaction builder now puts each acked message's leaseId on its ack as well as in requiredLeases (every SDK does in 2.0.0). Nothing this page states changes.
 # sourceOfTruth re-read 2026-10-05 (bc1b5bfb6, 2.0.1): facade/real.rs reads traces from disk; consume/mod.rs drops idle parts. A trace key over 511 bytes is refused by the trace route with a plain 400 (see limits); no code this page lists changes.
 # sourceOfTruth re-read 2026-10-06 (commitOnDelivery): handlers/data.rs and handlers/ephemeral.rs read the pop's commit at delivery from commitOnDelivery or from autoAck, its deprecated alias; the conflation refusal is still a 400 and now names both. No code or status this page lists changes.
@@ -198,6 +201,9 @@ sourceOfTruth:
 # (and its pop lag), not the time its link was written; facade/real/phase2.rs starts a reading
 # queue's catch-up with no instant, and gains a test hook that submits effects. Nothing this page
 # states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): every code of this page was looked up in the files
+# above; the codes of namespaces, sub-clusters, moves and steps over two sub-clusters are new on
+# it.
 ---
 
 When QueenMQ refuses a call it answers a status code and a JSON body with a stable code, and the code
@@ -217,7 +223,8 @@ those reasons are on [transaction](/reference/transaction/#rollback-reasons).
 | Reads by offset refused for their shape (too many entries, a negative offset, a bad timestamp) | `{"error": "<message>"}` with 400; a per-entry `error` (`UNKNOWN_TOPIC_OR_PARTITION`, `OFFSET_OUT_OF_RANGE`, `BAD_CURSOR`) inside a 200 | the status, then each entry |
 | `POST /api/v1/transaction`, rolled back | `{"transactionId", "success": false, "reason", "error", "results": []}` | `reason` |
 | `/api/v1/kv*`, `/api/v1/locks` and `/api/v1/timers*` | `{"error": "<code>", "reason": "<finer code>", "detail": "<message>"}` | `error`, then `reason` |
-| `/api/v1/ephemeral/*` | `{"error": "<message>", "code": "<code>"}` | `code` |
+| `/api/v1/ephemeral/*`, `/api/v1/namespaces*`, `/api/v1/cluster*` | `{"error": "<message>", "code": "<code>"}` | `code` |
+| A stream cycle refused for its state (413 `state_too_large`, 413 `too_many_state_ops`, 400 `state_key_too_long`: [limits](/reference/limits/#streams)) | `{"success": false, "error": "<message>", "reason": "<code>"}` | `reason` |
 | A pop refused for its parameters | `{"success": false, "error": "<message>", "messages": []}` with 400 | the status |
 | Authentication and the tenancy header | `{"error": "<message>"}` | the status |
 | The proxy, and `/api/cp` | `{"error": "<message>", "code": "<code>"}` | `code` |
@@ -234,12 +241,12 @@ The `code` of the first shape.
 |---|---|---|---|
 | `retry` | 503 | This node could not get the call to a leader: a leader change, no quorum lease, or the leader unreachable from the node that forwarded it. Also an ack, or the ack of a transaction, that would dead-letter a message the node that took it has not read yet (a moment after a leader change): nothing moved. Also a push into a queue that is being deleted ([limits](/reference/limits/#queues-leases-and-retries)): nothing was stored. | Retry after `Retry-After` (1 s). A write may have reached the leader, so it must be safe to repeat. |
 | `no_leader` | 503 | No leader is known after the hold: an election is running, or a majority is down. | Retry. |
-| `timeout` | 503 | The request's deadline passed before an answer. A write may have committed. | Retry a write that is safe to repeat; otherwise read to check. |
+| `timeout` | 503 | The request's deadline passed before an answer. A write may have committed. In a cluster with [sub-clusters](/architecture/sub-clusters/) this is also what a call gets when the one its queue lives in has lost its majority. | Retry a write that is safe to repeat; otherwise read to check. |
 | `outcome_unknown` | 503 | The leader changed while an ack, nack or DLQ move was being made durable, or a forwarded one was lost after it went out. It may or may not have applied. | Send the same ack again: a repeat of an ack that applied is answered as the first one was. |
 | `standby` | 503 | The cluster is a [standby](/manage/standby/): it replays another cluster and takes no writes until it is promoted. Every write route answers it, on every node, and nothing was applied. | Retry after `Retry-After` (1 s) if a switch to this cluster is under way: the call is served once the standby is promoted. Otherwise you are pointed at the wrong cluster. |
 | `feed_on_leader` | 421 | `POST /api/v1/feed` reached the node that leads the tenant's raft group of a cluster: the feed is read from followers, so its readers add no load to the leader. The body lists `followers` (`nodeId`, `httpAddr`). | Ask one of the followers; the JavaScript client does. A caller that cannot reach them sends `x-queen-feed-relay: 1` and the leader relays the read to a follower; the proxy always does. On a test cluster, `QUEEN_FEED_ON_LEADER=true` lets the leader serve it. |
 | `overloaded` | 429 | The node is short of memory for the call, and nothing of it ran: a write that grows the stored state past the memory guard's hard level (`QUEEN_MEMGUARD_HARD_PCT`, 80 %), or with fewer than a majority of voters under it; a pop there that finds nothing (it does not wait); a large read past the soft level (`QUEEN_MEMGUARD_SOFT_PCT`, 70 %) whose turn did not come within 2 s; a budget that stayed full (writes' admission, answers being written, request bodies); a consumer group whose first load does not fit in the memory left ([limits](/reference/limits/#memory-and-connections)). | Retry after `Retry-After` (1 to 5 s); the SDKs do. |
-| `cluster_version` | 400 | Headers, a `where`, a reading queue or `link`, on a cluster where some node does not read catalogue version 8 yet. | Upgrade every node; the feature turns on by itself. |
+| `cluster_version` | 400 | Headers, a `where`, a reading queue or `link`, on a cluster where some node does not read catalogue version 8 yet. Placing a namespace needs version 9, and moving one version 10: they answer 503 `namespaces_need_cluster_version_9` and `moves_need_cluster_version_10`. | Upgrade every node; the feature turns on by itself. |
 | `reading_queue` | 400 | A push into a [reading queue](/writing-applications/routing/), a keep setting on one, or a `link` into one. | Push to its source; set retention on the source. |
 | `where_mismatch` | 400 | A filtered group's pop with another `where` than the group's, or a `where` on a group that already reads the queue without one. | Send the group's `where` (the message names it), change it on purpose, or use another group. |
 | `bad_where` | 400 | A `where` that does not parse; the message says where. | Fix the condition. |
@@ -253,10 +260,13 @@ The `code` of the first shape.
 | `memory_pressure` | 503 | Answered by a node of 2.11 or older near its memory limit (past 80 % for large reads, past 90 % for writes that grow the stored state). From 2.12 the same refusals answer `overloaded`, 429. `Retry-After` is 1 to 5 s. | Retry after `Retry-After`. |
 | `busy` | 503 | Every one of the node's large-read slots (`QUEEN_HEAVY_READS_MAX`, 32; feed and fetch have their own, `QUEEN_DATA_READS_MAX`, 64) stayed taken for 2 s. `Retry-After` is 1 to 5 s. | Retry after `Retry-After`. |
 | `queue_still_written` | 503 | A queue delete that kept finding new partitions, more than 8 pages past what it counted at its start (`QUEEN_QUEUE_DELETE_EXTRA_PAGES`). The partitions it reached are deleted; `partitionsLeft` says how many are not. | Stop writing to the queue, then delete it again. |
+| `tenant_still_written` | 503 | The same, for the purge of a tenant. | Stop its clients, then purge it again. |
+| `reserved_tenant` | 403 | The call names a tenant the broker or the proxy keeps for itself. | Use the tenant's own id. |
 | `body_too_large` | 413 | A body over its route's bound: 64 KiB on a route that carries only names and ids (`QUEEN_SMALL_BODY_MAX_KB`), 1 MiB for a body sent without `Content-Length` (`QUEEN_CHUNKED_BODY_MAX_KB`). | Send a smaller body, or send its `Content-Length`. |
 | `body_stalled` | 408 | The request's body received no byte for `QUEEN_HTTP_BODY_STALL_MS` (off by default). The connection is closed. | Send the request again. |
 | `bad_body` | 400 | The body is not the route's JSON shape. | Fix the request. |
 | `bad_request` | 400 | A field is missing or invalid. | Fix the request. |
+| `list_incomplete` | 503 | A list that programs act on (`GET /api/v1/resources/queues?stats=lanes`, `POST /api/v1/consumer-groups/positions`) lacks a sub-cluster that did not answer in time. See [lists](/reference/http/#lists-over-several-sub-clusters). | Retry after `Retry-After` (1 s). |
 | any other code | 400 | The engine refused this request for the reason the message gives. | Fix the request; do not retry it unchanged. |
 | `no_such_route` | 404 | No route has that method and path. | Check the path against [the routes](/reference/http/#routes). |
 | `internal` | 500 | A broker fault. | Report it; do not retry in a loop. |
@@ -265,6 +275,25 @@ The `code` of the first shape.
 **A 503 or a timeout on a write does not mean nothing happened.** Make writes safe to repeat
 before you retry them: a deterministic `transactionId` on every pushed message, the same lease on a
 repeated ack, a `required` marker in a transaction. See [dedup](/writing-applications/push/).
+
+## Namespaces and sub-clusters
+
+A cluster has these from 3.0. Its [sub-clusters](/architecture/sub-clusters/) hold the
+[namespaces](/writing-applications/namespaces/), and most calls never notice: a push, a pop or an ack
+goes to where its queue lives. These codes are for the calls that can't.
+
+| Code | Status | When | Client |
+|---|---|---|---|
+| `cross_namespace` | 400 | One KV call, timers call or feed names things that live in two sub-clusters. For KV and timers it is the `reason`, under `kv_bad_request` and `timers_bad_request`. | Send one call for each namespace, or a [transaction](/reference/transaction/#over-two-sub-clusters), which can write in both. |
+| `source_not_found` | 400 | A reading queue's source lives in another sub-cluster. | Put both queues in one namespace. |
+| `namespace_conflict` | 400, 409 | The queue is in another namespace, and one of the two doesn't live in the tenant's home. Also an alias that belongs to another namespace. | Leave the queue where it is, or make a new one. |
+| `namespace_has_data` | 409 | The queue has messages in the home, and the namespace you configure it into lives elsewhere. | Move the queue's old namespace instead, or make a new queue. |
+| `alias_elsewhere` | 409 | The KV namespace or the lock you bind to a namespace has data in another sub-cluster: an alias moves no data. | Bind it before the namespace moves. |
+| `namespace_change` | 409 | A connector's source can't change its namespace. | Delete the connector and make it again. |
+| `queue_not_configured` | item error in a 201 | A push, a timer or a pop for a queue that doesn't exist in a namespace placed outside the home. Only `configure` makes a queue there. | Configure the queue with its namespace first. |
+
+The operator's calls, a move or a retirement, have codes of their own: see
+[Run sub-clusters](/manage/sub-clusters/#errors).
 
 ## After a leader change
 
@@ -296,9 +325,9 @@ quota, the grant, the rates and the pause are KV's.
 
 | `error` | Status | `reason`, and when | Client |
 |---|---|---|---|
-| `kv_bad_request` | 400 | `kv_bad_body`, `kv_bad_namespace`, `kv_bad_key`, `kv_expiry_not_specified`, `kv_bad_ttl`, `kv_bad_expect`, `kv_unknown_op`, `kv_prefix_required`, `kv_too_many_ops`, `kv_too_many_keys`, `kv_duplicate_key_in_call`, `kv_tenant_not_an_input`, `kv_no_query_string`, `kv_field_in_path`. | Fix the request. |
+| `kv_bad_request` | 400 | `kv_bad_body`, `kv_bad_namespace`, `kv_bad_key`, `kv_expiry_not_specified`, `kv_bad_ttl`, `kv_bad_expect`, `kv_unknown_op`, `kv_prefix_required`, `kv_too_many_ops`, `kv_too_many_keys`, `kv_duplicate_key_in_call`, `kv_tenant_not_an_input`, `kv_no_query_string`, `kv_field_in_path`, `kv_reserved_namespace` (a write into a namespace the broker keeps), `cross_namespace` ([above](#namespaces-and-sub-clusters)). | Fix the request. |
 | `locks_bad_request` | 400 | `locks_bad_body`, `locks_bad_request`, `locks_unknown_op`, `locks_bad_name`, `locks_ttl_required`, `locks_bad_ttl`, `locks_bad_owner`, `locks_token_required`, `locks_bad_token`, `locks_bad_slot`, `locks_bad_limit`, `locks_too_many_ops`, `locks_too_many_keys`, `locks_duplicate_in_call`, `locks_tenant_not_an_input`. | Fix the request. |
-| `timers_bad_request` | 400 | `timers_bad_body`, `timers_bad_op`, `timers_queue_required`, `timers_delay_required`, `timers_payload_required`, `timers_payload_not_base64`, `timers_too_many_ops`, `timers_server_owned_field`, or a read-mode reason on the list routes. | Fix the request. |
+| `timers_bad_request` | 400 | `timers_bad_body`, `timers_bad_op`, `timers_queue_required`, `timers_delay_required`, `timers_payload_required`, `timers_payload_not_base64`, `timers_payload_not_json`, `timers_too_many_ops`, `cross_namespace`, `timers_server_owned_field`, or a read-mode reason on the list routes. | Fix the request. |
 | `payload_too_large` | 413 | `kv_value_too_large`, `kv_key_too_large`, `timers_payload_too_large`, `timers_call_too_large`. | Shrink it, or raise the ceiling (see [limits](/reference/limits/)). |
 | `timer_horizon_exceeded` | 403 | `timers_horizon`: `delayMs` is beyond the horizon in force. | Use a shorter delay. |
 | `kv_quota_exceeded`, `timers_quota_exceeded` | 403 | The tenant is over its KV rows or bytes, or its timer count. Deletes and cancels are never refused for this. | Free space or raise the quota; do not retry unchanged. |
@@ -390,12 +419,17 @@ every route answers 404 `not_found`; a wrong token answers 401 `unauthorized`, a
 
 `/api/v1/system/raft/membership/*` answers a refused change with one of these codes: 400 for
 `bad_request`, `not_a_learner` and `not_a_member`; 409 for `in_flight`, `no_quorum`, `last_voter`,
-`learner_behind`, `already_voter`, `address_mismatch`, `membership_changed` and `leader_changed`;
+`learner_behind`, `already_voter`, `address_mismatch`, `membership_changed`, `leader_changed`,
+`kinds_behind` (the node to add runs a release that can't read what the cluster writes),
+`kinds_unknown` (it didn't answer: start it first) and `store_unreadable` (retry);
 503 for `leader_unreachable`; and 504 `timeout` when the deadline (`?timeoutMs=`, default 30 s)
 passed, in which case the leader goes on with the change and refuses another (`in_flight`) until it
 ends, so read the membership before repeating it. A leader elected a moment ago answers `in_flight`
 too, until it has committed an entry of its own term: retry. A
 request that carries a tenant answers 403 `forbidden`: the membership belongs to the whole cluster.
+In a cluster with sub-clusters each change names its raft group, `?group=1` for sub-cluster 1 or
+`?group=catalog`: without it the answer is 400 `group_required`, and 404 `no_such_group` for one that
+doesn't exist.
 See [cluster](/manage/docker/).
 
 ## What the JS client does
@@ -414,6 +448,12 @@ See [cluster](/manage/docker/).
 - A request its caller aborted (a `consume()` being stopped) is neither retried nor sent to another
   URL, and does not mark its node unhealthy: it rejects with `error.aborted` set, and a wait between
   attempts ends there.
+- A call that may not be safe to repeat is sent once, to one node: a KV call with an `incr`, a
+  `putIfAbsent`, a `delete` or a `put` with `expect`, and a lock's `renew` and `release`. After an
+  error, read the key before you send it again.
+- A push whose response has refused items throws, unless you handle them yourself
+  ([push](/writing-applications/push/#every-message-gets-its-own-answer)). A buffered push sends them
+  again by itself.
 - Any other 4xx is thrown at once, with `error.status` and `error.code` from the body.
 - A transaction rolled back by a lost `required` precondition is returned from `commit()`; every
   other rollback is thrown with `error.reason` set.

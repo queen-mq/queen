@@ -16,18 +16,18 @@ digest: >-
   QueenMQ is a kernel for distributed systems: what a kernel gives a program (queues, memory,
   timers, locks), it gives a distributed system, and they commit together. Everything lives in one
   log, so it is also the message broker. It runs as a single Rust binary per node, stores state in
-  local disk logs replicated with Raft across three or five nodes, and requires no external database
-  (2.0 removed PostgreSQL). Every entity (a customer, an order, a conversation) gets its own ordered
+  local disk logs replicated with Raft across three or five nodes, and requires no external
+  database. A cluster grows by adding sub-clusters, each with its own nodes, log and leader (3.0). Every entity (a customer, an order, a conversation) gets its own ordered
   partition, created automatically by the first message sent to it, with no partition count to
   choose up front. One call to POST /api/v1/transaction acknowledges inputs, updates KV state,
   publishes follow-up events, and schedules timers as a single log entry: all of it applies or none
   of it does. Delivery is at-least-once; effects inside QueenMQ are exactly-once through
-  transactions and transactionId deduplication. Each tenant lives in one Raft group, so every
-  transaction is one log entry with no two-phase commit coordinator. Clients speak HTTP and JSON
+  transactions and transactionId deduplication. A transaction inside one sub-cluster is one log entry
+  with no two-phase commit; one that touches two is a two-phase commit, still all or nothing. Clients speak HTTP and JSON
   (with SDKs for JavaScript, Python, Go, Rust, C++, and PHP), and Kafka clients can connect through
   a built-in wire-protocol port. Built-in connectors stream PostgreSQL tables in and out, and an S3
   sink exports queues as JSONL or Parquet. Open source under Apache 2.0; container image
-  ghcr.io/queen-mq/queen:2.12.3 for linux/amd64 and linux/arm64.
+  ghcr.io/queen-mq/queen:3.0.0 for linux/amd64 and linux/arm64.
 # sourceOfTruth re-read 2026-11-06 (JS push across partitions, buffer per queue): TransactionBuilder.js lets a pushed item name its own partition. Nothing this page states changes.
 # sourceOfTruth re-read 2026-11-07 (the feed through the proxy): routes.rs classifies POST /api/v1/feed as consume,
 # gateway.rs and config.rs ask the broker to relay it, handlers/raft.rs relays a feed read that asks from the
@@ -44,8 +44,9 @@ digest: >-
 # waits, it does not die): facade/groups.rs returns a fetch's records with their room in the answers
 # budget; planner/push.rs answers a push into a queue being deleted 503 retry and creates no
 # partition under a name still being swept. Nothing this page states changes.
-# Edited 2026-12-29 for one sentence, on what the homepage shows since 3.0. The sources above were NOT
-# read again: that day push.rs (2 commits), groups.rs (13) and cluster.rs (2) were newer than the page.
+# sourceOfTruth re-read 2026-12-29 (3.0): groups.rs routes a call to the sub-cluster its namespace
+# lives in, and a transaction over two of them is a two-phase commit: "One log, one leader" and "How
+# it grows" say so. push.rs sends a held partition's items again; cluster.rs waits for its ports.
 ---
 
 QueenMQ is an open-source distributed messaging kernel written in Rust, replicated with Raft, and built at Smartness. You can use it for decoupled event pipelines, request/reply, and stream processing, with built-in atomic transactions that let you strip out coordination glue from your services and let the broker handle it instead.
@@ -60,6 +61,14 @@ When a worker handles a message, it rarely does just one thing. Usually it finis
 
 <Why>A crash between two commits leaves a step half done, and someone has to write code to detect and repair those broken states. With a single atomic commit, there's nothing to repair.</Why>
 
+## How it grows
+
+One node is enough to start. In production you run three or five, and every write is on the disks of a majority before QueenMQ confirms it.
+
+When the leader's machine is full, you add three more nodes with a leader of their own. That's a [sub-cluster](/architecture/sub-clusters/). You move an application's queues, state and timers there with one command, while it runs. Clients still talk to any node, and nothing changes in the code.
+
+<Why>With most brokers you decide on day one how far a topic can grow. Here you start small and move the heaviest application when it needs the room.</Why>
+
 ## How these docs are organized
 
 These pages follow [the little book of QueenMQ](/book/) (a free PDF) chapter by chapter, with every example translated into all six SDK languages. If you'd like to see every component and option on one screen first, open [the map](/map/).
@@ -67,14 +76,14 @@ These pages follow [the little book of QueenMQ](/book/) (a free PDF) chapter by 
 | Section | What it covers |
 | --- | --- |
 | [Introduction](/introduction/why/) | Why we built QueenMQ (the path from a Postgres table to a Raft-replicated log on disk), plus [the model](/introduction/model/) in four ideas: partitions, leases, transactions, and a plain HTTP API. |
-| [Writing applications](/writing-applications/) | Every client feature, one page each: running a local broker, queues and options, push, pop and consume, acks, retries and dead-letter queues, transactions, headers and zero-copy routing, KV, locks and timers, ephemeral queues, streams, and MCP for AI coding agents. |
+| [Writing applications](/writing-applications/) | Every client feature, one page each: running a local broker, queues and options, namespaces, push, pop and consume, acks, retries and dead-letter queues, transactions, headers and zero-copy routing, KV, locks and timers, ephemeral queues, streams, and MCP for AI coding agents. |
 | [Patterns](/patterns/) | Common messaging patterns backed by real scenarios: work queues, pub/sub, request/reply, ordering and batching, workflows, windowed aggregation, rate limiting, last-value delivery, delayed messages, retries and dead letters, and single-worker coordination. |
 | [Integrations](/integrations/) | Connecting Kafka clients via the built-in Kafka port, exporting queues to S3, streaming PostgreSQL and MySQL tables with built-in connectors, and running Laravel jobs with the QueenMQ queue driver. |
-| [Manage clusters](/manage/) | The settings that matter most, running clusters on Docker and Kubernetes, tuning for different workloads, upgrades and monitoring, backups, standby failover, and disaster recovery. |
-| [Architecture](/architecture/) | How QueenMQ works under the hood: one leader per tenant, the write path from HTTP request to disk, Raft consensus, in-memory state, the consumption engine, LMDB checkpoints, and the on-disk file layout byte for byte. |
+| [Manage clusters](/manage/) | The settings that matter most, running clusters on Docker and Kubernetes, scaling out with [sub-clusters](/manage/sub-clusters/), tuning for different workloads, upgrades and monitoring, backups, standby failover, and disaster recovery. |
+| [Architecture](/architecture/) | How QueenMQ works under the hood: one log with one leader, sub-clusters, the write path from HTTP request to disk, Raft consensus, in-memory state, the consumption engine, LMDB checkpoints, and the on-disk file layout byte for byte. |
 | [Reference](/reference/) and [Benchmarks](/benchmarks/) | Full HTTP and Kafka API references, every configuration setting, metric, error code, and limit, alongside reproducible benchmarks and Jepsen test results. |
 
-Every code snippet in these docs is pulled from a real test program that runs against QueenMQ 2.12.3 and verifies the output. Pick your language in any code block, and every block across the site switches to match.
+Every code snippet in these docs is pulled from a real test program that runs against QueenMQ 3.0 and verifies the output. Pick your language in any code block, and every block across the site switches to match.
 
 ## Try it
 

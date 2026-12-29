@@ -112,6 +112,9 @@ verifiedBy:
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written; facade/real/phase2.rs starts a reading queue's catch-up
 # with no instant, and gains a test hook that submits effects. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): a queue has a namespace that decides where it lives
+# (planner/push.rs, phase2.rs): the options' table says so, with the longest dedup window. The
+# defaults were compared with the files above.
 ---
 
 A queue is a named set of partitions that share one configuration. You never have to create one: the first push that names a queue creates it, with the defaults. Configure it when you want other settings.
@@ -120,7 +123,7 @@ A queue is a named set of partitions that share one configuration. You never hav
 
 <SdkCode id="configure" />
 
-<Why>a queue created by a push is good enough to start, and most queues never need more. When they do, the settings live on the queue, in one place, instead of in every worker.</Why>
+<Why>A queue created by a push is good enough to start, and most queues never need more. When they do, the settings live on the queue, in one place, instead of in every worker.</Why>
 
 ## Every option
 
@@ -136,37 +139,42 @@ Here is a queue that sets most of them, and the table below says what each one d
 | `deadLetterQueue`, `dlqAfterMaxRetries` | true | File a message that ran out of retries in the dead-letter queue. With both off, it is dropped. |
 | `delayedProcessing` | 0 s | How long every new message waits after its push before anyone can take it. |
 | `windowBuffer` | 0 s | How long new messages wait in their partition, so a burst is handed over as one batch. |
-| `dedupWindowSeconds` | 3600 s | How long a partition remembers `transactionId`s. `0` turns deduplication off. At most 7 days (`QUEEN_MAX_DEDUP_WINDOW_S`): a longer window is cut to it, also on a queue configured before 2.7.0. |
+| `dedupWindowSeconds` | 3600 s | How long a partition remembers `transactionId`s. `0` turns deduplication off. At most 7 days (`QUEEN_MAX_DEDUP_WINDOW_S`): a longer window is cut to it. |
 | `retentionEnabled` | false | Must be true for the two options below to do anything. |
 | `retentionSeconds` | 0 | Remove messages older than this, consumed or not. |
 | `completedRetentionSeconds` | 0 | Remove messages older than this that every consumer group has already acked. |
 | `maxWaitTimeSeconds` | 0 | Remove messages older than this, consumed or not. Works without `retentionEnabled`. |
 | `encryptionEnabled` | false | Encrypt payloads on disk. Every node needs `QUEEN_ENCRYPTION_KEY`. |
-| `namespace`, `task` | from the name | Labels that group queues in the dashboard and in a discovery pop. |
+| `namespace` | the name up to the first dot, when a push creates the queue; empty from `create()` | Which application the queue belongs to. On a cluster with [sub-clusters](/architecture/sub-clusters/) it decides where the queue lives. See [Namespaces](/writing-applications/namespaces/). |
+| `task` | the part between the first and the second dot, when a push creates the queue (`eu.orders.new` → `orders`); empty from `create()` | A label that groups queues in the dashboard and in a discovery pop. |
 
 **Leases.** A worker that takes messages holds them under a lease. Until it acks them or the lease runs out, no other worker of the same consumer group gets that partition.
 
-<Why>a worker can crash in the middle of its work. The lease is how its messages get back to someone else without a human noticing. Set it longer than your slowest handler, or renew it while the handler runs (see [Pop messages](/writing-applications/pop/)).</Why>
+<Why>A worker can crash in the middle of its work. The lease is how its messages get back to someone else without a human noticing. Set it longer than your slowest handler, or renew it while the handler runs (see [Pop messages](/writing-applications/pop/)).</Why>
 
 **Retries.** A failed message comes back `retryLimit` times, each time after `retryDelay`, and then goes to the dead-letter queue.
 
-<Why>most failures are temporary: a database that restarts, a provider that times out. Trying again later fixes them. Waiting between tries gives the other side time to recover, and a message that can never succeed stops after a few tries instead of blocking its partition forever.</Why>
+<Why>Most failures are temporary: a database that restarts, a provider that times out. Trying again later fixes them. Waiting between tries gives the other side time to recover, and a message that can never succeed stops after a few tries instead of blocking its partition forever.</Why>
 
 **Delays.** `delayedProcessing` holds every new message of the queue for a while. `windowBuffer` holds a group's new messages until the burst is over, so the handler gets them together.
 
-<Why>some work should not start at once (a reminder sent five minutes after a signup), and some work is cheaper in bulk (one database write for a burst of fifty updates). For a delay that is different for each message, use a timer instead (see [KV, Locks and Timers](/writing-applications/kv-locks-timers/)).</Why>
+<Why>Some work should not start at once (a reminder sent five minutes after a signup), and some work is cheaper in bulk (one database write for a burst of fifty updates). For a delay that is different for each message, use a timer instead (see [KV, Locks and Timers](/writing-applications/kv-locks-timers/)).</Why>
 
 **Deduplication.** Inside the dedup window, a second push with the same `transactionId` in the same partition is not written.
 
-<Why>producers retry when they do not get an answer, and a retry must not create a second order.</Why>
+<Why>Producers retry when they do not get an answer, and a retry must not create a second order.</Why>
 
 **Retention.** By default QueenMQ keeps every message, and the disk grows. Retention runs only when `retentionEnabled` is true; then `retentionSeconds` removes old messages, read or not, and `completedRetentionSeconds` removes old messages that every group has finished. `maxWaitTimeSeconds` removes old messages without needing `retentionEnabled`. A node whose disk is 85% full refuses the writes that would grow it.
 
-<Why>an acked message is not deleted: it stays in its partition so that a new consumer group, an audit or a fixed bug can read it again. Retention is how you decide how long that history is worth its disk.</Why>
+<Why>An acked message is not deleted: it stays in its partition so that a new consumer group, an audit or a fixed bug can read it again. Retention is how you decide how long that history is worth its disk.</Why>
 
 **Encryption.** With `encryptionEnabled`, payloads are encrypted on disk.
 
-<Why>some payloads hold personal data that must not sit on a disk in clear text.</Why>
+<Why>Some payloads hold personal data that must not sit on a disk in clear text.</Why>
+
+## Reading queues
+
+A queue can read other queues: `from`, and optionally `where`, `partitionBy` and `start`, make it a reading queue, which gets a link to every message of its sources its `where` takes, in the same commit as the message. Its keep settings are its sources'. A reading queue and its sources live in the same sub-cluster. See [Routing](/writing-applications/routing/).
 
 ## Three traps
 
@@ -177,9 +185,6 @@ Here is a queue that sets most of them, and the table below says what each one d
 ## See also
 
 - [Push](/writing-applications/push/): the first push creates the queue and the partition.
+- [Namespaces](/writing-applications/namespaces/): what a queue belongs to, and where it lives.
 - [Configuration for different use cases](/manage/configuration/): retention and disk on the broker side.
 - [Limits](/reference/limits/): name rules and the bounds of every option.
-
-## Reading queues
-
-A queue can read other queues: `from`, and optionally `where`, `partitionBy` and `start`, make it a reading queue, which gets a link to every message of its sources its `where` takes, in the same commit as the message. Its keep settings are its sources'. See [Routing](/writing-applications/routing/).

@@ -157,11 +157,14 @@ verifiedBy:
 # (and its pop lag), not the time its link was written. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-10 (C++ client 2.12.2): queen_client.hpp moved only its version
 # macros (2.12.2: minor 12, patch 2); nothing on this page changes
+# sourceOfTruth re-read 2026-12-29 (3.0): a wrong subscriptionFrom is refused and a short timeout
+# is honoured (handlers/raft.rs, consume/pop.rs). The page says the first. Leases, groups,
+# renewals and the SDKs' options were compared with the files above.
 ---
 
 There are two ways to read. `consume()` is a loop: it takes messages, calls your handler, acks them when the handler returns, and goes on. `pop()` is one call: it hands you the messages and leaves the ack to you.
 
-<Why>most workers are loops, and `consume()` writes the loop for you, with the error handling done right. `pop()` is for the cases a loop does not fit: a scheduled job that reads once, a script, or code that wants to decide itself when to ack.</Why>
+<Why>Most workers are loops, and `consume()` writes the loop for you, with the error handling done right. `pop()` is for the cases a loop does not fit: a scheduled job that reads once, a script, or code that wants to decide itself when to ack.</Why>
 
 <Fig id="consume-loop" caption="What consume() does for you." />
 
@@ -177,7 +180,7 @@ With a consumer group, every group gets every message and the workers of one gro
 
 Ack `failed` and the message comes back, up to the queue's `retryLimit`; after the last retry it goes to the dead-letter queue.
 
-<Why>one queue often feeds several services: billing, emails and analytics all want every order. Each service is a consumer group, reading at its own pace, and none of them can slow the others down. Inside a group, the workers compete, so you add workers to go faster.</Why>
+<Why>One queue often feeds several services: billing, emails and analytics all want every order. Each service is a consumer group, reading at its own pace, and none of them can slow the others down. Inside a group, the workers compete, so you add workers to go faster.</Why>
 
 <Fig id="queue-mode-vs-groups" caption="Queue mode shares the messages; every consumer group gets all of them." />
 
@@ -196,19 +199,19 @@ What the client does with your handler's result (`autoAck`, on by default):
 
 **In the other SDKs:** the list above is what JavaScript, Python and Go do; in Rust a handler that returns `Err` or panics is one that throws. Under `autoAck(false)`, Rust and C++ do not nack a handler that fails (its messages wait for their lease), and PHP stops the loop: catch the error and ack `failed` yourself.
 
-<Why>a batch is cheaper (one ack for a hundred messages, one database write for a hundred rows), and one at a time is simpler and fails one message instead of a hundred. Pick per worker.</Why>
+<Why>A batch is cheaper (one ack for a hundred messages, one database write for a hundred rows), and one at a time is simpler and fails one message instead of a hundred. Pick per worker.</Why>
 
 If you add `.onSuccess()` or `.onError()` to a consumer, the client stops acking and nacking for you: you decide in those callbacks what happens to each message. Python and PHP have the same callbacks (PHP with `autoAck(false)`); Go, Rust and C++ have none, so their code turns `autoAck` off and acks in the handler.
 
 <SdkCode id="consume-callbacks" />
 
-<Why>some failures should be retried and some never will succeed (an email address that does not exist). The callbacks let you send the first kind back with `failed` and the second kind straight to the dead-letter queue with `dlq`.</Why>
+<Why>Some failures should be retried and some never will succeed (an email address that does not exist). The callbacks let you send the first kind back with `failed` and the second kind straight to the dead-letter queue with `dlq`.</Why>
 
 ## How many messages a pop takes: autopilot
 
 By default the broker decides how many messages each pop gets (`batch`, from 100 to 1,000, based on how fast the group acks) and from how many partitions (`partitions`, the ones that have work, shared among the waiting workers). A value you set yourself is never changed. `partitions(N)` lets one pop take messages from up to `N` partitions (1 to 64), with `batch` as the total. `.autopilot(false)` goes back to one message from one partition per pop.
 
-<Why>the right batch size depends on your handler and your load, and it changes during the day. The broker sees both, so it can size every pop better than a number fixed in the code.</Why>
+<Why>The right batch size depends on your handler and your load, and it changes during the day. The broker sees both, so it can size every pop better than a number fixed in the code.</Why>
 
 ## Leases and long work
 
@@ -216,17 +219,21 @@ In Go, the popped message exposes the broker’s one-based delivery number as `D
 
 A pop leases its messages to the worker for the queue's `leaseTime`. Work that can take longer renews the lease while it runs: `.renewLease(true, 10000)` renews every 10 seconds, and `queen.renew(message)` renews once. In PHP, the renewal happens between messages, so a single long handler calls the renew callback it is given. A lease that has already expired cannot be renewed: its messages go to the next worker, marked as one delivery attempt more.
 
-<Why>the lease is what protects order and stops two workers from doing the same work. A short lease gets a crashed worker's messages moving again quickly; renewing lets a slow but healthy worker keep them.</Why>
+<Why>The lease is what protects order and stops two workers from doing the same work. A short lease gets a crashed worker's messages moving again quickly; renewing lets a slow but healthy worker keep them.</Why>
 
 ## Where a new group starts
 
-A group's starting point is decided on its first pop and then stored: `new` (the default) reads only what is pushed after that first pop, `all` reads everything still kept, and `subscriptionFrom` reads from a point in time. A group that already exists moves with a seek, to a time or to the end.
+A group's starting point is decided on its first pop and then stored: `new` (the default) reads only what is pushed after that first pop, `all` reads everything still kept, and `subscriptionFrom` reads from a point in time (ISO 8601; anything else is rejected and creates no group). A group that already exists moves with a seek, to a time or to the end.
 
 <Fig id="subscription-start" caption="Where a new group starts, fixed at its first pop." />
 
 <SdkCode id="seek" />
 
-<Why>a new service usually wants only new events, a new projection wants the whole history, and a bug fix wants to replay the last day. A seek to the end is how a group skips a backlog it no longer needs.</Why>
+<Why>A new service usually wants only new events, a new projection wants the whole history, and a bug fix wants to replay the last day. A seek to the end is how a group skips a backlog it no longer needs.</Why>
+
+## Only some of the messages: filtered groups
+
+A named group can take only some of a queue's messages: send `where` on its pops (`?consumerGroup=billing&where=data.kind%20%3D%20'paid'`), fixed at its first pop, the same on every pop after. See [Routing](/writing-applications/routing/) for the language and the rules. A popped message carries its [headers](/writing-applications/headers/) as `"headers": {...}`, when it has any; a framed pop (`frames=true`) returns JSON for a record that holds headers or links.
 
 ## Only the newest message: conflation
 
@@ -234,7 +241,7 @@ A group with `.conflation()` gets only the newest message of each partition, and
 
 <SdkCode id="conflation" />
 
-<Why>some queues carry commands where only the latest one matters: "recompute the price of A-1". A worker that is behind should do the work once, with the newest input, instead of three times with inputs that are already old.</Why>
+<Why>Some queues carry commands where only the latest one matters: "recompute the price of A-1". A worker that is behind should do the work once, with the newest input, instead of three times with inputs that are already old.</Why>
 
 Conflation is decided by the group's first pop, needs a consumer group, and cannot be combined with `commitOnDelivery`.
 
@@ -244,7 +251,7 @@ A pop with `.commitOnDelivery()` moves the group's cursor as the messages are ha
 
 <SdkCode id="commit-on-delivery" />
 
-<Why>a live dashboard or a metrics chart can lose a reading now and then, and would rather not pay for leases and acks. This is at-most-once delivery: a worker that crashes after the pop loses that batch. It works with `pop()` only; `consume()` refuses it.</Why>
+<Why>A live dashboard or a metrics chart can lose a reading now and then, and would rather not pay for leases and acks. This is at-most-once delivery: a worker that crashes after the pop loses that batch. It works with `pop()` only; `consume()` refuses it.</Why>
 
 ## Running a consumer for real
 
@@ -256,9 +263,9 @@ A pop with `.commitOnDelivery()` moves the group's cursor as the messages are ha
 - A `signal` stops the loop at once. Messages it had taken but not started go back with a `retry` ack, which spends no retry, so a deploy does not leave partitions waiting for their leases to run out.
 - When the broker cannot answer for a while (a 503 during a leader election, another 5xx, a 408 or 429, a timeout, a dropped connection), the loop waits and polls again, for as long as it takes: the broker's `Retry-After` (1 s), or 1 s doubling up to 30 s when there is none. Each failed pop logs a warning. A 4xx still stops the loop, and `consume()` rejects with the error.
 
-**In the other SDKs:** in the 2.7 clients only JavaScript gives the unstarted messages back. Python, Go, Rust, PHP and C++ stop after the message they are handling, and the rest wait for their lease. Python, Rust and C++ also notice the stop only between two long polls, so their code sets a short poll timeout. In Rust, dropping the `consume()` future stops the loop at once instead: the message in hand is not settled and comes back when its lease runs out. PHP stops on SIGTERM by itself, and C++ does with `ClientConfig::handle_signals`. Python waits out a broker that cannot answer the same way as JavaScript. Go, Rust, PHP and C++ poll again too, but PHP stops on a 500.
+**In the other SDKs:** only JavaScript gives the unstarted messages back. Python, Go, Rust, PHP and C++ stop after the message they are handling, and the rest wait for their lease. Python, Rust and C++ also notice the stop only between two long polls, so their code sets a short poll timeout. In Rust, dropping the `consume()` future stops the loop at once instead: the message in hand is not settled and comes back when its lease runs out. PHP stops on SIGTERM by itself, and C++ does with `ClientConfig::handle_signals`. Python waits out a broker that cannot answer the same way as JavaScript. Go, Rust, PHP and C++ poll again too, but PHP stops on a 500.
 
-<Why>a worker runs for weeks, through deploys and quiet nights. These options decide how much it does at once, when it stops, and how it gives its work back when it is told to.</Why>
+<Why>A worker runs for weeks, through deploys and quiet nights. These options decide how much it does at once, when it stops, and how it gives its work back when it is told to.</Why>
 
 ## Read it again
 
@@ -270,14 +277,10 @@ Or read a partition by offset with `fetch`: no group, no lease, no ack. It suits
 
 <SdkCode id="fetch" />
 
-<Why>history is useful long after the first reader is done with it: to build a new view, to audit what happened, or to rebuild one customer's state from its events.</Why>
+<Why>History is useful long after the first reader is done with it: to build a new view, to audit what happened, or to rebuild one customer's state from its events.</Why>
 
 ## See also
 
 - [Acknowledge](/writing-applications/ack/): the four outcomes of an ack.
 - [The consumption engine](/architecture/consumption-engine/): how the leader serves pops and leases from memory.
 - [HTTP API](/reference/http/): the pop and ack endpoints and every parameter.
-
-## Filtered groups and headers
-
-A named group can take only some of a queue's messages: send `where` on its pops (`?consumerGroup=billing&where=data.kind%20%3D%20'paid'`), fixed at its first pop, the same on every pop after. See [Routing](/writing-applications/routing/) for the language and the rules. A popped message carries its [headers](/writing-applications/headers/) as `"headers": {...}`, when it has any; a framed pop (`frames=true`) answers in JSON for a record that holds headers or links.

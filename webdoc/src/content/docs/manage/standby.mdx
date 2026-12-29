@@ -37,11 +37,14 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
 # waits, it does not die): facade/groups.rs returns a fetch's records with their room in the answers
 # budget. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): link/, batcher_link.rs and groups.rs: a standby follows
+# every sub-cluster with its counterpart, and one call promotes all of them. The page has a
+# section on it, from a switch we ran.
 ---
 
 Three nodes protect you from losing a machine, and a [backup](/manage/backups/) from a mistake. Neither helps on the day the whole cluster is gone: the zone, the Kubernetes cluster, or a majority of the disks. A standby is a second cluster, on other machines, that replays everything the first one commits, a moment behind it. When the first is lost, you promote the standby, point your clients at it, and they carry on with the messages, positions, leases and keys the first cluster had.
 
-<Why>a region or a zone does go down. A second cluster that already holds the data turns that day into a switch of a few seconds, instead of a restore from last night's copy.</Why>
+<Why>A region or a zone does go down. A second cluster that already holds the data turns that day into a switch of a few seconds, instead of a restore from last night's copy.</Why>
 
 The two clusters are the **source** and the **standby**. Each is a whole cluster with its own leader. The source answers the standby's reads and never waits for it.
 
@@ -61,7 +64,7 @@ A standby is not a defence against mistakes: a deleted queue is an entry like an
 
 Replication is asynchronous. The source answers a write once its own majority has it, and the standby reads it a moment later. If the source dies inside that moment, the write is on no machine you still have. The moment shows as `queen_link_lag_seconds`: on a healthy pair it is the network round trip. So a promotion after a crash loses at most the writes of that last moment, and nothing older; a planned switch loses nothing, because you can wait for the lag to reach zero.
 
-<Why>a source that waited for a standby in another region would answer every write a round trip later, and stop when the link breaks. Not waiting keeps the source fast, at the price of the last moment on the day the source is lost.</Why>
+<Why>A source that waited for a standby in another region would answer every write a round trip later, and stop when the link breaks. Not waiting keeps the source fast, at the price of the last moment on the day the source is lost.</Why>
 
 The [Jepsen failover tests](/benchmarks/jepsen/) check both statements on two clusters of three nodes, with faults on both. The moment is not always short: only the standby's leader reads the source, so while that node is cut off the standby falls behind. In four of 23 crash runs the promotion lost the last 3 to 20 seconds.
 
@@ -144,7 +147,27 @@ The old source cannot rejoin as it is: each side holds writes the other never sa
 
 Each node of the source keeps the entries after the standby's position, so any of them can serve the standby. That costs disk while a standby is behind, and the source's own writes come first: a node stops keeping its log for a standby silent for `QUEEN_LINK_HOLD_S` (an hour), or when its volume is `QUEEN_LINK_HOLD_DISK_PCT` full (80%). A standby whose entries are gone halts and needs a new seed.
 
-A source with several raft groups is followed group by group: both clusters need the same `QUEEN_RAFT_GROUPS` and `QUEEN_TENANT_GROUPS`, and group N listens on the raft port plus N. Each group is promoted at its own point, which tears no write, because a transaction never spans two groups.
+## A source with sub-clusters
+
+The standby has the same [sub-clusters](/architecture/sub-clusters/) with the same numbers, and each one follows its counterpart. The number of nodes can differ.
+
+On the nodes of the standby's sub-cluster 1, for example, `QUEEN_LINK_SOURCE` lists the raft addresses of the source's sub-cluster 1. Everything else is as above: each sub-cluster takes its own seed (`QUEEN_LINK_SEED=1` on its node 1), and the token is the same for all.
+
+```bash
+QUEEN_SUB_CLUSTER=1
+QUEEN_CATALOG_PEERS=1=standby-sc0-1:7400/standby-sc0-1:6632       # the standby's own sub-cluster 0
+QUEEN_LINK_SOURCE=source-sc1-1:7400,source-sc1-2:7400,source-sc1-3:7400
+QUEEN_LINK_SOURCE_TOKEN=<the source's QUEEN_LINK_TOKEN>
+QUEEN_LINK_SEED=1
+```
+
+- **Moves are followed.** A namespace that moves on the source moves on the standby too, and so does a tenant's home.
+- **A new sub-cluster on the source** needs its counterpart on the standby before you move anything there.
+- **One call promotes all of it.** `queenctl cluster link` shows every sub-cluster with its lag, and `queenctl cluster link-promote --yes` promotes them. If a sub-cluster didn't answer, send the call again.
+
+Each sub-cluster is promoted at the point its own replay has reached. In a planned switch, with the clients stopped and every lag at 0, that is the same moment for all of them and nothing is lost. After a crash, the points can differ by the last moment, so a transaction that crossed two sub-clusters in that moment can be on the standby in one of them only.
+
+<Why>Each sub-cluster is a log of its own, and a standby follows a log. Following them one by one keeps a slow sub-cluster from holding back the others.</Why>
 
 ## Settings
 
@@ -165,11 +188,9 @@ A source with several raft groups is followed group by group: both clusters need
 - **Cluster mode on both sides.** The link is served on the raft port, which only a node started
   with `QUEEN_RAFT_REPLICATOR=openraft` opens. A source of one node therefore runs as a cluster of
   one voter, and so does a standby of one node.
-- **The same raft groups on both sides.** A standby replays each raft group of its source with
-  its own group of the same number, so both clusters run the same `QUEEN_RAFT_GROUPS` and
-  `QUEEN_TENANT_GROUPS`, and a promotion cuts each group at its own point
-  (see [above](#the-source-keeps-its-log-for-the-standby)). The Jepsen failover tests ran one group: a link
-  of several is checked by the broker's own tests only.
+- **The same sub-clusters on both sides**, with the same numbers. The Jepsen failover tests ran a
+  source with one log. A source with two sub-clusters is checked by the broker's own tests, and by a
+  planned switch we ran by hand.
 - **Asynchronous.** There is no mode in which the source waits for the standby.
 - **No encryption of its own.** The link shares the raft port, which is plain HTTP.
 - **Upgrade the standby first.** A source that starts writing a newer entry format than a node of

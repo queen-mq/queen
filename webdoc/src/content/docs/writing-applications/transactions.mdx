@@ -1,6 +1,6 @@
 ---
 title: "Transactions: acks, pushes and state in one commit"
-description: "One call acks the input, pushes to any queue, writes KV and schedules timers, and commits as one log entry, all or nothing. Conditions on KV writes stand in for reads."
+description: "One call acks the input, pushes to any queue, writes KV and schedules timers, all or nothing, also across sub-clusters. Conditions on KV writes stand in for reads."
 type: how-to
 tier: use
 sidebar:
@@ -107,6 +107,9 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): a transaction can cross sub-clusters (groups.rs,
+# facade/real.rs): the page has a section on what it costs and what is different, each case tried.
+# Acks, conditions and guards inside one are as before (consume/, TransactionBuilder.js).
 ---
 
 The ack, the order's new state, the next event and tomorrow's reminder commit as one log entry, or none of them does. That one call replaces the outbox table, the idempotency table and the cron job.
@@ -115,7 +118,7 @@ The ack, the order's new state, the next event and tomorrow's reminder commit as
 
 Then open the dashboard's State page: its keys hold the order's new state, and its timers hold tomorrow's reminder.
 
-<Why>a worker's step is several writes: it marks its input done, saves what changed, tells the next service and plans what comes later. When those writes go to different systems, a crash between two of them leaves the step half done, and someone writes code to find and repair the halves. One commit has no halves.</Why>
+<Why>A worker's step is several writes: it marks its input done, saves what changed, tells the next service and plans what comes later. When those writes go to different systems, a crash between two of them leaves the step half done, and someone writes code to find and repair the halves. One commit has no halves.</Why>
 
 If the worker took too long and its lease ran out, the whole transaction is refused, so a slow worker can never write over the one that has the message now. If the step committed and only the answer got lost, a retry with the same `transactionId`s is refused whole, and nothing is written twice.
 
@@ -133,7 +136,7 @@ If the worker took too long and its lease ran out, the whole transaction is refu
 
 Over HTTP the same call is `POST /api/v1/transaction`: the acks and pushes go in `operations`, the KV and timer parts in the top-level arrays `kv` and `timers`. [Transaction API](/reference/transaction/) has every field.
 
-<Why>a step can touch anything the tenant owns, and it is still one entry of one log. The tenant lives in one raft group with one leader, so there is no coordinator and no two-phase commit.</Why>
+<Why>Everything a step touches usually lives behind one leader, so the step is one entry in one log. There's no coordinator and no two-phase commit.</Why>
 
 ## Conditions instead of reads
 
@@ -143,11 +146,32 @@ A transaction is one call, not a session: there is no "read, decide, write". To 
 
 `once(ns, key, { ttl })` (JavaScript and Python) is the short form of the most common condition: a marker written with `putIfAbsent` and `required: true`. Key it on the business fact (`paymentId`), and a second delivery of the same fact rolls back whole, receipts and timers included. The other SDKs write the same marker with KV `putIfAbsent` and `required: true`.
 
-<Why>two workers can read the same version and both decide to write. A condition checked inside the commit cannot race: one of them wins, and the other rolls back with nothing written.</Why>
+<Why>Two workers can read the same version and both decide to write. A condition checked inside the commit cannot race: one of them wins, and the other rolls back with nothing written.</Why>
+
+## Forward a message without its payload
+
+A transaction can put the message it holds into another queue, with its ack: `{"type": "link", "queue", "partition", "from": {"partitionId", "offset", "transactionId"}, "headers"}`. The target gets the same message and id; the payload is not sent again. A link the target partition already holds is not a `duplicate` rollback: the transaction commits and the link's result says `"duplicate": true`. A push operation takes `headers` too. See [Routing](/writing-applications/routing/).
+
+<Why>A router that reads a large message and pushes it on sends the same bytes twice. A link sends a few bytes, and the message keeps its id on the way.</Why>
+
+## When it touches two sub-clusters
+
+On a cluster with [sub-clusters](/architecture/sub-clusters/), the queues, keys and timers of one transaction can live in two of them. You send the same call, and the result is the same: all of it, or none of it. The response then says `"groups": 2`.
+
+<Fig id="cross-sub-clusters" caption="Prepare in both, decide once, apply in both. Then the client gets its response." />
+
+Four things are different:
+
+- **It takes longer.** Three writes one after the other instead of one. Keep in one [namespace](/writing-applications/namespaces/) what commits together all day.
+- **A duplicate and a lost condition have the reason `cross_vote_no`.** The `error` text starts with the cause, `duplicate` or `kv_precondition`. The clients don't recognize it as a lost condition, so `commit()` throws where it would return for one sub-cluster. The reason `cross_vote_busy` means another transaction held the same key or partition: send yours again.
+- **Put `required: true` on every condition.** {/* FAULT 11, 2026-12-29: remove this point when the broker honours a condition without `required` here (planner/cross.rs, `unconditional`). */}Without it the condition isn't checked, and the write replaces what is there. `once` and `.guard(lock)` always set it.
+- **Three things don't fit**: a `link`, a KV read of a key the same transaction writes, and a position on a partition that doesn't exist yet. The broker rejects them with `cross_step_unsupported`.
+
+<Why>A service that outgrows one leader still takes money and sends the receipt in one step. Without this you'd add an outbox between the two on the day you add machines.</Why>
 
 ## Why a transaction rolls back
 
-A rollback answers HTTP 200 with `success: false`, a `reason`, and nothing written.
+A rollback returns HTTP 200 with `success: false`, a `reason`, and nothing written.
 
 | `reason` | Cause |
 | --- | --- |
@@ -155,17 +179,19 @@ A rollback answers HTTP 200 with `success: false`, a `reason`, and nothing writt
 | `kv_precondition` | A condition with `required: true` failed: a `once` marker that exists, an `expect` that missed, a lock that is gone. |
 | `duplicate` | A pushed `transactionId` is already in its partition's dedup window: the step already committed. |
 | `reserved` | Another write held that cursor for the whole wait: the broker already tried again until shortly before the deadline. Try again. |
+| `cross_vote_no`, `cross_vote_busy` | Only [over two sub-clusters](#when-it-touches-two-sub-clusters): a duplicate or a lost condition, or another transaction holds what this one needs. |
 | `bad_request`, `too_large` | A malformed operation, or a part over the entry limit. |
 
-The JavaScript client returns a lost condition from `commit()` and throws for the other reasons. A 503 is not a rollback: `retry`, `timeout` and `no_leader` mean the outcome is not known, so the call may still commit. Make every step safe to send twice, with a `once` marker or a push with a fixed `transactionId`.
+The JavaScript client returns a lost condition from `commit()` and throws for the other reasons. A 503 is not a rollback: `retry`, `timeout`, `no_leader` and `outcome_unknown` mean the outcome is not known, so the call may still commit. Make every step safe to send twice, with a `once` marker or a push with a fixed `transactionId`.
 
-<Why>a lost answer and a lost race look the same to a worker. The reason tells them apart: some mean "already done", some "not yours any more", some "try again".</Why>
+<Why>A lost answer and a lost race look the same to a worker. The reason tells them apart: some mean "already done", some "not yours any more", some "try again".</Why>
 
 ## Limits
 
 - One transaction belongs to one tenant.
+- An ack with a `status` the broker doesn't know counts as `failed`, so a typo sends the message back instead of losing it.
 - KV inside a transaction: at most 64 operations over 256 keys, one write per key.
-- One timer operation per queue and timer key in one call.
+- At most 256 timer operations, one per queue and timer key. A timer's payload is JSON, up to 1 MiB, and it fires within 90 days.
 - A request body is at most 64 MiB (`QUEEN_MAX_BODY_BYTES`).
 - An external call (a payment provider, an email) is outside the commit. Give it an idempotency key from the message.
 
@@ -174,7 +200,4 @@ The JavaScript client returns a lost condition from `commit()` and throws for th
 - [Workflows](/patterns/workflows/): an order moving from step to step, one transaction each.
 - [KV, locks and timers](/writing-applications/kv-locks-timers/): the parts a transaction writes.
 - [Errors](/reference/errors/): every reason and status code.
-
-## `link`: forward a message without its payload
-
-A transaction can put the message it holds into another queue, with its ack: `{"type": "link", "queue", "partition", "from": {"partitionId", "offset", "transactionId"}, "headers"}`. The target gets the same message and id; the payload is not sent again. A link the target partition already holds is not a `duplicate` rollback: the transaction commits and the link's result says `"duplicate": true`. A push operation takes `headers` too. See [Routing](/writing-applications/routing/).
+- [Sub-clusters](/architecture/sub-clusters/): how a transaction over two of them commits.

@@ -50,6 +50,8 @@ verifiedBy:
 # server speaks protocol v2, which names the command (ForkServer, ForkServerClient, prefork.rs);
 # queen:consume stops for queue:restart under a supervisor (RestartSignal). Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-09: Recording progress on release leaves the lease renewal and release APIs used in this example intact.
+# sourceOfTruth re-read 2026-12-29 (3.0): QueenQueue.php: renewal and fencing are as this page
+# shows.
 ---
 
 Without lease renewal, a job that runs longer than `retry_after` goes to a second worker while the
@@ -57,7 +59,7 @@ first one still runs it. Here every run outlives its lease, so no ACK is accepte
 until Laravel's tries are spent and ends in the dead-letter queue, unfinished. With lease renewal
 the same job runs once.
 
-<Why>a job longer than its lease is the classic way to run a job twice. This example shows it happen, and shows lease renewal stop it.</Why>
+<Why>A job longer than its lease is the classic way to run a job twice. This example shows it happen, and shows lease renewal stop it.</Why>
 
 ## Run it
 

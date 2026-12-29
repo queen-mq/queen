@@ -91,14 +91,19 @@ sourceOfTruth:
 # state call (a field a 2.11 node ignores). Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
 # max_parked_pops. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): remote.rs, intake.rs and consume/mod.rs: a follower
+# forwards by sub-cluster, and reads the messages of a pop from its own files. The page says so,
+# and names the two kinds of read that do not wait for the last commit (offsets.rs, feed.rs).
 ---
 
-A raft group has one leader. The other nodes are followers, and every node has a full copy of the data.
+A log has one leader. The other nodes are followers, and each of them has a full copy of the data.
 
-The leader orders all the writes. A follower is not idle: it reads the requests of its own clients, prepares each one, and sends the leader only the prepared command. When the write is committed, the follower answers its client from its own copy. So the leader spends its time ordering and writing, not parsing JSON.
+The leader orders all the writes. A follower is not idle: it reads the requests of its own clients, prepares each one, and sends the leader only the prepared command. When the write is committed, the follower responds to its client, and reads the messages of a pop from its own files. So the leader spends its time ordering and writing, not parsing JSON.
 
 <Fig id="follower-offload" caption="A follower does the work of its own clients." />
 
-A client can talk to any node. A read waits until that node has applied everything that was committed when the read started, so nobody reads behind a write they were already told about.
+In a cluster with [sub-clusters](/architecture/sub-clusters/) each one has its own leader and followers. A node that gets a call for another sub-cluster forwards it there.
+
+A client can talk to any node. A read waits until that node has applied everything that was committed when the read started, so nobody reads behind a write they were already told about. Two kinds of read don't wait: [reads by offset](/reference/http/#reads-by-offset), which Kafka clients use, and the [change feed](/writing-applications/streams/). They return what the node has applied so far, and the reader comes back for the rest.
 
 If the leader stops with SIGTERM, it hands its role to the most up-to-date follower, in a fraction of a second. If it crashes, the others wait one to two seconds and elect a new leader.

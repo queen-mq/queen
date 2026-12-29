@@ -104,6 +104,8 @@ sourceOfTruth:
 # `urls`, as QueenConnector does, so queen:consume and the Queen facade accept 'urls' => env('QUEEN_URLS'). Nothing this page states changes.
 # sourceOfTruth re-read 2026-11-20 (supervisor 0.10.0): SupervisorBinary pins 0.10.0 for PHP client
 # 2.10.0. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): Queen.php, Defaults.php, LoadBalancer.php,
+# HttpClient.php and QueenQueue.php add the load balancing strategy `namespace`. The page has it.
 ---
 
 Every setting of the Laravel integration lives in `config/queen.php`. The file reads 20 environment variables, for what differs between environments (the broker, its credentials, the queue and group, paths, and the switches of optional features); every other setting is a plain value in the file. This page lists the 20, then every key area by area, with its default in PHP client 2.1.0 and later.
@@ -203,7 +205,7 @@ A few more variables are read outside `config/queen.php`, from the environment o
 | `timeout` | `30000` | How long one broker request may take, in milliseconds. |
 | `retry_attempts` | `3` | Tries for a request that meets a network error or a 5xx, the first included. |
 | `retry_delay` | `1000` | Wait before the second try, in milliseconds; it doubles for each later try. |
-| `load_balancing_strategy` | `affinity` | How requests are spread over `urls`: `affinity`, `round-robin` or `session`. |
+| `load_balancing_strategy` | `affinity` | How requests are spread over `urls`: `affinity`, `round-robin`, `session` or `namespace`. The last one sends each request to a node of the [sub-cluster](/architecture/sub-clusters/) its queue lives in, which saves a hop on a cluster with several. |
 | `enable_failover` | `true` | With several URLs, a network error or a 5xx sends the request to the next backend, one try each. |
 | `affinity_hash_ring` | `150` | Virtual nodes per backend on the `affinity` hash ring. |
 | `health_retry_after` | `30000` | How long a backend that failed stays out of rotation, in milliseconds. |

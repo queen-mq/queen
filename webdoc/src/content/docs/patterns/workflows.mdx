@@ -26,8 +26,8 @@ The order's state lives in KV. Each step is one transaction: it acks the event, 
 
 The step moved `order-2001` to `shipping` and pushed one shipping event. The same step sent again from the old version rolled back: still one event.
 
-<Why>the ack, the new state and the next event commit together or not at all. That replaces the outbox table, the idempotency table and the lock you would put around them.</Why>
+<Why>The ack, the new state and the next event commit together or not at all. That replaces the outbox table, the idempotency table and the lock you would put around them.</Why>
 
-One thing to know: a rollback is an answer, not an error. `commit()` returns `success: false` (in Go, `IsKVPrecondition()` on the result) and does not throw. Read it.
+Two things to know. A rollback is an answer, not an error: `commit()` returns `success: false` (in Go, `IsKVPrecondition()` on the result) and does not throw. Read it. And on a cluster with [sub-clusters](/architecture/sub-clusters/), give the queues and the state one [namespace](/writing-applications/namespaces/), so each step stays inside one of them.
 
 Built from: [Transactions](/writing-applications/transactions/), [KV, locks and timers](/writing-applications/kv-locks-timers/).

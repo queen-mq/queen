@@ -45,6 +45,8 @@ sourceOfTruth:
   - server/src/rsm/facade/real/phase2/delete.rs
   - server/src/rsm/facade/gate.rs
   - server/src/rsm/fatal.rs
+  - server/src/namespaces.rs
+  - server/src/rsm/facade/groups/mover.rs
 # sourceOfTruth re-read 2026-10-05 (bc1b5bfb6, 2.0.1): defaults checked against 2.0.1; traces are on disk and expire in bounded steps; a trace key over 511 bytes is answered 400.
 # sourceOfTruth re-read 2026-10-06 (commitOnDelivery): handlers/data.rs and handlers/ephemeral.rs read the pop's commit at delivery from commitOnDelivery or from autoAck, its deprecated alias. No limit or default changes.
 # sourceOfTruth re-read 2026-10-06 (indexed message browsing): message browsing keeps its existing limit and offset handling; the listed request limits are unchanged.
@@ -236,6 +238,8 @@ sourceOfTruth:
 # queue's catch-up with no instant, and gains a test hook that submits effects; phase2/reads.rs
 # keeps a link's address on the records a walk reads, and ages a filtered group's backlog from its
 # oldest message, not from the link a catch-up wrote. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): every limit of this page was compared with the files
+# above; the limits per sub-cluster, of moves and of steps over two sub-clusters are new on it.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling
@@ -245,7 +249,7 @@ partition's history may grow: your disk and your memory bound those, and a proxy
 per tenant (see [tenants](/manage/tenants/)).
 
 Each limit below comes with the setting that moves it, when there is one, and the file that
-applies it. The values are the defaults of server 2.12.3; the full list of settings is on
+applies it. The values are the defaults of server 3.0.0; the full list of settings is on
 [configuration](/reference/configuration/).
 
 ## Requests
@@ -267,6 +271,7 @@ applies it. The values are the defaults of server 2.12.3; the full list of setti
 | Readers of one queue (reading queues and filtered groups), and sources of one reading queue | 64 readers, 16 sources, chains 8 deep | `QUEEN_MAX_READERS_PER_QUEUE`, `QUEEN_MAX_SOURCES_PER_QUEUE` | `server/src/rsm/route/mod.rs` |
 | Deadline of a push | 30 s, at most 60 s | `POP_DEFAULT_TIMEOUT_MS` | `server/src/handlers/raft.rs` |
 | Deadline of an ack, a lease extension or a transaction | 30 s, at most 60 s | `QUEEN_STMT_TIMEOUT_MS` | `server/src/handlers/raft.rs` |
+| The part of a transaction across two sub-clusters that one of them gets; more is answered `success: false` with `cross_step_too_large` | 1 MiB | `QUEEN_CROSS_STEP_PART_MAX_BYTES` | `server/src/rsm/planner/cross.rs` |
 
 The pushes to one partition travel as one command, so items for one partition that together exceed
 the command limit are refused, and those items answer `status: "error"` in the 201 body.
@@ -297,7 +302,7 @@ limit, each budget, and whether what it may still take on past the hard level (a
 written, connections and their waiting pops, Kafka requests) fits in the memory above that level
 (`queen_memory_plan_fits`).
 
-<Why>a broker that runs out of memory loses every client at once, and its data is reloaded into
+<Why>A broker that runs out of memory loses every client at once, and its data is reloaded into
 memory at start. Refusing the requests that would grow it first keeps the node up while the cause
 is found.</Why>
 
@@ -309,6 +314,7 @@ is found.</Why>
 | Partition, when not named | `Default` | `server/src/rsm/facade/real.rs` |
 | Consumer group, when not named | `__QUEUE_MODE__` (queue mode) | `server/src/rsm/facade/real.rs` |
 | Queue namespace and task, for a queue a push creates | The first and second dot-separated parts of the queue name | `server/src/rsm/planner/timers.rs` |
+| Namespace that can be placed in a sub-cluster and moved | `^[a-z0-9][a-z0-9._-]*$`, at most 52 bytes, not starting with `queen-`. A queue takes any name as its namespace, but one that breaks this rule stays where it is ([Namespaces](/writing-applications/namespaces/#traps)) | `server/src/namespaces.rs` |
 | KV namespace (`ns`) | `^[a-z0-9][a-z0-9._-]{0,63}$` | `server/src/rsm/planner/kv.rs` |
 | KV key | 1 to 512 bytes, no NUL, and tenant + namespace + key within the store's 511-byte key | `server/src/rsm/planner/kv.rs` |
 | Position metadata | 4096 bytes | `server/src/rsm/planner/positions.rs` |
@@ -318,7 +324,7 @@ written. The broker measures every key the command makes from a name: a `0x00` b
 two, and a consumer group's counters and the timers' due index add a few bytes to the key they
 start from.
 
-<Why>a store key longer than LMDB's 511 bytes fails when the command is applied, on every node, and
+<Why>A store key longer than LMDB's 511 bytes fails when the command is applied, on every node, and
 again at every restart. Before 2.7.0 one such request stopped the cluster.</Why>
 
 ## Queues, leases and retries
@@ -375,7 +381,7 @@ retention. `queen_dlq_bytes` shows what the dead letters hold, `queen_dlq_bodies
 how many were filed without a body, and `queen_dlq_not_filed_total` how many were not filed, by
 reason. `0` turns the budget off. Applied in `server/src/rsm/consume/dlq_budget.rs`.
 
-<Why>a dead letter is a full copy of its message, in memory on every node and reloaded at start.
+<Why>A dead letter is a full copy of its message, in memory on every node and reloaded at start.
 Before 2.7.0 only a delete removed one, so a consumer that failed every message filled the nodes'
 memory as fast as it failed. The per-queue caps act one queue at a time and after the fact: a few
 queues failing large messages fast could still fill every node at once, and a node restarted for it
@@ -402,7 +408,7 @@ whatever the window.
 | `partitions` (wildcard pop) | 1 | 1 to 64 | `server/src/handlers/data.rs` |
 | `timeout` with `wait=true` | 30,000 ms (`POP_DEFAULT_TIMEOUT_MS`) | 60 s | `server/src/handlers/raft.rs` |
 
-A pop that finds nothing before its timeout answers `204`. While the node's memory is past the
+`timeout` is how long the pop waits for a message. Its answer always has at least a second more, so a short timeout, or a pop that doesn't wait, still gets the messages it found. A pop that finds nothing before its timeout answers `204`. While the node's memory is past the
 guard's hard level, a pop does not wait: it is served at once, and answers 429 `overloaded` when it
 finds nothing; a follower forwards it to the leader with `wait=false`.
 
@@ -421,6 +427,7 @@ default, then answers 504 `upstream_timeout`. The edge waits `timeout` plus
 | Entries per call | 1024 | 1024 | 1024 |
 | Bytes per entry | `maxBytes`, 1 MiB by default, 1 byte to 8 MiB | | |
 | Long-poll | `maxWaitMs`, at most 30,000 | none | none |
+| Reading time | once it has something to answer it reads on for 500 ms at most (`QUEEN_FETCH_READ_MS`) | | |
 | Partitions per entry | | | `limit`, 1000 by default and at most |
 | Bytes per call | the call's `maxBytes`, or 50 MiB (`QUEEN_FETCH_MAX_BYTES`), and never more than 64 MiB (`QUEEN_FETCH_CEILING_BYTES`) | | 100,000 partitions over all entries |
 
@@ -471,7 +478,9 @@ Applied in `server/src/rsm/facade/real/phase2.rs` and `phase2/reads.rs`.
 A call over a tenant's rate answers 429 `rate_limited`, a transaction too, and writes nothing.
 The writes of a transaction (a `once()` gate, a `kv` rider) have their own rate because a gate per
 step runs at the app's step rate; the Kafka facade's own rows are not counted. A tenant's quota row can set its own rates
-and row and byte caps; see [tenants](/manage/tenants/).
+and row and byte caps; see [tenants](/manage/tenants/). Every node reads those rows each second, and
+counts what a tenant with a cap holds at most every 10 s (`QUEEN_KV_QUOTA_COUNT_S`), so a tenant can
+pass its cap by what it writes in that time.
 
 ## Streams
 
@@ -502,7 +511,8 @@ default, because a window may rightly stay open longer than any default would gu
 
 ## Locks
 
-A lock is a KV row in the namespace `queen-locks`, so the KV value, rate and quota limits above
+A lock is a KV row in the namespace `queen-locks`, or `queen-locks.<namespace>` for a lock that
+names one, so the KV value, rate and quota limits above
 apply to it. The route's own limits are constants in `server/src/locks.rs`.
 
 | Limit | `POST /api/v1/locks` |
@@ -561,6 +571,23 @@ Ephemeral queues live in memory, so their limits are memory budgets. Each is a c
 | Queue, partition and group names | 512 bytes | |
 
 The last four are constants: the group places in `server/src/ephemeral.rs`, the other three in `server/src/handlers/ephemeral.rs`.
+
+## Sub-clusters and moves
+
+| Limit | Default | Setting |
+|---|---|---|
+| Sub-cluster numbers | 0 to 4094; a retired number is never used again | `QUEEN_SUB_CLUSTER` |
+| Nodes of one sub-cluster | 1, 3 or 5. A sub-cluster of one node can't grow | `QUEEN_RAFT_PEERS` |
+| Moves at once | one for each sub-cluster, and one namespace in a move | |
+| The pause at the end of a move; longer, and the move is called off | 10 s | `QUEEN_MOVE_FREEZE_MAX_MS` |
+| How long the source keeps its copy, so that a move can be undone or taken back | 1 h | `QUEEN_MOVE_KEEP_S` |
+| How long a move waits for the transactions across sub-clusters that are open in its namespace | 30 s | `QUEEN_MOVE_STEPS_WAIT_MS` |
+| How long a list waits for the part of every sub-cluster; then it answers without the missing ones and says `"incomplete": true`, or 503 `list_incomplete` | 20 s | `QUEEN_LIST_READ_TIMEOUT_MS` |
+| How long a node that doesn't report still counts as up | 30 s | |
+
+A namespace can't be split over two sub-clusters. What a transaction across two of them can't carry is
+on [Transactions](/reference/transaction/#over-two-sub-clusters). Applied in
+`server/src/rsm/facade/groups/mover.rs`, `nsroute.rs` and `cluster.rs`.
 
 ## Kafka port
 

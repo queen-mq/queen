@@ -20,6 +20,7 @@ sourceOfTruth:
   - proxy/src/cp.rs
   - server/src/rsm/replicator/raft/traffic.rs
   - server/src/syscollect.rs
+  - server/src/rsm/facade/groups/cluster.rs
 # sourceOfTruth re-read 2026-10-05 (bc1b5bfb6, 2.0.1): facade/real.rs reads traces from the new on-disk trace store and exports queen_consume_engine, queen_consume_parts_total and queen_raft_traces_*. Nothing this page states changes.
 # sourceOfTruth re-read 2026-10-07 (unanswered pop): the engine and the facade take back the
 # delivery attempt of a claim nobody received; nothing this page states changes.
@@ -147,6 +148,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): every metric of this page exists in 3.0 and the ones
+# that are gone are gone; the families of sub-clusters, moves and crossing steps are new on it
+# (groups/cluster.rs, now among the files above).
 ---
 
 Every node serves Prometheus metrics in the text format on `GET /metrics/prometheus`. Each node
@@ -179,6 +183,9 @@ process's resident memory, and a `raft` block with this node's `role`, whether i
 ([monitoring](/manage/upgrades-monitoring/)). It is not Prometheus.
 
 ## Reading the replicated log
+
+In a cluster with [sub-clusters](/architecture/sub-clusters/) each node describes its own one, and
+its log families carry a `group` label with the sub-cluster's number.
 
 `queen_raft_index` carries one series per `kind`: `log` (the last entry this node holds),
 `committed`, `applied` and `durable` (the last entry its store checkpoint covers). The series
@@ -229,7 +236,8 @@ Three gauges say how far each consumer group is behind on each queue, so an aler
 group stops or cannot keep up. Two more count partitions: each queue's, and those where each group
 holds a position. The raft leader writes them at every metrics bucket (`METRICS_FLUSH_MS`, 60 s by
 default) and the other nodes export none, so a query over every node sees one series per group or
-queue, wherever the leader is.
+queue, wherever the leader is. In a cluster with sub-clusters each one's leader writes its own
+queues, and a queue that moved is written by its new one only: the same queries work.
 
 | Family | Labels | What it says |
 |---|---|---|
@@ -303,15 +311,17 @@ transactions it answers. The dashboard's Cluster page charts the same three for 
 once. The leader packs many commands into one entry, pushes, acks and transactions from many
 clients together, so under load the commits a second are far fewer than the commands a second.
 Commands per entry is how much the batching saves (`queen_raft_planner_commands_total` is there
-unless `QUEEN_RAFT_METRICS` is off). Every node of a group knows the same committed index: take
-the `max` over the nodes, never the `sum`.
+unless `QUEEN_RAFT_METRICS` is off). Every node of a sub-cluster knows the same committed index:
+take the `max` over its nodes, never the `sum`, then add up the sub-clusters.
 
 ```text
-# commits a second, for the cluster
+# commits a second, for the cluster: with one log, and with sub-clusters
 max(rate(queen_raft_committed_entries_total[1m]))
+sum(max by (group) (rate(queen_raft_committed_entries_total[1m])))
 
-# commands per commit: what the leader planned over what the log took in
-sum(rate(queen_raft_planner_commands_total[1m])) / max(rate(queen_raft_committed_entries_total[1m]))
+# commands per commit: what the leaders planned over what the logs took in
+sum(rate(queen_raft_planner_commands_total[1m]))
+  / sum(max by (group) (rate(queen_raft_committed_entries_total[1m])))
 
 # committed transactions a second, for the cluster, and the share that rolled back
 sum(rate(queen_process_transactions_total{outcome="committed"}[1m]))
@@ -327,9 +337,30 @@ holds, not the end clients. A refused connection is one the client sees closed a
 of `queen_connections_refused_total` above 0 means a cap is too low or a client opens a
 connection per request.
 
+## Sub-clusters and namespaces
+
+These families are there on a cluster with sub-clusters. What each one tells you, and which to watch,
+is on [Run sub-clusters](/manage/sub-clusters/#watch-it).
+
+| Family | Labels | What it says |
+|---|---|---|
+| `queen_cluster_sub_clusters` | `state` (`joining`, `active`, `retired`) | The sub-clusters, as the catalog lists them |
+| `queen_cluster_nodes` | `sub_cluster` | The nodes of each one |
+| `queen_cluster_reports_total` | `outcome` (`answered`, `failed`) | This node's reports to the catalog, one every 5 s |
+| `queen_catalog_version` | | The version of the catalog this node has. A node far behind the others doesn't reach it |
+| `queen_catalog_refused` | | 1 when the catalog refuses this node: its sub-cluster number was retired, or the node was in another sub-cluster before |
+| `queen_moves_running` | | The moves in progress, as this node's copy of the catalog has them: take the `max` over the nodes |
+| `queen_namespaces_not_active` | `group`, `state` (`arriving`, `frozen`, `moved`) | Namespaces in the middle of a move, and copies kept after one |
+| `queen_cross_steps_total` | `outcome` (`committed`, `aborted`) | Transactions over two sub-clusters |
+| `queen_cross_step_pairs_total` | `namespaces` | The same, for each set of namespaces they join |
+| `queen_cross_steps_waiting`, `queen_cross_step_oldest_seconds` | | Those still open after 5 s, and the age of the oldest |
+
+Four alert rules on them are in
+[`deploy/prometheus/queen-sub-clusters.rules.yml`](https://github.com/queen-mq/queen/blob/master/deploy/prometheus/queen-sub-clusters.rules.yml).
+
 ## Families
 
-With `QUEEN_RAFT_GROUPS` above 1, each group has its own log and store, so the families that
+With sub-clusters, or with `QUEEN_RAFT_GROUPS` above 1, each group has its own log and store, so the families that
 describe them (`queen_raft_index`, `queen_raft_inflight`, `queen_raft_log_storage`,
 `queen_raft_proposals_total` and the `queen_raft_store_*` families) carry a `group` label.
 
@@ -342,7 +373,7 @@ metrics bucket (`METRICS_FLUSH_MS`, 60 s by default). `queen_raft_forward_total`
 leader), `streams_opened`, and `legacy_leader` (leaders it found that do not take batched
 forwarding).
 
-Some families come from earlier engines and nothing in 2.0 writes them, among them most of the
+Some families come from earlier engines and nothing writes them any more, among them most of the
 `queen_timers_*` and every `queen_sweeper_*` family: the table says so on each one, so do not build
-an alert on them. A `queen_raft_dbg` family may also appear: those are temporary diagnostic
+an alert on them. For late timers use `queen_timers_due`, those past their time and not fired yet. A `queen_raft_dbg` family may also appear: those are temporary diagnostic
 counters, and they may change or disappear in any release.

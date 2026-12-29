@@ -62,6 +62,10 @@ sourceOfTruth:
 # without room answers empty with throttle_time_ms.
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
 # mark (TENANT_VIEW_HEADER). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): the page describes the facade of 3.0: topics in
+# namespaces, brokers of every sub-cluster, groups and transactions led by sub-cluster 0, and the
+# time limit of a fetch's read. Run on two sub-clusters with Kafka's own tools and its Java
+# client.
 ---
 
 This is the contract a Kafka client gets from QueenMQ, in the form you check things against: the
@@ -76,16 +80,21 @@ QUEEN_KAFKA_ADVERTISED_ADDR=kafka-1.example.internal:9092   # required: what cli
 
 ## Settings
 
-Read once, when the node starts. An empty value counts as unset, and a value that does not parse or
-is out of range stops the node with the variable's name, except for `QUEEN_KAFKA_THREADS` and
-`QUEEN_KAFKA_SHUTDOWN_GRACE_MS`, which fall back to their defaults.
+Read once, when the node starts. An empty value counts as unset. A value that isn't a number, or is
+out of range, stops the node with the variable's name. Six limits don't stop it: they keep their
+default and write a warning to the log, because a mistyped limit shouldn't take a node down. They
+are `QUEEN_KAFKA_FRAME_READ_TIMEOUT_MS`, `QUEEN_KAFKA_IDLE_TIMEOUT_MS`,
+`QUEEN_KAFKA_INFLIGHT_BYTES`, `QUEEN_KAFKA_FETCH_MAX_BYTES`,
+`QUEEN_KAFKA_METADATA_MAX_PARTITIONS` and `QUEEN_KAFKA_GROUP_MAX_MEMBERS`.
+`QUEEN_KAFKA_WRITE_STALL_MS` keeps its default too, without the warning.
 
 | Variable | Default | What it does |
 |---|---|---|
 | `QUEEN_KAFKA_EMBEDDED` | `false` | `true` runs the facade inside the broker. Nothing below is read otherwise. |
 | `QUEEN_KAFKA_ADDR` | `0.0.0.0:9092` | The address the Kafka listener binds. |
 | `QUEEN_KAFKA_ADVERTISED_ADDR` | none, required | The `host:port` clients dial for this node. A value without a port is refused at boot. |
-| `QUEEN_KAFKA_PEERS` | unset | The address the other nodes are advertised at, `1=host:port,2=host:port`, by raft node id. Unset, a node is advertised at the host of its raft address with this node's Kafka port, which is the shape of a StatefulSet (one headless name per pod, one port everywhere). |
+| `QUEEN_KAFKA_PEERS` | unset | The address the other nodes are advertised at, `1=host:port,2=host:port`, by raft node id. Unset, a node is advertised at the host of its raft address with this node's Kafka port, which is the shape of a StatefulSet (one headless name per pod, one port everywhere). Not read in a cluster of sub-clusters: there each node reports its own advertised address to the catalog. |
+| `QUEEN_KAFKA_BUCKETS` | `32` with sub-clusters, else `0` | How many namespaces, `kafka-0`, `kafka-1` and so on, new topics are spread over, 0 to 1,024. `0` puts them in the default namespace ([namespaces and sub-clusters](#namespaces-and-sub-clusters)). |
 | `QUEEN_KAFKA_THREADS` | `min(4, cores / 2)`, at least 1 | Threads of the facade's own runtime. |
 | `QUEEN_KAFKA_DEFAULT_PARTITIONS` | `1024` | The width of a topic created without one, 1 to 100,000. |
 | `QUEEN_KAFKA_AUTO_CREATE` | `true` | Metadata creates a topic it does not know when the client allows it. |
@@ -96,7 +105,7 @@ is out of range stops the node with the variable's name, except for `QUEEN_KAFKA
 | `QUEEN_KAFKA_MAX_REQUEST_BYTES` | `104857600` (100 MiB) | The largest request frame, 1 MiB to 1 GiB (Kafka's `socket.request.max.bytes`). A larger one closes the connection. Before a client logs in with SASL a frame is at most 512 KiB. |
 | `QUEEN_KAFKA_FRAME_READ_TIMEOUT_MS` | `30000` | How long the rest of a frame may take once its first byte arrived, 100 to 3,600,000. A slower one closes the connection. |
 | `QUEEN_KAFKA_IDLE_TIMEOUT_MS` | `600000` | A connection that sends no request for this long is closed (Kafka's `connections.max.idle.ms`), 1,000 to 86,400,000. |
-| `QUEEN_KAFKA_INFLIGHT_BYTES` | `268435456` (256 MiB) | The request frames every connection together may hold at once, 1 MiB to 64 GiB. A frame waits in its socket until there is room. |
+| `QUEEN_KAFKA_INFLIGHT_BYTES` | 12 % of the node's memory, 16 to 256 MiB | The request frames every connection together may hold at once, 1 MiB to 64 GiB. A frame waits in its socket until there is room. |
 | `QUEEN_KAFKA_FETCH_MAX_BYTES` | `52428800` (50 MiB) | The most one Fetch answer carries, whatever the request asks (Kafka's `fetch.max.bytes`), 1 KiB to 1 GiB. |
 | `QUEEN_KAFKA_WRITE_STALL_MS` | `30000` | A client that takes none of an answer's bytes for this long is disconnected; one that reads slowly is not. `0` turns it off. |
 | `QUEEN_KAFKA_METADATA_MAX_PARTITIONS` | `100000` | The partitions one Metadata answer lists, 1 to 10,000,000; the topics past it are answered with an error. One request creates at most 16 topics by itself. |
@@ -106,20 +115,68 @@ is out of range stops the node with the variable's name, except for `QUEEN_KAFKA
 
 ## Topic configs
 
-A topic is a QueenMQ queue. Of the configs a client sends with CreateTopics, two become the queue's
-settings, as they did before 2.6; the others are accepted and not applied yet.
+A topic is a QueenMQ queue. Of the configs a client sends with CreateTopics, three become the queue's
+settings; the others are accepted and not applied yet.
 
 | Config | Accepted | What it does |
 |---|---|---|
 | `retention.ms` | `-1` (default), or 1000 and more | The queue's retention (`retentionSeconds`), rounded down to whole seconds. `-1` keeps every record. Less than a second is refused with `INVALID_CONFIG`, because it would round to nothing. |
 | `cleanup.policy` | `delete` (default), `compact`, `compact,delete` | `delete` lets `retention.ms` delete by age. `compact` keeps every record whatever `retention.ms` says, because QueenMQ does not compact and the last value of every key has to stay. `compact,delete` deletes by age and compacts nothing. Anything else is refused with `INVALID_CONFIG`. |
+| `queen.namespace` | 1 to 52 lowercase letters, digits, `-` and `_`, not starting with `queen` | The [namespace](/writing-applications/namespaces/) the topic is created in. A name with a dot is refused with `INVALID_CONFIG`, one with a capital letter with `INVALID_REQUEST`. |
 | Anything else | | Accepted, not applied. |
 
 A topic created on first use, by a metadata request, has no configs and keeps every record. The
 facade also sets the queue's dedup window to `QUEEN_KAFKA_DEDUP_WINDOW_SECONDS`. The configs are read
-at creation only: AlterConfigs and IncrementalAlterConfigs are not offered in 2.7, so change a
+at creation only: AlterConfigs and IncrementalAlterConfigs are not offered, so change a
 topic's retention afterwards through QueenMQ ([queue options](/writing-applications/queues/)),
 and DescribeConfigs answers no entries.
+
+`queen.namespace` is QueenMQ's own config. Kafka's `kafka-topics` tool refuses names it doesn't know
+before it sends anything, so set it from a client's admin API:
+
+```java
+admin.createTopics(List.of(
+    new NewTopic("billing-runs", 12, (short) 3)
+        .configs(Map.of("queen.namespace", "billing"))));
+```
+
+## Namespaces and sub-clusters
+
+A topic lives in one namespace, and a namespace lives in one
+[sub-cluster](/architecture/sub-clusters/). A new topic gets its namespace in one of two ways:
+
+- **From its config**, `queen.namespace`.
+- **From its name**: a hash of the name picks one of the `kafka-<n>` namespaces, and the first topic
+  of each places it in a sub-cluster. With 32 of them and two sub-clusters, each sub-cluster gets
+  about half of the topics.
+
+To move topics, [move their namespace](/manage/sub-clusters/#3-move-a-namespace): the topics, their
+records and the groups' offsets go along, and clients follow on their next metadata request. Topics
+in `kafka-<n>` move together with every other topic of that namespace, so give a topic you want to
+move alone a namespace of its own when you create it.
+
+<Why>A Kafka client can't name a namespace, so without the hash every topic would land in the same sub-cluster, and adding brokers wouldn't help Kafka clients at all.</Why>
+
+This is what a Kafka client sees on two sub-clusters of three nodes:
+
+```text
+kafka-topics --bootstrap-server k0-1:9092 --describe
+Topic: orders  PartitionCount: 2  ReplicationFactor: 3
+    Partition: 0  Leader: 65538  Replicas: 65537,65538,65539  Isr: 65537,65538,65539
+Topic: mails   PartitionCount: 2  ReplicationFactor: 3
+    Partition: 0  Leader: 1      Replicas: 1,2,3              Isr: 1,2,3
+```
+
+- **It's one Kafka cluster of six brokers.** A client can bootstrap at any of them.
+- **A broker's id** is the sub-cluster times 65,536 plus the node id, so node 2 of sub-cluster 1 is
+  65538.
+- **The leader of a topic's sub-cluster** leads its partitions, and the replicas are the nodes of
+  that sub-cluster.
+- **The leader of sub-cluster 0** coordinates every consumer group and every transactional id,
+  wherever the topics live. One group can read topics of several sub-clusters. While sub-cluster 0
+  has no majority, no group rebalances and no Kafka transaction commits.
+- **A Kafka transaction** can write to topics of several sub-clusters. Its commit is then a
+  [transaction across sub-clusters](/architecture/sub-clusters/#a-transaction-across-two-sub-clusters).
 
 ## APIs and versions
 
@@ -137,7 +194,8 @@ speaks only those. This is that answer, with the reason each window stops where 
   memory limit serves large answers a few at a time instead of all at once.
 - The cluster a client sees is the raft cluster: every voter is a broker and an in-sync replica of
   every partition, and the raft leader leads every partition and coordinates every group and every
-  transactional id. Produce, Fetch, ListOffsets and the group and transaction APIs reach the leader;
+  transactional id. With sub-clusters there's one leader for each
+  ([above](#namespaces-and-sub-clusters)). Produce, Fetch, ListOffsets and the group and transaction APIs reach the leader;
   another node answers `NOT_LEADER_OR_FOLLOWER` or `NOT_COORDINATOR` and the client asks again.
   A leader counts as the leader only while a quorum of voters has answered it within the raft leader
   lease (twice the election timeout, 2 s by default), the time in which no other node can be
@@ -149,6 +207,9 @@ speaks only those. This is that answer, with the reason each window stops where 
 - A transactional id nobody used for 7 days is forgotten, as Kafka's
   `transactional.id.expiration.ms` does by default: its next InitProducerId starts it again with a
   new producer id. Each id is coordinated on its own, so a slow commit holds back only its producer.
+- A Fetch reads for at most `QUEEN_FETCH_READ_MS` (500 ms) once it has something to answer, then
+  answers with what it has. Why: a consumer far behind on a slow disk used to wait for a full
+  answer, give up at its own request timeout, ask again, and never read a record.
 - Inside a transaction, a produce answers offset `-1`, because no offset exists until the commit.
   The transaction's records wait in the leader's memory and its commit writes them, with its
   offsets, as one raft entry. There are no commit markers, so a committed transaction of N records
@@ -159,7 +220,8 @@ speaks only those. This is that answer, with the reason each window stops where 
   shortly before the request's deadline, EndTxn answers `CONCURRENT_TRANSACTIONS`, the transaction
   stays open, and the client sends EndTxn again on its own. Why: such a hold lasts one commit, and
   several producers that commit one group's offsets on the same partitions meet it often; answered
-  as a refusal, it was `INVALID_TXN_STATE`, which the Java client treats as fatal.
+  as a refusal, it was `INVALID_TXN_STATE`, which the Java client treats as fatal. A commit over
+  several sub-clusters that one of them couldn't take right now is answered the same way.
 - An idempotent producer's record is deduplicated by QueenMQ's dedup window: its producer id, epoch
   and sequence are its QueenMQ transaction id, so a retry within the window writes nothing. There is
   no per-partition sequence check, so a gap in a producer's sequence is not refused.
@@ -179,7 +241,7 @@ speaks only those. This is that answer, with the reason each window stops where 
   member that joins later starts it again at generation 1. Kafka lists an empty group as `Empty`
   until its offsets expire, seven days by default.
 
-### Known issues in 2.6
+### Known issues
 
 - Right after a topic is created through another node, the leader can answer
   `UNKNOWN_TOPIC_OR_PARTITION` to ListOffsets and DescribeConfigs for up to a second.
@@ -212,7 +274,7 @@ static membership (`group.instance.id`) fails when it joins, with an error from 
 
 ## Security
 
-There is no TLS listener in 2.6: keep the Kafka port on a private network, or put a TLS-terminating
+There is no TLS listener: keep the Kafka port on a private network, or put a TLS-terminating
 TCP proxy in front of it. With `QUEEN_KAFKA_SASL=plain`, a client logs in with SASL/PLAIN: the
 password is a QueenMQ token, the one an SDK sends as `Authorization: Bearer`, and the username is a
 label for the logs. Until a connection has logged in it may only negotiate versions and
@@ -238,8 +300,8 @@ Compiled in, and listed because each one explains an answer you might otherwise 
 | Ceiling | Value | What happens past it |
 |---|---|---|
 | A request frame | `QUEEN_KAFKA_MAX_REQUEST_BYTES` (100 MiB) | The connection closes. |
-| One produce request, decompressed | 256 MiB or 2,000,000 records | The partition that crosses it is refused. |
-| Topic width | 100,000 partitions | CreateTopics and CreatePartitions answer `INVALID_PARTITIONS`. |
+| One produce request, decompressed | 256 MiB or 500,000 records | The partition that crosses it is refused. |
+| Topic width | 10,000 partitions | CreateTopics and CreatePartitions answer `INVALID_PARTITIONS`. A topic created on first use can be wider: `QUEEN_KAFKA_DEFAULT_PARTITIONS` goes up to 100,000. |
 | Session timeout a consumer asks for | 1 second to 1 hour | `INVALID_SESSION_TIMEOUT`. |
 | One transaction | 8 MiB, 50,000 records, 1,000 partitions | A produce past the bytes or the records answers `MESSAGE_TOO_LARGE`; a partition past the thousandth answers `INVALID_TXN_STATE`. |
 | Every open transaction on the leader, together | 256 MiB | A produce into a transaction answers `MESSAGE_TOO_LARGE` until others end. |

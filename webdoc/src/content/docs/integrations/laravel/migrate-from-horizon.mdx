@@ -115,6 +115,8 @@ sourceOfTruth:
 # takes /api/v1/status/health out of the operator routes: an open read again. Nothing this page
 # states changes.
 # sourceOfTruth re-read 2026-12-09: Progress metadata is added only when dispatching a job that opts in to tracking.
+# sourceOfTruth re-read 2026-12-29 (3.0): QueenQueue.php, apply_shard.rs, planner/timers.rs and
+# proxy/src/routes.rs: delays, ids and the proxy's scopes are as this page says.
 ---
 
 A move from Horizon changes two things at once: Redis gives way to the QueenMQ broker as the place
@@ -124,7 +126,7 @@ snapshots and its tags are not imported. The steps below give each backend an ex
 ownership, which is what makes the move safe to start and safe to undo. The pitfalls use the words
 of [how QueenMQ runs Laravel jobs](/integrations/laravel/concepts/); read that first.
 
-<Why>a migration that stops the application for an afternoon does not happen. Moving queue by queue, with Horizon still serving the rest, lets you go back at every step.</Why>
+<Why>A migration that stops the application for an afternoon does not happen. Moving queue by queue, with Horizon still serving the rest, lets you go back at every step.</Why>
 
 <Aside type="danger">
 Do not switch `QUEUE_CONNECTION` and stop Horizon while Redis still holds jobs. QueenMQ workers cannot

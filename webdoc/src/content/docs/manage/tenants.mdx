@@ -1,6 +1,6 @@
 ---
 title: "Tenants, API keys and quotas on one cluster"
-description: "Serve many tenants from one cluster through the built-in proxy: a tenant per customer, API keys, quotas, and raft groups so tenants do not share a leader."
+description: "Serve many tenants from one cluster through the built-in proxy: a tenant per customer, API keys, quotas, and a home sub-cluster for the tenants that need one."
 type: how-to
 tier: operate
 sidebar:
@@ -74,15 +74,17 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-10 (9f6eaa367, the duck): proxy/src/oauth.rs changes only the doc
 # comment of the sign-in page's tab icon, now the duck on the yellow tile; the page, sign-in, sessions
 # and tokens are as before. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): a tenant has a home sub-cluster instead of a raft group
+# of its own (proxy_embed.rs, proxy/src/routes.rs, gateway.rs, config.rs). The page says so.
 ---
 
 The broker on its own has no users: anything that reaches its port can use it. The proxy built into the same binary adds them. With it on, every request presents an API key or a console session, and the proxy maps it to one tenant's cluster, checks it against the plan's limits, meters it, and hands it to the broker inside the same process. The proxy keeps its own state (tenants, users, key hashes, plans, usage) in the broker's replicated KV, so every node runs the same proxy and there is no database beside it.
 
-<Why>a broker shared by teams or customers needs to know who is calling, keep each one's data apart, and stop one from eating everyone's capacity. Doing it in the binary means no gateway to deploy, and no second database to keep in step.</Why>
+<Why>A broker shared by teams or customers needs to know who is calling, keep each one's data apart, and stop one from eating everyone's capacity. Doing it in the binary means no gateway to deploy, and no second database to keep in step.</Why>
 
-For more write capacity across tenants, give them their own raft groups: see [Many tenants on one cluster](/manage/configuration/#many-tenants-on-one-cluster).
+When one leader isn't enough for all of them, add a [sub-cluster](/manage/sub-clusters/) and move a tenant's home there: see [Tenants and their homes](/manage/sub-clusters/#tenants-and-their-homes).
 
-<Fig id="tenants-groups" caption="Tenants in raft groups, each group led on its own node." />
+<Fig id="tenants-groups" caption="Tenants through the proxy, each at home in one sub-cluster." />
 
 ## Turn it on
 
@@ -105,7 +107,7 @@ docker run -d --name queen -p 6711:6711 -p 127.0.0.1:6632:6632 \
   -e QUEEN_PROXY_BOOTSTRAP_TENANT=acme \
   -e QUEEN_PROXY_BOOTSTRAP_API_KEY="$QUEEN_KEY" \
   -e QUEEN_PROXY_DEFAULT_CLUSTER=acme \
-  ghcr.io/queen-mq/queen:2.12.3
+  ghcr.io/queen-mq/queen:3.0.0
 ```
 
 A push through the proxy's port now needs the key, which clients send as a bearer token:

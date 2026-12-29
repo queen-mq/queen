@@ -130,12 +130,22 @@ function parseEnvVars(text) {
 // Curated presentation
 // ---------------------------------------------------------------------------
 
+/** The settings of a cluster made of sub-clusters (manage/sub-clusters). */
+const SUB_CLUSTER_VARS = new Set([
+  "QUEEN_SUB_CLUSTER", "QUEEN_CATALOG_PEERS", "QUEEN_NODE_NAME", "QUEEN_ZONE", "QUEEN_CATALOG_FOUND_WAIT_S",
+  "QUEEN_RAFT_CLIENT_OFFLOAD", "QUEEN_MOVE_FREEZE_MAX_MS", "QUEEN_MOVE_KEEP_S", "QUEEN_MOVE_STEPS_WAIT_MS",
+  "QUEEN_MOVE_PAGE_BYTES", "QUEEN_CROSS_STEP_PART_MAX_BYTES", "QUEEN_CROSS_STEP_WAIT_S",
+  "QUEEN_SINGLE_NODE_CROSS_STEPS", "QUEEN_LIST_READ_TIMEOUT_MS", "QUEEN_ADVICE_HOT_PCT",
+  "QUEEN_ADVICE_HOT_MINUTES", "QUEEN_ADVICE_CROSS_LINE", "QUEEN_ADVICE_COPY_MBPS", "QUEEN_RESTORED",
+  "QUEEN_CATALOG_LINK_SOURCE",
+]);
+
 const GROUPS = [
-  ["Server", (n) => ["PORT", "QUEEN_BIND_ADDR", "QUEEN_SERVER_ID", "HOSTNAME", "QUEEN_MAX_BODY_BYTES"].includes(n)],
+  ["Server", (n) => ["PORT", "QUEEN_BIND_ADDR", "QUEEN_SERVER_ID", "HOSTNAME", "QUEEN_MAX_BODY_BYTES", "QUEEN_BOOT_WAIT_S"].includes(n)],
   // Before the raft group: the timer fire and the KV sweep are `QUEEN_RAFT_*`
   // names, but an operator looks for them next to the rest of KV and timers.
   ["Key/value state, timers and the sweeper", (n) =>
-    n.startsWith("QUEEN_KV_") || n.startsWith("QUEEN_TIMERS_") || n.startsWith("QUEEN_SWEEPER_") ||
+    (n.startsWith("QUEEN_KV_") && n !== "QUEEN_KV_TRUSTED_PROXY") || n.startsWith("QUEEN_TIMERS_") || n.startsWith("QUEEN_SWEEPER_") ||
     n.startsWith("QUEEN_RAFT_TIMER_") || n.startsWith("QUEEN_RAFT_KV_SWEEP") || n === "QUEEN_STMT_TIMEOUT_MS" ||
     n === "QUEEN_STREAMS_MAX_STATE_BYTES"],
   ["Retention and background jobs", (n) =>
@@ -143,13 +153,19 @@ const GROUPS = [
     n === "QUEEN_RAFT_RETENTION_VISIT" || n === "QUEEN_RAFT_TXN_WINDOW_MIN_S" || n === "QUEEN_RAFT_TRACE_RETENTION_S" ||
     n === "QUEEN_RAFT_ROWS_WINDOW" ||
     n.startsWith("METRICS_") || n.startsWith("QUEEN_METRICS_") || n.startsWith("QUEEN_DASH_")],
+  // Before the raft group too: two of a sub-cluster's settings are `QUEEN_RAFT_*`.
+  ["Sub-clusters", (n) => SUB_CLUSTER_VARS.has(n)],
+  ["Memory and disk", (n) =>
+    n.startsWith("QUEEN_MEMORY_") || n.startsWith("QUEEN_ANSWER_") || n.startsWith("QUEEN_STORE_CACHE") ||
+    n.startsWith("QUEEN_DLQ_")],
   ["Storage and replication", (n) =>
     n.startsWith("QUEEN_RAFT_") || n === "QUEEN_QLOG_SHARDS" || n === "QUEEN_QLOG_DIRX" || n === "QUEEN_QLOG_HASH_SIDECARS" || n === "QUEEN_TENANT_GROUPS"],
   // A standby cluster and the source it replays (operate/standby).
   ["Standby cluster", (n) => n.startsWith("QUEEN_LINK_")],
   ["Authentication", (n) => n.startsWith("JWT_")],
-  ["Consume and long-poll", (n) => n.startsWith("POP_") || n === "DEFAULT_TIMEOUT" || n === "DEFAULT_SUBSCRIPTION_MODE"],
-  ["Security and tenancy", (n) => n.startsWith("QUEEN_ENCRYPTION") || n === "QUEEN_TENANCY_HEADER"],
+  ["Consume and long-poll", (n) => n.startsWith("POP_") || n === "DEFAULT_TIMEOUT" || n === "DEFAULT_SUBSCRIPTION_MODE" ||
+    n === "QUEEN_MAX_PARKED_POPS" || n === "QUEEN_FETCH_READ_MS" || n === "QUEEN_MAX_DEDUP_WINDOW_S"],
+  ["Security and tenancy", (n) => n.startsWith("QUEEN_ENCRYPTION") || n === "QUEEN_TENANCY_HEADER" || n === "QUEEN_KV_TRUSTED_PROXY"],
   ["Ephemeral queues", (n) => n.startsWith("QUEEN_EPHEMERAL_")],
   ["Embedded proxy and Kafka facade", (n) => n === "QUEEN_PROXY_EMBEDDED" || n === "QUEEN_PROXY_PORT" || n.startsWith("QUEEN_KAFKA_")],
   // The broker's own S3 sink knobs; the sink's QUEEN_S3_* table is deploy/s3.
@@ -176,6 +192,233 @@ const INHERITS = new Map();
  * variable; `verifyExtraSources` checks it still does.
  */
 const EXTRA_VARS = [
+  // --- Sub-clusters: server/src/rsm/{catalog,moving} and the group router
+  {
+    name: "QUEEN_SUB_CLUSTER",
+    type: "integer",
+    def: "(unset: a cluster with one log)",
+    aliases: [],
+    source: "server/src/rsm/facade/real.rs",
+  },
+  {
+    name: "QUEEN_CATALOG_PEERS",
+    type: "string",
+    def: "(empty)",
+    aliases: [],
+    source: "server/src/rsm/catalog/mod.rs",
+  },
+  {
+    name: "QUEEN_NODE_NAME",
+    type: "string",
+    def: "node-<id> in sub-cluster 0, sc<n>-node-<id> in the others",
+    aliases: [],
+    source: "server/src/rsm/facade/real.rs",
+  },
+  {
+    name: "QUEEN_ZONE",
+    type: "string",
+    def: "(unset)",
+    aliases: [],
+    source: "server/src/rsm/facade/real.rs",
+  },
+  {
+    name: "QUEEN_CATALOG_FOUND_WAIT_S",
+    type: "integer",
+    def: "30",
+    aliases: [],
+    source: "server/src/rsm/replicator/raft/mod.rs",
+  },
+  {
+    name: "QUEEN_RAFT_CLIENT_OFFLOAD",
+    type: "boolean",
+    def: "true (a node of a sub-cluster needs it on)",
+    aliases: [],
+    source: "server/src/rsm/replicator/raft/mod.rs",
+  },
+  {
+    name: "QUEEN_MOVE_FREEZE_MAX_MS",
+    type: "integer",
+    def: "10000",
+    aliases: [],
+    source: "server/src/rsm/moving.rs",
+  },
+  {
+    name: "QUEEN_MOVE_KEEP_S",
+    type: "integer",
+    def: "3600",
+    aliases: [],
+    source: "server/src/rsm/moving.rs",
+  },
+  {
+    name: "QUEEN_MOVE_STEPS_WAIT_MS",
+    type: "integer",
+    def: "30000",
+    aliases: [],
+    source: "server/src/rsm/moving.rs",
+  },
+  {
+    name: "QUEEN_MOVE_PAGE_BYTES",
+    type: "integer",
+    def: "2097152 (2 MiB)",
+    aliases: [],
+    source: "server/src/rsm/moving.rs",
+  },
+  {
+    name: "QUEEN_CROSS_STEP_PART_MAX_BYTES",
+    type: "integer",
+    def: "1048576 (1 MiB)",
+    aliases: [],
+    source: "server/src/rsm/batcher.rs",
+  },
+  {
+    name: "QUEEN_CROSS_STEP_WAIT_S",
+    type: "integer",
+    def: "5",
+    aliases: [],
+    source: "server/src/rsm/facade/groups/nsroute.rs",
+  },
+  {
+    name: "QUEEN_SINGLE_NODE_CROSS_STEPS",
+    type: "boolean",
+    def: "false",
+    aliases: [],
+    source: "server/src/rsm/facade/real/cluster.rs",
+  },
+  {
+    name: "QUEEN_LIST_READ_TIMEOUT_MS",
+    type: "integer",
+    def: "20000",
+    aliases: [],
+    source: "server/src/rsm/facade/groups/nsroute.rs",
+  },
+  {
+    name: "QUEEN_ADVICE_HOT_PCT",
+    type: "number (percent)",
+    def: "85",
+    aliases: [],
+    source: "server/src/rsm/catalog/advice.rs",
+  },
+  {
+    name: "QUEEN_ADVICE_HOT_MINUTES",
+    type: "number",
+    def: "10",
+    aliases: [],
+    source: "server/src/rsm/catalog/advice.rs",
+  },
+  {
+    name: "QUEEN_ADVICE_CROSS_LINE",
+    type: "number",
+    def: "1 (transactions a second)",
+    aliases: [],
+    source: "server/src/rsm/catalog/advice.rs",
+  },
+  {
+    name: "QUEEN_ADVICE_COPY_MBPS",
+    type: "number",
+    def: "100",
+    aliases: [],
+    source: "server/src/rsm/catalog/advice.rs",
+  },
+  {
+    name: "QUEEN_RESTORED",
+    type: "boolean",
+    def: "false",
+    aliases: [],
+    source: "server/src/rsm/facade/real.rs",
+  },
+  {
+    name: "QUEEN_CATALOG_LINK_SOURCE",
+    type: "string",
+    def: "the QUEEN_LINK_SOURCE of sub-cluster 0",
+    aliases: [],
+    source: "server/src/rsm/facade/real.rs",
+  },
+  // --- Memory and disk
+  {
+    name: "QUEEN_MEMORY_LIMIT_BYTES",
+    type: "integer",
+    def: "the container's limit, else the machine's memory",
+    aliases: [],
+    source: "server/src/memguard.rs",
+  },
+  {
+    name: "QUEEN_ANSWER_BUDGET_MB",
+    type: "integer",
+    def: "12% of the memory limit, 32 to 4096",
+    aliases: [],
+    source: "server/src/membudget.rs",
+  },
+  {
+    name: "QUEEN_STORE_CACHE",
+    type: "boolean",
+    def: "true",
+    aliases: [],
+    source: "server/src/rsm/facade/real.rs",
+  },
+  {
+    name: "QUEEN_STORE_CACHE_MB",
+    type: "integer",
+    def: "30% of the memory limit, at least 64",
+    aliases: [],
+    source: "server/src/membudget.rs",
+  },
+  {
+    name: "QUEEN_DLQ_MAX_BYTES_TOTAL",
+    type: "integer",
+    def: "536870912 (512 MiB)",
+    aliases: [],
+    source: "server/src/rsm/consume/mod.rs",
+  },
+  // --- Server and requests
+  {
+    name: "QUEEN_BOOT_WAIT_S",
+    type: "integer",
+    def: "30",
+    aliases: [],
+    source: "server/src/rsm/boot_wait.rs",
+  },
+  {
+    name: "QUEEN_KV_TRUSTED_PROXY",
+    type: "boolean",
+    def: "false",
+    aliases: [],
+    source: CONFIG,
+  },
+  {
+    name: "QUEEN_FETCH_READ_MS",
+    type: "integer",
+    def: "500",
+    aliases: [],
+    source: "server/src/rsm/facade/real/phase2/reads.rs",
+  },
+  {
+    name: "QUEEN_MAX_DEDUP_WINDOW_S",
+    type: "integer",
+    def: "604800 (7 days)",
+    aliases: [],
+    source: "server/src/rsm/maintenance.rs",
+  },
+  {
+    name: "QUEEN_MAX_PARKED_POPS",
+    type: "integer",
+    def: "50000",
+    aliases: [],
+    source: "server/src/rsm/consume/wait.rs",
+  },
+  {
+    name: "QUEEN_RAFT_SNAPSHOT_BYTES_PER_S",
+    type: "integer",
+    def: "0 (no limit)",
+    aliases: [],
+    source: "server/src/rsm/replicator/raft/snapshot.rs",
+  },
+  {
+    name: "QUEEN_RAFT_MAX_CLOCK_SKEW_MS",
+    type: "integer",
+    def: "500",
+    aliases: [],
+    source: "server/src/rsm/consume/mod.rs",
+  },
   // --- Server
   {
     name: "QUEEN_SERVER_ID",
@@ -629,6 +872,19 @@ const EXTRA_VARS = [
   },
 ];
 
+/**
+ * One of config.rs's lists of names (`const NAME: &[...] = &[ ... ];`): the
+ * settings the boot checks (BOOL_KEYS, NUMBER_KEYS), or the ones this version no
+ * longer reads (REMOVED_KEYS). The broker's own tests keep the first two whole.
+ */
+function keysOf(text, name) {
+  const start = text.indexOf(`const ${name}:`);
+  const end = start < 0 ? -1 : text.indexOf("\n];", start);
+  const names = end < 0 ? [] : [...text.slice(start, end).matchAll(/^\s*\(?"([A-Z][A-Z0-9_]*)"/gm)].map((m) => m[1]);
+  if (names.length < 5) throw new Error(`${CONFIG} no longer has the list ${name}, or its shape changed`);
+  return names;
+}
+
 /** Files EXTRA_VARS cites, for the partial's source header. */
 const EXTRA_SOURCES = [...new Set(EXTRA_VARS.map((v) => v.source).filter((s) => s !== CONFIG))].sort();
 
@@ -702,13 +958,21 @@ function main() {
     byGroup.get(g).push(v);
   }
 
+  // What the broker reads and no table has: named, so that none is a secret.
+  const inTables = new Set(main_.flatMap((v) => [v.name, ...v.aliases]));
+  const tuning = [...keysOf(configText, "BOOL_KEYS"), ...keysOf(configText, "NUMBER_KEYS")]
+    .filter((k) => !inTables.has(k))
+    .sort();
+  const removed = keysOf(configText, "REMOVED_KEYS");
+
   const lines = [];
   const inheritColumn = INHERITS.size > 0;
   lines.push(
-    `The broker is configured entirely through environment variables: ` +
-      `${main_.length} of them, listed below with the defaults the code actually applies. ` +
-      `Booleans go through one strict parser: an unparseable value is a fatal boot error, ` +
-      `while unset and empty both fall back to the default.`,
+    `The broker is configured through environment variables. The tables list the ` +
+      `${main_.length} you may need, with the defaults the code applies. ` +
+      `[Tuning settings](#tuning-settings) names the other ${tuning.length}. ` +
+      `A switch or a number the broker can't read stops the boot, and the log names every wrong one. ` +
+      `Unset and empty both mean the default.`,
     "",
     inheritColumn
       ? `Two columns record what a variable falls back to. **Also read as** is an older name for ` +
@@ -743,6 +1007,22 @@ function main() {
     }
     lines.push("");
   }
+
+  lines.push(
+    "### Tuning settings",
+    "",
+    "The broker reads these too. Their defaults fit almost every cluster, and some exist for our own " +
+      "tests and measurements. [Engine tuning](#engine-tuning) explains the ones worth knowing.",
+    "",
+    tuning.map((k) => `\`${k}\``).join(", ") + ".",
+    "",
+    "### No longer read",
+    "",
+    "Settings of 2.12 and before. One that's still set changes nothing, and the boot log names it.",
+    "",
+    removed.map((k) => `\`${k}\``).join(", ") + ".",
+    "",
+  );
 
   const res = emitPartial({
     name: "broker-config",

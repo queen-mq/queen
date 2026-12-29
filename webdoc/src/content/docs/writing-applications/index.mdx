@@ -15,7 +15,7 @@ Every feature of the client, one page each, with its reason. The code is in the 
 One binary serves the HTTP API and the dashboard on one port:
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 ```
 
 Open `http://localhost:6632` and watch every step of these pages land in the dashboard.
@@ -43,11 +43,14 @@ No SDK is needed to try anything: the API is JSON over HTTP, and `curl` is a com
 | --- | --- |
 | [Client SDKs](/writing-applications/clients/) | Install and connect, how each SDK names things, and what each one lacks. |
 | [Queues](/writing-applications/queues/) | Create and configure a queue: every option, with its default and its reason. |
+| [Namespaces](/writing-applications/namespaces/) | One name for the queues, state and locks of an application, so they can live and move together. |
 | [Push](/writing-applications/push/) | One partition per entity, an answer per message, buffering, binary forms. |
+| [Headers](/writing-applications/headers/) | Metadata beside the payload, for routing and tracing. |
 | [Pop and consume](/writing-applications/pop/) | Queue mode and consumer groups, where a group starts, batches, leases, conflation, seek, reads by offset. |
 | [Acknowledge](/writing-applications/ack/) | completed, failed, retry and dlq, one by one or in a batch. |
 | [Retries and DLQ](/writing-applications/retries/) | How a failed message comes back, and how to read and replay the dead-letter queue. |
 | [Transactions](/writing-applications/transactions/) | Acks, pushes, KV and timers in one commit. |
+| [Routing](/writing-applications/routing/) | Groups that take only some messages, and queues that read other queues. |
 | [KV, locks and timers](/writing-applications/kv-locks-timers/) | State in the broker, singletons with leased locks, messages scheduled for later. |
 | [Ephemeral queues](/writing-applications/ephemeral/) | Request and reply in memory, outside the log. |
 | [Streams](/writing-applications/streams/) | Windows, reduce and gates, with the source ack, the state and the output in one commit. |

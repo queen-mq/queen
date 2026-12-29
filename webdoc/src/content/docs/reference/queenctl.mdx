@@ -37,6 +37,9 @@ verifiedBy:
 # sourceOfTruth re-read 2026-10-13 (lag, queue list): lag.go and queue.go join the list; what lag prints with and without --min-seconds and where queue list applies its flags are described below.
 # sourceOfTruth re-read 2026-10-24 (queenctl 2.6.1): .goreleaser.yaml no longer publishes; it builds the same archives, and the release workflow publishes them as the release "queenctl X.Y.Z" on the clients/client-cli/vX.Y.Z tag. Install now names that release and the go install path.
 # sourceOfTruth re-read 2026-11-16 (routing, e0654033f): client-go's ConsumerManager checks a `where` target and logs `where-not-applied` when the broker did not apply it. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): root.go, config.go, push.go, queue.go and
+# consumer_manager.go: `cluster`, `lock`, `namespace` and `--tenant` are new on the page. They were
+# run on two sub-clusters, all but the ones on advice, which are from the code.
 ---
 
 `queenctl` is a single static binary over the HTTP API, built on the Go SDK. It is what we reach
@@ -46,8 +49,17 @@ an HTTP call you could make with `curl`, so its output always tells you what the
 
 ## Install
 
-`queenctl` 2.12.2 is built for QueenMQ 2.12. Its archives are on the release
-[queenctl 2.12.2](https://github.com/queen-mq/queen/releases/tag/clients/client-cli/v2.12.2), named
+The broker's image carries the `queenctl` of its own version, so where a broker runs there's nothing
+to install:
+
+```bash
+docker exec queen queenctl status
+```
+
+For another machine, take an archive of the release
+[queenctl 2.12.2](https://github.com/queen-mq/queen/releases/tag/clients/client-cli/v2.12.2). It
+works with a 3.0 broker, without the commands that are new in 3.0: `cluster`, `lock`, and
+`namespace get`, `place`, `aliases` and `routes`. The archives are named
 `queenctl_<version>_<os>_<arch>`: `linux` and `macos` on `x86_64` and `arm64`, and `windows` on
 `x86_64` as a `.zip`. Each archive holds the binary, the README and shell completions. On a Mac with
 Apple silicon:
@@ -88,7 +100,9 @@ queenctl ping
 Contexts live in `~/.queen/config.yaml` (`--config` or `$QUEEN_CONFIG` moves it), and
 `set-context` makes the context current when none is. Each setting is taken from, lowest to
 highest: the file's `current-context`, `$QUEEN_CONTEXT`, `--context`, then `$QUEEN_SERVER` and
-`$QUEEN_TOKEN`, then `--server` and `--token`.
+`$QUEEN_TOKEN`, then `--server` and `--token`. On a broker that serves several
+[tenants](/manage/tenants/), `--tenant`, `$QUEEN_TENANT` or `set-context --tenant` names the one to
+talk to.
 
 | Credential | Command |
 |---|---|
@@ -105,7 +119,11 @@ Google or GitHub sign-in lasts 15 minutes, so for CI use an API key, which does 
 | Group | Commands |
 |---|---|
 | Data | `push`, `pop`, `tail`, `ack`, `tx -f`, `lease extend` |
-| Queues | `queue list\|describe\|configure\|delete\|depth\|stats`, `partition list\|describe\|seek`, `namespace list`, `task list`, `apply -f` |
+| Queues | `queue list\|describe\|configure\|delete\|depth\|stats`, `partition list\|describe\|seek`, `task list`, `apply -f` |
+| Namespaces | `namespace list\|get\|place\|aliases\|routes` |
+| Sub-clusters | `cluster status\|sub-clusters\|retire`, `cluster move\|moves\|move-status\|move-cancel\|move-undo\|move-take-back`, `cluster homes\|move-home\|default-home`, `cluster advice\|advice-start\|advice-dismiss` |
+| Standby cluster | `cluster link\|link-promote` |
+| Locks | `lock acquire\|get\|renew\|release` |
 | Consumer groups | `cg list\|describe\|lag\|seek\|delete\|refresh-stats`, `lag`, `replay` |
 | Messages and DLQ | `messages list\|get\|delete\|traces`, `dlq list\|describe\|retry\|redrive\|drain`, `traces names\|by-name\|by-message` |
 | Ephemeral queues | `ephemeral push\|pop\|ack\|configure\|reset\|delete\|queues\|depth` |
@@ -114,7 +132,7 @@ Google or GitHub sign-in lasts 15 minutes, so for CI use an API key, which does 
 
 `queenctl <command> --help` lists every flag. The commands that remove data (`queue delete`,
 `cg delete`, `messages delete`, `dlq retry`, `dlq redrive`, `dlq drain`, `ephemeral reset`, `ephemeral delete`)
-refuse to run without `--yes`. `push`, `tx`, `apply`, `replay`, `cg seek`, `dlq retry`, `dlq redrive` and
+refuse to run without `--yes`, and so does `cluster link-promote`. `push`, `tx`, `apply`, `replay`, `cg seek`, `dlq retry`, `dlq redrive` and
 `dlq drain` take `--dry-run`, which prints what would happen and needs no `--yes`.
 
 ## Examples
@@ -140,6 +158,14 @@ queenctl dlq retry <partitionId> <transactionId> --yes
 queenctl dlq redrive --queue orders --from '12h ago' --dry-run
 queenctl dlq redrive --queue orders --from '12h ago' --yes
 
+# Move a namespace to sub-cluster 1, and wait until it lives there
+queenctl cluster status
+queenctl cluster move billing --to 1 --wait
+
+# Take a lock for ten minutes, and see who holds it
+queenctl lock acquire nightly-report --ttl 10m
+queenctl lock get nightly-report
+
 # Declare a queue from a manifest
 cat <<EOF | queenctl apply -f -
 kind: Queue
@@ -149,6 +175,10 @@ config:
   retryLimit: 5
 EOF
 ```
+
+`cluster move`, `move-home`, `move-take-back` and `namespace place` answer as soon as the move is
+registered. With `--wait` they follow it, and exit `2` with the reason when it was called off. A move
+never needs `--yes`: it [can be undone](/manage/sub-clusters/#undo-it) for an hour.
 
 `status` prints one row per queue, counted from its slowest consumer group: `PENDING` waits for a
 consumer, `PROCESSING` is leased, `COMPLETED` is consumed and still retained, `DLQ` is
@@ -211,9 +241,9 @@ terminal. `-o table|wide|json|ndjson|yaml|jsonpath=<expr>` overrides it. `tail`,
 |---|---|
 | 0 | Success. |
 | 1 | A user error the command itself detected: bad input, a manifest that does not parse, a route the proxy does not serve to tenants. |
-| 2 | The server answered an error (a 401 or 403 included) or could not be reached. Flag and argument errors caught by the parser also exit 2. |
+| 2 | The server answered an error (a 401 or 403 included) or could not be reached; the broker refused some of the messages of a `push` or a `bench`; a move was called off. Flag and argument errors caught by the parser also exit 2. |
 | 3 | `login --method password` was refused, or `set-context` could not write the keychain. |
-| 4 | Success with nothing to do: an empty pop, nothing pushed, `dlq drain` with nothing matched, no documents applied, no current context. |
+| 4 | Success with nothing to do: a lock another holder has, an empty pop, nothing pushed, `dlq drain` with nothing matched, no documents applied, no current context. |
 
 ## Limits
 
@@ -225,9 +255,10 @@ terminal. `-o table|wide|json|ndjson|yaml|jsonpath=<expr>` overrides it. `tail`,
   push is not deduplicated. For an idempotent transaction, use the
   [HTTP API](/reference/transaction/) or an SDK.
 - `messages delete` removes dead-letter rows only: a live message sits in the immutable queue log
-  and answers 404. `cg refresh-stats` changes nothing on 2.0, whose counters are kept at apply.
-  `metrics` without `--prometheus` prints `{}` on 2.0; use `--prometheus`.
+  and answers 404. `cg refresh-stats` changes nothing: the counters are always current.
+  `metrics` without `--prometheus` prints `{}`; use `--prometheus`.
 - `--insecure` affects only `login`. The broker calls of every other command verify TLS.
 - Through the proxy, the routes that cannot be scoped to one tenant answer 404: `metrics`,
   `analytics system|worker`, `cg refresh-stats`, and `pop --namespace/--task` without a queue. They
-  work against a node's own port.
+  work against a node's own port. The `cluster` commands need an operator there, and `cluster homes`,
+  `move-home` and `default-home` answer 404 through the proxy for everybody.

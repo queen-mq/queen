@@ -18,11 +18,13 @@ sourceOfTruth:
   - connectors/queen-pg/src/mysql/pipeline.rs
   - connectors/queen-pg/src/metrics.rs
   - server/src/handlers/connectors.rs
+# sourceOfTruth re-read 2026-12-29 (3.0): the document has the same namespace as the PostgreSQL
+# source's (config.rs, config_validate.rs). The page says so.
 ---
 
 The broker can stream a MySQL table into a queue, with no other process. The **source** reads the binlog the way a replica does and turns each committed row change into a message, in a partition named after the row's key, in commit order. It is set up with one HTTP call, runs on every node of a cluster, and gives exactly-once effects.
 
-<Why>getting changes out of MySQL usually means Debezium, a Kafka Connect cluster and Kafka. Here it is one call on the broker you already run.</Why>
+<Why>Getting changes out of MySQL usually means Debezium, a Kafka Connect cluster and Kafka. Here it is one call on the broker you already run.</Why>
 
 ## What MySQL needs
 
@@ -117,7 +119,7 @@ SQL
 
 The insert and the delete arrived with the same `gtid`, in one QueenMQ transaction, so no consumer could see one without the other. Each message id is built from the GTID and the change's place in it (`my:9984e7b3:c2a725d4de7711f18a0172a0352623ab:10:1`), so it is the same however many times it is sent.
 
-<Why>the source writes the messages and the GTID set it reached in the same QueenMQ transaction. After a crash the next owner asks MySQL for every transaction outside that set: nothing is lost and nothing is sent twice.</Why>
+<Why>The source writes the messages and the GTID set it reached in the same QueenMQ transaction. After a crash the next owner asks MySQL for every transaction outside that set: nothing is lost and nothing is sent twice.</Why>
 
 ## Options
 
@@ -137,7 +139,7 @@ The `source` block:
 
 The `connection` block takes `host`, `port` (3306), `database`, `user`, `password`, `sslMode` (`disable`, `prefer`, `require`, `verify-full`), `sslRootCert` and `connectTimeoutMs`, or a `url` such as `mysql://repl:pw@db:3306/shop?ssl-mode=REQUIRED`.
 
-<Why>the copy runs while the binlog streams, so a large table needs no lock and no pause in writes. A row that a transaction changes while it is being copied is left to that transaction's message, which carries the whole row.</Why>
+<Why>The copy runs while the binlog streams, so a large table needs no lock and no pause in writes. A row that a transaction changes while it is being copied is left to that transaction's message, which carries the whole row.</Why>
 
 Text is read in the column's own charset: utf8mb4, latin1, the UTF-16 and UTF-32 forms, GBK, GB18030, Big5, Shift-JIS, EUC-JP, EUC-KR, and the Windows, ISO-8859 and KOI8 pages. A column in any other charset is read as UTF-8.
 
@@ -152,6 +154,8 @@ Text is read in the column's own charset: utf8mb4, latin1, the UTF-16 and UTF-32
 - **Not covered:** MariaDB, partial JSON updates (`binlog_row_value_options = PARTIAL_JSON`), and a sink into MySQL. An XA transaction is sent at its `XA PREPARE`: a later `XA ROLLBACK` is not undone.
 
 `DELETE /api/v1/connectors/shop-src` removes a MySQL source at once: nothing of it lives on the database.
+
+On a cluster with sub-clusters, name the namespace of its queues in the document (`"namespace": "sales"`). The rules are the [PostgreSQL source's](/integrations/postgres/#with-sub-clusters).
 
 ## See also
 

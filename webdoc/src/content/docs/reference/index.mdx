@@ -122,11 +122,12 @@ digest: >-
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): the page lists the reference as it is for 3.0.
 ---
 
 This section is the contract written down: what every route takes and answers, what each status
 code and error code tells your client to do, every setting with the default the code applies, and
-the limits you will meet first. It describes server 2.0.0.
+the limits you will meet first. It describes server 3.0.0.
 
 Several tables here are generated from the Rust at build time (the route table, the environment
 variables `server/src/config.rs` reads, the metric families). The build fails when one of them
@@ -135,7 +136,7 @@ by hand against the same source, and each page lists the files it describes.
 
 | Page | What it answers |
 |---|---|
-| [HTTP API](/reference/http/) | Base URL, which node to call, authentication, status codes, every route, reads by offset, the control-plane API, the OpenAPI documents. |
+| [HTTP API](/reference/http/) | Base URL, which node to call, authentication, status codes, every route, reads by offset, namespaces and sub-clusters, the control-plane API, the OpenAPI documents. |
 | [Transaction](/reference/transaction/) | Every field of `POST /api/v1/transaction`, its results, every rollback `reason`, when a retry is safe. |
 | [Configuration](/reference/configuration/) | The environment variables of the broker, its engine and the embedded proxy, with the defaults the code applies. |
 | [Metrics](/reference/metrics/) | Every Prometheus family `GET /metrics/prometheus` exposes. |
@@ -143,3 +144,5 @@ by hand against the same source, and each page lists the files it describes.
 | [Limits](/reference/limits/) | Sizes, name rules, windows and defaults, each with the setting that moves it. |
 | [Kafka](/reference/kafka/) | Every `QUEEN_KAFKA_*` setting, topic configs, the APIs and versions the facade answers, where it differs from Apache Kafka, and notes on tested clients. |
 | [queenctl](/reference/queenctl/) | The command-line client: install, connect, every command group. |
+| [Supervisor status](/reference/supervisor-status/) | The document a worker process writes to KV to show up in the dashboard's Workers view. |
+| [Changelog](/reference/changelog/) | Every release since 2.0. |

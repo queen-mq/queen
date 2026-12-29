@@ -201,6 +201,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): QueenQueue.php takes the namespace strategy;
+# facade/real.rs, consume/, planner/push.rs, planner/timers.rs, apply_shard.rs and
+# handlers/timers.rs change where a queue lives and how a held partition is sent again, not the
+# lease, the order or the delay this page explains.
 ---
 
 Your job classes do not change: they implement `ShouldQueue`, keep their middleware, `tries`, `backoff` and failure events, and `queue:work` still runs them. What changes is where a job waits and what holds it while it runs. This page follows one job through QueenMQ, one idea at a time, with what Horizon does at the same point. The settings of each idea close its section ([configuration reference](/integrations/laravel/configuration/)).
@@ -245,7 +249,7 @@ final class RebuildCustomer implements ShouldQueue, QueenPartitionable
 }
 ```
 
-<Why>ordering per entity usually costs a lock, a version column or a single worker. Here it is one method. The partition is created by the first push that names it, so there is nothing to declare per customer, and one queue has held ten million of them.</Why>
+<Why>Ordering per entity usually costs a lock, a version column or a single worker. Here it is one method. The partition is created by the first push that names it, so there is nothing to declare per customer, and one queue has held ten million of them.</Why>
 
 A consumer group is not a namespace: the driver subscribes every group from the oldest job the queue still holds, so two groups on one queue each get every job. Give each application and environment its own queues and one group. (Horizon keeps a queue in one Redis list: any free worker takes the next job, and nothing keeps one entity's order.)
 
@@ -269,13 +273,13 @@ Settings: `prefetch` (1), `retry_after` (90 s), `bulk_batch` (100 jobs per `Queu
 
 A lease starts with the pop and ends `retry_after` seconds later. Until then no other worker of the group receives the job, or the rest of its stripe. Without lease renewal the deadline never moves, so a job has to end before `retry_after`: the supervisors refuse a pool `timeout` that is not shorter, and the driver refuses a job whose own `$timeout` is not.
 
-<Why>the lease is how a crashed worker's job gets back to someone else without a person noticing. Horizon's reservation does the same, but any worker's next pop puts an expired job back even while the first attempt still runs, which is why Laravel asks for a `timeout` several seconds shorter than `retry_after`.</Why>
+<Why>The lease is how a crashed worker's job gets back to someone else without a person noticing. Horizon's reservation does the same, but any worker's next pop puts an expired job back even while the first attempt still runs, which is why Laravel asks for a `timeout` several seconds shorter than `retry_after`.</Why>
 
 ## Lease renewal and fencing
 
 With lease renewal on, the lease is renewed while the job runs, every third of `retry_after`. Under the Rust supervisor on Linux the master renews it; everywhere else each worker starts one small PHP helper. When a renewal cannot finish before the deadline, the renewer stops the worker (SIGTERM, then SIGKILL after the kill grace) before the lease ends; when the renewer itself disappears, the worker is killed at once.
 
-<Why>this fencing stops the first attempt before the broker can hand the job to a second worker, so two attempts of one job never run at the same time. With renewal, `retry_after` no longer limits how long a job may run: it only sets how long a crashed worker's job waits.</Why>
+<Why>This fencing stops the first attempt before the broker can hand the job to a second worker, so two attempts of one job never run at the same time. With renewal, `retry_after` no longer limits how long a job may run: it only sets how long a crashed worker's job waits.</Why>
 
 Laravel's own timeout still applies, so a job that must run longer declares a longer `$timeout`. In a failure run the broker froze for 45 s during 20 s jobs on a 30 s lease, and every job still completed, on both engines.
 
@@ -338,7 +342,7 @@ Settings: `supervisor.poll_interval` (3 s), `supervisor.process_limit` (256). Th
 
 By default a supervisor reads the backlog every three seconds. With `event_driven` it also holds a read-only long poll on the broker, which answers as soon as jobs arrive, and the pool grows at once. With `fast_scale_up`, each step closes half the gap to the target. With both, a pool of 1 to 64 workers reached 64 workers 8.2 s after a burst of 30,000 jobs began; Horizon took 37.0 s in the same run.
 
-<Why>a backlog read every few seconds reacts a few seconds late, and then grows a few workers at a time. A long poll that takes no lease and moves no position sees the burst the moment it lands, without taking a job from anyone.</Why>
+<Why>A backlog read every few seconds reacts a few seconds late, and then grows a few workers at a time. A long poll that takes no lease and moves no position sees the burst the moment it lands, without taking a job from anyone.</Why>
 
 Settings: `supervisor.event_driven` (off), the pool's `fast_scale_up` (off).
 

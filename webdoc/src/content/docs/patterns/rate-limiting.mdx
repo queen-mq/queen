@@ -24,7 +24,7 @@ Five messages went at once, and the rest followed at about five a second, so the
 
 <Fig id="sms-gate" caption="The token bucket gate: 5, 5, then 2, in order. A refill a few milliseconds short lets 4 through, not 5." />
 
-<Why>the bucket lives in the broker, per customer, and survives restarts: no Redis next to it. Waiting messages stay in their queue, in order, and never need a queue of your own.</Why>
+<Why>The bucket lives in the broker, per customer, and survives restarts: no Redis next to it. Waiting messages stay in their queue, in order, and never need a queue of your own.</Why>
 
 One thing to know: the refused messages wait for their lease, so size the two together. The most a gate can let through is the smaller of `refillPerSec` and `capacity` divided by the lease in seconds, so keep `capacity` near `refillPerSec` times the lease.
 

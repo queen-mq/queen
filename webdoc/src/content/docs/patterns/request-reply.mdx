@@ -26,7 +26,7 @@ Ephemeral queues live in memory, outside the log. The caller makes a private inb
 
 The answer came back in time: `{room: 'deluxe', price: 129}`. With no pricing service running, the caller gave up after half a second and got `price: null`.
 
-<Why>an answer that comes too late is worth nothing, so it does not need a disk. In memory a round trip costs very little, and the service scales like any consumer group.</Why>
+<Why>An answer that comes too late is worth nothing, so it does not need a disk. In memory a round trip costs very little, and the service scales like any consumer group.</Why>
 
 One thing to know: a node that crashes loses the ephemeral messages it held. There are no transactions, dead letters or replays on these queues.
 

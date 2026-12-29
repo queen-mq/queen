@@ -138,6 +138,8 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Phase2/reads.rs
 # keeps a link's address on the records a walk reads, and ages a filtered group's backlog from its
 # oldest message, not from the link a catch-up wrote. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): consume/pop.rs, reads.rs and QueenQueue.php do not
+# change what this page compares.
 ---
 
 QueenMQ is an alternative to Horizon and its Redis queue. Both run ordinary Laravel jobs and both
@@ -146,7 +148,7 @@ side for a team that runs Horizon today. We are proud of where QueenMQ comes out
 plainly where it does not. [How QueenMQ runs Laravel jobs](/integrations/laravel/concepts/) defines the
 terms, and the [Laravel benchmark](/benchmarks/laravel/) has every run behind the numbers.
 
-<Why>choosing a queue stack is choosing what happens on the bad day: a Redis restart, a slow job, a deploy in the middle of a burst. This page puts the two side by side at each of those moments.</Why>
+<Why>Choosing a queue stack is choosing what happens on the bad day: a Redis restart, a slow job, a deploy in the middle of a burst. This page puts the two side by side at each of those moments.</Why>
 
 ## At a glance
 
@@ -437,6 +439,6 @@ They verify the at-least-once paths we tested. They do not verify exactly-once e
 all three systems a process can perform a side effect and die before its acknowledgement is durable,
 so jobs still need an idempotency key.
 
-The broker results near a million messages a second on the [benchmarks](/benchmarks/) page are
+The broker results of millions of messages a second on the [benchmarks](/benchmarks/) page are
 broker-native push and pop with Go loaders. They do not run Laravel jobs and do not belong in this
 comparison.

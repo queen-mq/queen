@@ -53,6 +53,9 @@ sourceOfTruth:
 # route/link.rs answers each frame's source stamp from resolve_window. The filtered groups table now
 # says that subscriptionFrom starts a group at that instant, that a seek moves it, and what a
 # message's createdAt is.
+# sourceOfTruth re-read 2026-12-29 (3.0): a reading queue and its sources live in one sub-cluster
+# (route/, facade/real/route.rs, planner/txn.rs). The page says so; limits, conditions and answers
+# are as before.
 ---
 
 A queue can read other queues. A consumer group can read only some of a queue. A transaction can forward the message it holds into another queue. In each case the message is written once, at its source; the queue that reads it holds a **link**, about 20 bytes, written in the same commit as the message itself.
@@ -63,7 +66,7 @@ Three rules are all there is to learn:
 2. The source keeps the messages; the queues that read it consume them.
 3. It is the same message, with the same `id` and `transactionId`, everywhere it shows.
 
-<Why>without this, a reader that wants a few kinds of message reads and acks all of them, and routing means a router process that copies every message and adds a commit per batch. A link costs the source's commit nothing but a few bytes, and it cannot be lost or doubled: it is in the same entry as the message.</Why>
+<Why>Without this, a reader that wants a few kinds of message reads and acks all of them, and routing means a router process that copies every message and adds a commit per batch. A link costs the source's commit nothing but a few bytes, and it cannot be lost or doubled: it is in the same entry as the message.</Why>
 
 ## The `where` language
 
@@ -109,7 +112,7 @@ A group's `where` is set on its first pop, like its start (`subscriptionMode`), 
 | The group listings | `GET /api/v1/consumer-groups` and the lag listings show the group under its queue, with `"filtered": true` and its `where` |
 | A pop by namespace or task | reads each queue once: a filtered group's messages are not handed out a second time |
 
-<Why>"only some of these" is the most common need, and here it is one line in the consumer, with no queue to create and nothing to ack that the consumer does not want.</Why>
+<Why>"Only some of these" is the most common need, and here it is one line in the consumer, with no queue to create and nothing to ack that the consumer does not want.</Why>
 
 ## Reading queues
 
@@ -140,7 +143,7 @@ await queen.queue('orders-it').config({
 
 A reading queue has its own leases, retries, dead-letter queue, priority, delays and consumer groups, and its own token can read it without reading its sources. It does not have keep settings: `retentionEnabled`, `retentionSeconds`, `completedRetentionSeconds`, `maxWaitTimeSeconds`, `dedupWindowSeconds`, `encryptionEnabled`, `maxSize` and the sink hold are refused on it (`reading_queue`), because the source decides how long a message is kept.
 
-<Why>a filtered group shares its queue's settings. A reading queue is for a reader that needs settings of its own, partitions of its own (`partitionBy`), several sources, or a token of its own.</Why>
+<Why>A filtered group shares its queue's settings. A reading queue is for a reader that needs settings of its own, partitions of its own (`partitionBy`), several sources, or a token of its own.</Why>
 
 | Case | Answer |
 | --- | --- |
@@ -148,6 +151,7 @@ A reading queue has its own leases, retries, dead-letter queue, priority, delays
 | An existing ordinary queue given `from` | it becomes the reading queue if no message was ever pushed to it (a consumer that popped it before it was configured created it); refused once it holds messages |
 | A reading queue that reads itself, at any depth | refused, `route_loop` |
 | A source that does not exist, or is a filtered group's | refused, `source_not_found` or `bad_source` |
+| A source that lives in another [sub-cluster](/architecture/sub-clusters/) | refused, `source_not_found`: a link is written in the commit of its message, so both queues need the same log |
 | More than 16 sources, or a 65th reader of one source | refused, `too_many_sources` or `too_many_readers` (`QUEEN_MAX_SOURCES_PER_QUEUE`, `QUEEN_MAX_READERS_PER_QUEUE`) |
 | A `where` change | applies from the next push; to rebuild, delete and create |
 | Deleting a source that reading queues read | refused, `has_readers` (409), unless `?force=true`: their links then read as gone |
@@ -185,7 +189,7 @@ An example: a queue of 100 partitions, read by three filtered groups that take 3
 
 Which partitions a reader can take is decided by its conditions on `queue` and `partition`. A `where` on the payload or the headers may take a message of any partition, so it leaves no partition unread, and a message it does not take waits for nobody: it counts as completed. A queue that nothing reads at all is unread in full, as its `pending` always said.
 
-<Why>a filtered group that counted the whole queue as its lag would look behind for ever, and an autoscaler reading its depth would start workers for messages it never gets. The partitions nothing reads are the gap worth seeing: a worker that was never started.</Why>
+<Why>A filtered group that counted the whole queue as its lag would look behind for ever, and an autoscaler reading its depth would start workers for messages it never gets. The partitions nothing reads are the gap worth seeing: a worker that was never started.</Why>
 
 ## `link`: forward a message without its payload
 
@@ -207,11 +211,11 @@ On the wire it is one more operation of `POST /api/v1/transaction`:
  "headers": {"review-reason": "amount"}}
 ```
 
-`from` names the message as a pop returned it, with the group it was popped with (`consumerGroup`, queue mode when absent: a scoped credential must be allowed to consume the source with it); a feed entry names it by `queue`, `partition`, `offset` and `transactionId` instead. The target gets the same message, the same id and transaction id, with the source's headers and then the link's own. A second link of the same message (the same `transactionId`) into the same partition is a no-op: the transaction commits and the link's result says `"duplicate": true`, so a forward is safe to retry and a message forwarded twice is held once. A link to a message that is gone rolls the transaction back (`source_gone`), and so does one whose transaction id is not the one at that offset (`source_mismatch`). A reading queue takes no link but its sources' (`reading_queue`).
+`from` names the message as a pop returned it, with the group it was popped with (`consumerGroup`, queue mode when absent: a scoped credential must be allowed to consume the source with it); a feed entry names it by `queue`, `partition`, `offset` and `transactionId` instead. The target gets the same message, the same id and transaction id, with the source's headers and then the link's own. A second link of the same message (the same `transactionId`) into the same partition is a no-op: the transaction commits and the link's result says `"duplicate": true`, so a forward is safe to retry and a message forwarded twice is held once. A link to a message that is gone rolls the transaction back (`source_gone`), and so does one whose transaction id is not the one at that offset (`source_mismatch`). A reading queue takes no link but its sources' (`reading_queue`). The source and the target must live in one [sub-cluster](/architecture/sub-clusters/): over two, a link is refused with `cross_step_unsupported`, and the step pushes the message instead.
 
 A queue that holds links this way is a holder of the source, which keeps its completed retention for as long as the holder keeps anything: set retention on a queue you forward into.
 
-<Why>relays and pipelines that hand a message to the next step re-send its whole payload at every hop. With `link`, a hop costs about 20 bytes, whatever the payload weighs.</Why>
+<Why>Relays and pipelines that hand a message to the next step re-send its whole payload at every hop. With `link`, a hop costs about 20 bytes, whatever the payload weighs.</Why>
 
 ## In streams and the feed
 
@@ -241,7 +245,8 @@ A `where` on the payload is evaluated once, by the leader, when the push is plan
 | Readers of one source (reading queues and filtered groups) | 64 | `QUEEN_MAX_READERS_PER_QUEUE` |
 | Sources of one reading queue | 16 | `QUEEN_MAX_SOURCES_PER_QUEUE` |
 | Readers of readers (a chain) | 8 deep | |
+| Sub-clusters a source and its readers can live in | 1 | none: a [namespace](/writing-applications/namespaces/) can't move away from the other half (`splits_a_route`) |
 
 Every reader costs an evaluation of its `where` on each push to its source, which is why the readers of one source are limited by default; raise it knowing that.
 
-All of this needs every node of the cluster on a broker that reads catalogue version 8; before that, a `where`, `from`, headers or `link` is refused with `cluster_version`.
+All of this needs every node on 2.9 or later. During an upgrade from an older release, a `where`, `from`, headers or `link` is refused with `cluster_version` until the last node is upgraded.

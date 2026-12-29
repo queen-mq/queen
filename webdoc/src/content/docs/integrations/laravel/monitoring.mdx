@@ -161,6 +161,9 @@ sourceOfTruth:
 # that submits effects; phase2/reads.rs keeps a link's address on the records a walk reads, and ages
 # a filtered group's backlog from its oldest message, not from the link a catch-up wrote. Nothing
 # this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): Admin.php, QueenQueue.php, auth.rs, proxy/src/routes.rs,
+# handlers/kv.rs, planner/kv.rs, reads.rs and phase2.rs: the metrics, tags and access levels are
+# as this page says.
 ---
 
 The [dashboard](/integrations/laravel/dashboard/) shows what the supervisors are doing. This page is about
@@ -169,7 +172,7 @@ recent jobs carry a tag you care about, which queue has a job that has waited to
 Prometheus endpoint an autoscaler can read. All of it needs PHP client 1.7.0 or later; reading the
 Jobs page with a read-only token needs 2.0.0.
 
-<Why>a queue that falls behind is quiet until someone complains. Metrics per job class, monitored tags and an alert on how long the oldest job has waited turn that into a page before the complaint.</Why>
+<Why>A queue that falls behind is quiet until someone complains. Metrics per job class, monitored tags and an alert on how long the oldest job has waited turn that into a page before the complaint.</Why>
 
 The workers record everything themselves, into the broker's [key/value store](/writing-applications/kv-locks-timers/). We
 put it there on purpose: the numbers then cover every worker of every host or pod, whichever engine

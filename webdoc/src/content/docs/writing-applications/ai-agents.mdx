@@ -9,11 +9,13 @@ sidebar:
 sourceOfTruth:
   - mcp/src/mcp.mjs
   - mcp/src/tools.mjs
+# sourceOfTruth re-read 2026-12-29 (3.0): mcp.mjs and tools.mjs offer the tools and prompts this
+# page lists.
 ---
 
 QueenMQ runs an MCP server for coding agents at `https://queenmq.com/mcp`. Connect your agent and it starts every session knowing the model and its traps. While it works, it asks the server for tested code in your language, checks what it wrote against the known traps, and looks up the errors it meets. There is no account, and nothing runs on your machine.
 
-<Why>an agent that learned messaging from Kafka posts writes Kafka habits: a fresh UUID as the message id, an ack without its lease, a consumer group that skips the history. The server hands it the rules of this broker before it writes the first line.</Why>
+<Why>An agent that learned messaging from Kafka posts writes Kafka habits: a fresh UUID as the message id, an ack without its lease, a consumer group that skips the history. The server hands it the rules of this broker before it writes the first line.</Why>
 
 ## Install
 
@@ -104,6 +106,6 @@ Any other agent that speaks MCP over Streamable HTTP connects to the same URL, w
 | `check(language)` | The checklist of known traps for code in that language, from the ones that lose messages to the ones that only cost speed. |
 | `explain_error(error)` | What an HTTP status, an error `code`, a transaction `reason` or a Kafka error means, and what to do. |
 | `kafka_client(client)` | Whether a Kafka client library works against QueenMQ, with the configuration it needs. |
-| `setup(feature, language)` | How to set up one feature (KV, timers, locks, streams, ephemeral queues, binary forms, Kafka, PostgreSQL, S3), with the calls in your SDK. |
+| `setup(feature, language)` | How to set up one feature (namespaces, KV, timers, locks, streams, ephemeral queues, binary forms, Kafka, PostgreSQL, S3), with the calls in your SDK. |
 
 And three prompts you run yourself: `design` turns a description of a flow into queues, partitions, readers and one transaction per step; `review` goes through the QueenMQ code in your current changes; `from-kafka` brings a Kafka application over.

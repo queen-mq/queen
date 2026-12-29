@@ -38,11 +38,14 @@ sourceOfTruth:
 # page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
 # mark (TENANT_VIEW_HEADER). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): each node copies only queues of its own sub-cluster
+# (s3_inproc.rs, placement.rs, lease.rs), and a queue's place moves with its namespace. The page
+# has a section on it.
 ---
 
 The broker can copy its queues into an S3 bucket, as JSONL or Parquet files in folders that DuckDB, Spark or ClickHouse read directly. The sink runs inside the broker, on every node of a cluster, and it is exactly once: each record lands in one file, and a crash or a retried upload rewrites the same bytes under the same name instead of adding a copy.
 
-<Why>a queue is a log, and its history is worth keeping for analytics, audits and replays. Disk on the brokers is expensive for that; a bucket is cheap, and the tools that read it are already there. The sink needs no consumer to run and no code to write.</Why>
+<Why>A queue is a log, and its history is worth keeping for analytics, audits and replays. Disk on the brokers is expensive for that; a bucket is cheap, and the tools that read it are already there. The sink needs no consumer to run and no code to write.</Why>
 
 ## Turn it on
 
@@ -61,7 +64,7 @@ docker run -d --name queen --network lake -p 6632:6632 \
   -e QUEEN_S3_SECRET_KEY=queen-secret-key \
   -e QUEEN_S3_START=earliest \
   -e QUEEN_S3_MAX_WINDOW_MS=10000 \
-  ghcr.io/queen-mq/queen:2.12.3
+  ghcr.io/queen-mq/queen:3.0.0
 ```
 
 The last two lines are for the demo: `earliest` copies the queue from its first record, and a file closes after ten seconds instead of five minutes. Push three messages:
@@ -140,6 +143,12 @@ queen/_queen/tenant=00000000-0000-0000-0000-000000000001/queue=orders/windows/00
 Against RustFS the settings are the ones of the first example, with its address: `QUEEN_S3_ENDPOINT=http://rustfs:9000` and `QUEEN_S3_PATH_STYLE=true`.
 
 RustFS also has S3 Tables, an Apache Iceberg catalog that it marks as a preview. The sink does not write to it: it writes plain Parquet files, and a file uploaded to a bucket does not become a table. Read the files where they are, with DuckDB or Spark and hive partitioning (the folders are the columns `tenant`, `queue`, `dt` and `hour`), or append them to an Iceberg table with an Iceberg client such as PyIceberg or Spark.
+
+## With sub-clusters
+
+A queue is written by a node of the [sub-cluster](/architecture/sub-clusters/) it lives in, so give every node of every sub-cluster the same `QUEEN_S3_*` settings. A sub-cluster without them copies nothing. The queues spread over the nodes inside each sub-cluster.
+
+The sink keeps a queue's place in the queue's own [namespace](/writing-applications/namespaces/). When the namespace moves, the place moves with it, and a node of the new sub-cluster writes the next window.
 
 ## Four things to know
 

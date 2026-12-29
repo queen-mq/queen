@@ -1,6 +1,6 @@
 ---
 title: "LMDB checkpoints of the memory state"
-description: "The memory state is saved to an LMDB file four times a second. No client waits for it: it decides how much log a restart replays. Every value carries a checksum."
+description: "The state is saved to an LMDB file four times a second. No client waits for it: it decides how much log a restart replays, and it holds the rows that don't fit in memory."
 type: concept
 tier: internals
 sidebar:
@@ -74,10 +74,15 @@ sourceOfTruth:
 # carries each voter's storage health on the raft state call (a field a 2.11 node ignores);
 # store/heed_store.rs counts a RAM keyspace's rows for the dead-letter ceiling. Nothing this page
 # states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): store/heed_store.rs: the file is also where the rows
+# that are not in memory live, a row's checksum is checked when it is read, and a slow checkpoint
+# puts off the next. The page says so.
 ---
 
-The state in memory is saved to an LMDB file, `store/data.mdb`, four times a second. This is a checkpoint, and no client waits for it: it only decides how much of the log a restart has to replay.
+The state is saved to an LMDB file, `store/data.mdb`, four times a second. This is a checkpoint, and no client waits for it: it decides how much of the log a restart has to replay. After a checkpoint that took long, the next one waits up to 2 seconds.
 
-Every value carries a checksum, and the node checks all of them at boot. Every 6 hours a background scan reads the whole store again, to find damage before a restart does.
+From 3.0 the file has a second job. It holds every row, and [memory](/architecture/memory-state/) holds the ones in use. A row leaves memory only when the file has it as it is, so nothing is lost when a node makes room.
+
+Every value carries a checksum, and the node checks it whenever a row is read from the file. Every 6 hours a background scan reads the whole store, to find damage before a client does.
 
 Traces have their own LMDB file, `traces/data.mdb`.

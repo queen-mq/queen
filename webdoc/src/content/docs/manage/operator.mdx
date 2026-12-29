@@ -54,6 +54,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
 # the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): queencluster_types.go, plan.go, resources.go, observe.go
+# and the controller run sub-clusters (`subCluster0`, `subClusters`). The page has a section on
+# it.
 ---
 
 The [manifest](/manage/kubernetes/) installs a cluster, and a rolling update takes a new version
@@ -65,7 +68,7 @@ API. The operator does them for you, from one object.
 It works with the broker as it is: it uses the same HTTP API you would, on port 6632, and keeps no
 state of its own outside the `QueenCluster`.
 
-<Why>the steps that keep a cluster healthy (one voter at a time, the leader last, a lost node removed before it comes back) are easy to get wrong at three in the morning. An operator does them the same way every time.</Why>
+<Why>The steps that keep a cluster healthy (one voter at a time, the leader last, a lost node removed before it comes back) are easy to get wrong at three in the morning. An operator does them the same way every time.</Why>
 
 ## Install
 
@@ -90,7 +93,7 @@ metadata:
   name: queen
   namespace: queen
 spec:
-  version: "2.12.3"
+  version: "3.0.0"
   replicas: 3
   secretName: queen
   storage:
@@ -103,12 +106,12 @@ kubectl -n queen get queencluster
 
 ```text
 NAME    VERSION   VOTERS    COMMITS   PHASE   AGE
-queen   2.12.3    [1,2,3]   true      Ready   40s
+queen   3.0.0     [1,2,3]   true      Ready   40s
 ```
 
 The pods and the Services have the names of the [manifest](/manage/kubernetes/)
 (`queen`, `queen-headless`), and the spec takes the settings you would edit there: `resources`,
-`podAntiAffinity`, `zoneSpread`, `proxy`, `kafka`, `env`. `COMMITS` is a write the operator sends
+`podAntiAffinity`, `zoneSpread`, `hostNetwork`, `proxy`, `kafka`, `env`. `COMMITS` is a write the operator sends
 once a minute: it is `true` while the cluster commits, which `/health` cannot tell you.
 
 A cluster you already run can be handed to the operator without moving its data: see
@@ -228,6 +231,45 @@ Blocked   the volume of pod 0 cannot grow: persistentvolumeclaims "data-queen-0"
 
 Volumes never shrink.
 
+## Add a sub-cluster
+
+One cluster has one leader. When that leader is busy, add a [sub-cluster](/manage/sub-clusters/), which has a leader and machines of its own:
+
+```yaml
+spec:
+  replicas: 3
+  subCluster0: true
+  subClusters:
+    - number: 1
+      replicas: 3
+      nodeSelector:
+        pool: queen-1
+```
+
+- **`subCluster0: true` turns the cluster you have into sub-cluster 0.** The pods restart one at a time, as in an upgrade, and the data stays where it is. There's no way back: once they run as sub-cluster 0, turning the field off changes nothing. A new cluster can have it from the start. Then the first sub-cluster you add restarts nothing.
+- **Each entry of `subClusters` is a StatefulSet**, `queen-sc1` here, with its own headless Service and disruption budget. `resources` and `nodeSelector` come from the cluster when you leave them out. The version, the storage, the Secret and `env` are always the cluster's.
+- **`number` is for life.** A number that was retired is never used again, and the operator says so when you list it.
+- **`replicas` is 1, 3 or 5.** It changes between 3 and 5 as in [Change the voters](#change-the-voters). A sub-cluster of one pod keeps one copy of its data, and can't grow later.
+
+Give each sub-cluster machines of its own with `nodeSelector`. The operator keeps two pods of one sub-cluster on different machines, but pods of two sub-clusters can share one, and then they share its CPU and its disk.
+
+The client Service sends to the pods of every sub-cluster, so clients keep their address. The operator runs each sub-cluster like the cluster itself: it restarts one pod at a time, the leader last, and replaces a pod you name, such as `queen-sc1-1`. Two sub-clusters restart at the same time, one pod in each. `status.subClusters` has the phase, the voters and the members of each one.
+
+To remove a sub-cluster, first move its namespaces out and [retire it](/manage/sub-clusters/#retire-a-sub-cluster). Then take it out of the list. The operator deletes its StatefulSet, its Service and its volume claims. If you take it out too early it keeps running, and the status says:
+
+```text
+sub-cluster 1 left the list but is not retired: move its namespaces out and retire it
+(POST /api/v1/cluster/sub-clusters/1/retire) first; it keeps running
+```
+
+In our test on k3s 1.31, a plain cluster became one of two sub-clusters, moved a namespace, changed its version twice, had a member of the catalog replaced, changed both sizes from 3 to 5 and back, and retired the second sub-cluster. The data was read and right after every step.
+
+<Why>A sub-cluster is a second cluster's worth of pods, volumes and membership changes, and the numbers and the retired ones have to stay right for years. The operator keeps that list, so adding capacity is four lines in one object.</Why>
+
+## Use the machine's network
+
+`hostNetwork: true` takes the pods, those of every sub-cluster included, off the pod network. That saves CPU at a high load: about 2 cores of the leader at 4 million messages a second, in our test with flannel. In exchange, every port of the pod is open on the machine's address, network policies mostly don't apply, and one machine takes one pod: a second one that wants the same ports stays Pending. The namespace's Pod Security level must allow it. A change restarts the pods one at a time.
+
 ## Take over a running cluster
 
 A cluster you already run, from the [manifest](/manage/kubernetes/) or a Helm chart, can be handed
@@ -297,7 +339,7 @@ every 50 ms), the takeover took 1 minute 41 seconds. 3,524 writes were acknowled
 was refused, and every one was there afterwards. Replacing a node of the same cluster afterwards
 took 30 seconds, and the 991 writes acknowledged meanwhile were all on the new node.
 
-<Why>a cluster that holds data should not have to be built again to get the operator. Taking it over in place is safe only if every restarted node finds its own data under its own id, so the operator compares before it acts, and leaves the Services alone until the pods carry its labels.</Why>
+<Why>A cluster that holds data should not have to be built again to get the operator. Taking it over in place is safe only if every restarted node finds its own data under its own id, so the operator compares before it acts, and leaves the Services alone until the pods carry its labels.</Why>
 
 ## What it leaves to you
 

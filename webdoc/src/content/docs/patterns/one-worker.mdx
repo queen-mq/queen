@@ -26,7 +26,7 @@ A lock with a lifetime: the worker that gets it builds the report, and the other
 
 Three workers started at once: one built the report and two skipped. There was one report.
 
-<Why>a lock expires without telling its holder. A worker paused past the lifetime keeps running, while another one takes the lock. The guard keeps the late worker's work out: its commit rolls back.</Why>
+<Why>A lock expires without telling its holder. A worker paused past the lifetime keeps running, while another one takes the lock. The guard keeps the late worker's work out: its commit rolls back.</Why>
 
 One thing to know: in JavaScript, Python, Go and Rust the lock renews itself in the background while the worker holds it. For long work in JavaScript, pass `lock.signal` to what the work waits on, so it stops when the lock is lost. For "at most three at a time", `queen.semaphore(name, 3)` works the same way.
 

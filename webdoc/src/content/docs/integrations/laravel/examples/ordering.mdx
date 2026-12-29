@@ -28,13 +28,15 @@ verifiedBy:
 # scenario holds it across a kill.
 # sourceOfTruth re-read 2026-11-16 (routing, e0654033f): QueenQueue carries message headers on push, later and release. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-09: Tracking uses the job UUID independently of the partition key used in the ordering example.
+# sourceOfTruth re-read 2026-12-29 (3.0): QueenQueue.php: a QueenPartitionable job names its
+# partition as before.
 ---
 
 A job that implements `QueenPartitionable` waits until the job before it of the same customer has
 ended, whichever worker takes it. Jobs of different customers still run at the same time. The
 program dispatches 5 jobs for each of 3 customers, runs them on 4 workers, and checks both.
 
-<Why>order per customer is the reason most teams look past Horizon. This example shows it holding on four workers, with the jobs of different customers never waiting for each other.</Why>
+<Why>Order per customer is the reason most teams look past Horizon. This example shows it holding on four workers, with the jobs of different customers never waiting for each other.</Why>
 
 Laravel's own `WithoutOverlapping` middleware also keeps two jobs with the same key from running
 at once, but it does so by releasing the second job back to the queue. The release costs the job

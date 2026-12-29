@@ -193,11 +193,13 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): the page describes the driver as it is with 3.0; a
+# section that stood on it twice is there once.
 ---
 
 QueenMQ can take over two jobs in a Horizon setup: holding the jobs, which Redis does today, and running the workers, which Horizon's master does. Your job classes stay ordinary Laravel jobs, and `queue:work` stays the worker.
 
-<Why>a job in Redis can be lost with the Redis process, and a Horizon master boots Laravel in every worker. With QueenMQ the backlog is on disk (in a cluster, on a majority of nodes) before `dispatch()` returns, an entity can have its own ordered lane, and forked workers share one booted framework. In our runs on one 16-vCPU server, 32 workers completed 2,753 jobs a second of 10 ms jobs against Horizon's 1,124, and 64 forked workers fit in 183 MiB against 1,892 ([benchmark](/benchmarks/laravel/)).</Why>
+<Why>A job in Redis can be lost with the Redis process, and a Horizon master boots Laravel in every worker. With QueenMQ the backlog is on disk (in a cluster, on a majority of nodes) before `dispatch()` returns, an entity can have its own ordered lane, and forked workers share one booted framework. In our runs on one 16-vCPU server, 32 workers completed 2,753 jobs a second of 10 ms jobs against Horizon's 1,124, and 64 forked workers fit in 183 MiB against 1,892 ([benchmark](/benchmarks/laravel/)).</Why>
 
 If you run Horizon today, [QueenMQ or Horizon](/integrations/laravel/queen-vs-horizon/) compares the two, and [migrate from Horizon](/integrations/laravel/migrate-from-horizon/) moves a running application step by step.
 
@@ -210,7 +212,7 @@ If you run Horizon today, [QueenMQ or Horizon](/integrations/laravel/queen-vs-ho
 
    ```bash
    docker run -d --name queen -p 6632:6632 \
-     -v queen-data:/var/lib/queen/raft ghcr.io/queen-mq/queen:2.12.3
+     -v queen-data:/var/lib/queen/raft ghcr.io/queen-mq/queen:3.0.0
    ```
 
 2. **Install the package and publish its configuration.** Package discovery registers the service
@@ -245,38 +247,6 @@ If you run Horizon today, [QueenMQ or Horizon](/integrations/laravel/queen-vs-ho
 
 </Steps>
 
-That is a working integration, with no supervisor. Keep your current systemd, Kubernetes or
-Supervisor definition if a fixed number of workers is all you need, and stop a worker with the
-signal you already use.
-
-`retry_after` in `config/queen.php`, 90 seconds by default, is the QueenMQ lease: how long a worker
-holds a job before the broker gives it to someone else. It must be longer than the worker's
-`--timeout` and than the slowest job, unless you turn on
-[lease renewal](/integrations/laravel/concepts/#lease-renewal-and-fencing). Laravel does not pass
-`queue:work --timeout` to the connection, so without lease renewal the driver checks only a job's
-own `$timeout` against the lease. A QueenMQ supervisor refuses a pool whose `timeout` is not shorter
-than `retry_after`; under any other process manager, keep `--timeout` below `retry_after`
-yourself.
-
-The consumer group is the name under which your workers share the work: two applications in one
-group split the jobs between them, and two groups on one queue each get every job, because the
-driver subscribes each new group to everything the queue holds. Give each application and
-environment its own queue names (or its own broker) and its own group.
-
-When the broker requires a credential, set `QUEEN_BEARER_TOKEN`: a broker JWT with the
-`read-write` role, or, through the broker's [embedded proxy](/manage/security/), an API key with
-the `produce`, `consume` and `read` scopes. The proxy classifies the deletion of a dead-letter
-entry as queue administration, so with failed-job sync on (the default) that key needs the `admin`
-scope too, or `queue:retry` and `queue:forget` fail before they touch Laravel's row. Behind the
-proxy the cluster's plan also caps the partitions per queue (8 on `free`, 64 on `dedicated-s`, see
-[tenants](/manage/tenants/)), so keep `QUEEN_PARTITIONS` within it, and remember that every entity
-a `QueenPartitionable` job names is a partition too.
-
-You need PHP 8.3 or later. The queue connection needs no extension unless you turn on
-`push_compression` or `framed_pop`, which need `zstd`; the supervisors need `pcntl` and
-`posix` on Unix. Every key of `config/queen.php`, its default and the 20 environment variables the
-file reads are in the [configuration reference](/integrations/laravel/configuration/).
-
 That is a working integration, with no supervisor: keep your systemd, Kubernetes or Supervisor definition if a fixed number of workers is all you need.
 
 Three settings to know from the first day:
@@ -285,7 +255,9 @@ Three settings to know from the first day:
 - **The consumer group** is the name under which your workers share the work. Two applications in one group split the jobs; two groups on one queue each get every job. Give each application and environment its own queues and its own group.
 - **`QUEEN_BEARER_TOKEN`**, when the broker asks for a credential: a JWT with the `read-write` role, or a [proxy](/manage/tenants/) API key with `produce`, `consume`, `read`, and `admin` for `queue:retry` and `queue:forget`.
 
-You need PHP 8.3 or later; the supervisors need `pcntl` and `posix`, and the binary forms need `zstd`. Every setting is in the [configuration reference](/integrations/laravel/configuration/).
+Behind the proxy, the tenant's plan also caps the partitions of a queue ([tenants](/manage/tenants/)). Keep `QUEEN_PARTITIONS` within it, and count one more for every entity a `QueenPartitionable` job names.
+
+You need PHP 8.3 or later. The queue connection needs no extension, unless you turn on `push_compression` or `framed_pop`, which need `zstd`. The supervisors need `pcntl` and `posix`, on Unix. Every key of `config/queen.php`, its default and the 20 environment variables the file reads are in the [configuration reference](/integrations/laravel/configuration/).
 
 ## Order jobs per entity
 
@@ -367,7 +339,7 @@ Balanced, plus the two settings that take the last round trips off the worker's 
 
 The price is a wider at-least-once window. The connector refuses `prefetch` above 1 and `pop_ahead` without `lease_renewal`, and `ack_async` needs `ack_batch` 1. A refused asynchronous ack is learned one job later, reported through Laravel's exception handler, and that job runs again after its lease. Details are in [prefetch, ack_async and pop_ahead](/integrations/laravel/concepts/#prefetch-ack_async-and-pop_ahead).
 
-<Why>a worker that waits for the broker after every job spends most of a short job's time waiting. Batching and sending ahead remove the waits; the lease renewer is what keeps a crash from holding the batch hostage.</Why>
+<Why>A worker that waits for the broker after every job spends most of a short job's time waiting. Batching and sending ahead remove the waits; the lease renewer is what keeps a crash from holding the batch hostage.</Why>
 
 ## What Laravel keeps
 

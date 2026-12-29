@@ -138,6 +138,8 @@ sourceOfTruth:
 # that submits effects; phase2/reads.rs keeps a link's address on the records a walk reads, and ages
 # a filtered group's backlog from its oldest message, not from the link a catch-up wrote. Nothing
 # this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): phase2.rs, reads.rs and handlers/kv.rs: depth reads and
+# the supervisor's KV documents answer as before. The page changes only in its form.
 ---
 
 This page puts the supervisor features together for the setup most teams end up with: Laravel
@@ -146,9 +148,9 @@ replica count that follows that backlog. Inside each pod a supervisor fills its 
 within seconds of a burst; across pods, KEDA or an autoscaler adds and removes pods over minutes.
 Every feature is optional and off by default, so start from the table and turn on what your
 workload needs. The switches in capitals are environment variables; `ack_async`, `pop_ahead`,
-
-<Why>pods scale over minutes and a burst lasts seconds. A supervisor inside each pod fills the gap at once, and the pod count follows the backlog over time; together they serve a burst without paying for idle pods at night.</Why>
 `supervisor.event_driven` and the pool keys go in `config/queen.php`.
+
+<Why>Pods scale over minutes and a burst lasts seconds. A supervisor inside each pod fills the gap at once, and the pod count follows the backlog over time; together they serve a burst without paying for idle pods at night.</Why>
 
 | Situation | Feature | Switch |
 | --- | --- | --- |

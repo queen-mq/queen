@@ -26,7 +26,7 @@ Each reader is a consumer group. A group gets every message of the queue and kee
 
 Billing and shipping each got the three orders. Analytics, started later, read all three from the start.
 
-<Why>the queue is a log: reading does not delete. So a new subscriber costs nothing to the publisher, and a group that falls behind slows down only itself.</Why>
+<Why>The queue is a log: reading does not delete. So a new subscriber costs nothing to the publisher, and a group that falls behind slows down only itself.</Why>
 
 One thing to know: a new group starts at the end of the queue unless it asks for `subscriptionMode('all')`, or a point in time with `subscriptionFrom`. Our check proved it: a group created without it found nothing.
 

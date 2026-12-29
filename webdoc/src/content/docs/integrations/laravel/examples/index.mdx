@@ -25,7 +25,7 @@ Four programs that show what the QueenMQ queue connection does inside a Laravel 
 an Artisan command that starts real `php artisan queue:work` workers, or `php artisan
 queen:supervise`, prints what they did, and ends with `PASS` or `FAIL`.
 
-<Why>a claim about ordering, leases or prefork is only as good as the program that shows it. Each example runs against a real broker and checks its own result.</Why>
+<Why>A claim about ordering, leases or prefork is only as good as the program that shows it. Each example runs against a real broker and checks its own result.</Why>
 
 <CardGrid>
   <LinkCard
@@ -56,7 +56,7 @@ You need Docker for the broker, PHP 8.3 or later with the `pcntl` and `posix` ex
 Composer.
 
 ```bash
-docker run -d --name queen -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+docker run -d --name queen -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 git clone https://github.com/queen-mq/queen
 cd queen/examples/apps/laravel
 composer install

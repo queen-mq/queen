@@ -26,7 +26,7 @@ In QueenMQ it is a consumer with no consumer group. Each message goes to one wor
 
 All twelve photos were resized once each, shared out between the three workers (6, 3 and 3 in one run).
 
-<Why>order still holds inside each user's photos, and a slow user holds up only its own partition. To go faster, add workers, up to the number of partitions that have work.</Why>
+<Why>Order still holds inside each user's photos, and a slow user holds up only its own partition. To go faster, add workers, up to the number of partitions that have work.</Why>
 
 One thing to know: with a single partition the workers would take turns, one at a time. Give the jobs a partition per user, per customer or per tenant.
 

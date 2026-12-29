@@ -76,9 +76,12 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): proxy/src/routes.rs
 # takes /api/v1/status/health out of the operator routes: an open read again; config.rs names that
 # mark (TENANT_VIEW_HEADER). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): KV, timers and locks have a namespace (planner/kv.rs,
+# planner/timers.rs, locks.rs), and an increment past the largest number does not apply. The page
+# says so. The rest of it was compared with the files above.
 ---
 
-The transaction above already used two of the three: `kv.put` stored the order's state, and `timer()` scheduled tomorrow's reminder, which arrives as a message.
+The [transaction](/writing-applications/transactions/) of the previous page already used two of the three: `kv.put` stored the order's state, and `timer()` scheduled tomorrow's reminder, which arrives as a message.
 
 <Why>KV is there so workers keep nothing between messages: the state of each order lives next to its events and changes in the same commit. Timers are there because "do this in 24 hours" is a message that should arrive later, in the order's own partition, not a cron job that scans a table. Scheduling the same timer key again moves it, so a reminder can be pushed back or cancelled.</Why>
 
@@ -86,7 +89,7 @@ The third is a lock. Some work no message triggers: a nightly report, a cleanup,
 
 <SdkCode id="lock" />
 
-<Why>a cron job running on three replicas runs three times. A lock makes it run once, and the guard makes sure a holder that froze and lost its lock cannot commit after another one took over. A semaphore (`queen.semaphore(name, n)`) allows `n` holders at once.</Why>
+<Why>A cron job running on three replicas runs three times. A lock makes it run once, and the guard makes sure a holder that froze and lost its lock cannot commit after another one took over. A semaphore (`queen.semaphore(name, n)`) allows `n` holders at once.</Why>
 
 <Fig id="lock-fence" caption="A lock expires without telling its holder; the guard keeps it out." />
 
@@ -96,7 +99,7 @@ KV holds the state a step changes, in the same log as the messages. Keep there a
 
 <SdkCode id="kv" />
 
-<Why>two workers can read the same cart and both write it. With `expect`, the second write finds the version moved and is refused, with the current value in the answer, so nobody overwrites what they never saw. A counter with `max` is a rate limit in one call.</Why>
+<Why>Two workers can read the same cart and both write it. With `expect`, the second write finds the version moved and is refused, with the current value in the answer, so nobody overwrites what they never saw. A counter with `max` is a rate limit in one call.</Why>
 
 | Operation | What it does |
 | --- | --- |
@@ -104,16 +107,18 @@ KV holds the state a step changes, in the same log as the messages. Keep there a
 | `getPrefix` | One page of keys under a prefix, with a cursor for the next page. Not inside a transaction. |
 | `put`, `putIfAbsent` | Write a value. `putIfAbsent` writes only when the key does not exist: of several callers, one wins. |
 | `delete` | Remove a key. |
-| `incr` | Add to a counter with no read first. With `max` (or `min`), an increment past the bound does not apply. |
+| `incr` | Add to a counter with no read first. With `max` (or `min`), an increment past the bound does not apply, and neither does one past the largest number JSON can hold (about 1.8e308). |
 | `check` | Assert a key's version and write nothing, to make a call depend on a key it does not change. |
 
 Every write names its lifetime: a TTL, or `forever`. Every write gives the key a new, higher version, and `expect` makes a write depend on it. A missed condition answers `applied: false` with the key's current value, so read `applied` on every write.
 
 A `put` or a `putIfAbsent` with a TTL also answers `expiresAt`, the time its lifetime ends. The lifetime starts when the leader takes the write, not when your client gets the answer: count what is left from `expiresAt`, not from now. A write the cluster committed only after its lifetime was over answers `applied: false` with `reason: "expired"`: nobody holds the key, so send it again.
 
-<Why>a write normally commits in milliseconds, and during a leader change it can take seconds. A claim with a 2 second TTL that commits 4 seconds late is already expired when it lands, and another caller takes the key at once. Answered `applied: true`, both would believe they hold it.</Why>
+<Why>A write normally commits in milliseconds, and during a leader change it can take seconds. A claim with a 2 second TTL that commits 4 seconds late is already expired when it lands, and another caller takes the key at once. Answered `applied: true`, both would believe they hold it.</Why>
 
-<Why>state written by messages tends to outlive the reason it was written. A lifetime on every key means nobody has to clean it up by hand. KV has no queries: keep the records you search in your own database, and in KV what a step needs to decide.</Why>
+<Why>State written by messages tends to outlive the reason it was written. A lifetime on every key means nobody has to clean it up by hand. KV has no queries: keep the records you search in your own database, and in KV what a step needs to decide.</Why>
+
+A KV namespace is the [namespace](/writing-applications/namespaces/) of the application that owns the keys. Give it the same name as the namespace of the queues whose steps write it, and the two stay on one leader when the cluster grows. One KV call can name several namespaces as long as they live in one sub-cluster (else `cross_namespace`).
 
 ## Timers
 
@@ -123,10 +128,11 @@ A timer is a message scheduled for later. It is named by its queue and its key, 
 - A fire is never early, and a little late: the leader checks every 50 ms, then the message waits for a consumer.
 - A cancel that answers `absent` may mean the timer already fired. A handler that compensates (a payment timeout) checks the entity's state before it acts.
 - For the same delay on every message of a queue, use the queue's `delayedProcessing` instead.
+- The payload is JSON, up to 1 MiB, and a timer can wait up to 90 days. Both are settings: see [Limits](/reference/limits/).
 - A schedule takes [headers](/writing-applications/headers/) (`headers`), and the message it fires carries them.
 - To see what is waiting, `GET /api/v1/timers/:queue` lists one queue's timers by key, and `GET /api/v1/timers` every queue's in one read: each queue's count and its first timers (`perQueue`, 100 by default). The console's **State** page shows it.
 
-<Why>a timer scheduled in the transaction of the step that wants it exists exactly when that step committed: no cron job, no table to scan, no reminder for an order that was never paid.</Why>
+<Why>A timer scheduled in the transaction of the step that wants it exists exactly when that step committed: no cron job, no table to scan, no reminder for an order that was never paid.</Why>
 
 ## Locks and semaphores
 
@@ -137,7 +143,9 @@ A lock is a lease: one holder at a time, for a lifetime the holder declares and 
 - **The token changes at every renew.** Use the token of the last answer; the SDK handles do.
 - **The JavaScript, Python, Go, Rust and C++ handles renew in the background**, every third of the lifetime, and tell you when the lock is lost. The PHP handle renews when its `keepAlive()` is called.
 
-<Why>no lock service can stop two processes from both believing they hold a lock for a moment. What QueenMQ stops is both of them doing the work.</Why>
+- **A lock has a namespace too.** `queen.lock(name, { namespace: 'billing' })` keeps its row beside the queues of `billing`. Without it the lock lives in the tenant's default namespace, and on a cluster with several sub-clusters a guarded transaction may have to cross two of them.
+
+<Why>No lock service can stop two processes from both believing they hold a lock for a moment. What QueenMQ stops is both of them doing the work.</Why>
 
 ## See also
 

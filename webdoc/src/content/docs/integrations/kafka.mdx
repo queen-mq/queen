@@ -53,11 +53,15 @@ sourceOfTruth:
 # names queen:2.12.2 in its docker run comment, as this page does. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
 # mark (TENANT_VIEW_HEADER). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): topics are placed in namespaces of their own (topics.rs,
+# admin.rs), every broker of every sub-cluster is in the metadata (meta.rs), and groups and
+# transactions are led by sub-cluster 0 (txn.rs). The page has a section on it; every command was
+# run on 3.0 with kcat and Kafka's own tools.
 ---
 
 Kafka producers, consumers and admin tools can use QueenMQ as they are: change `bootstrap.servers`, and nothing else. A topic is a QueenMQ queue and a Kafka consumer group is a QueenMQ consumer group, so Kafka clients and QueenMQ clients read and write the same data.
 
-<Why>moving away from Kafka should not mean rewriting every service on the same day. With the Kafka port, you move one service at a time, and the services not moved yet keep working on the same topics.</Why>
+<Why>Moving away from Kafka should not mean rewriting every service on the same day. With the Kafka port, you move one service at a time, and the services not moved yet keep working on the same topics.</Why>
 
 ## Turn it on
 
@@ -66,7 +70,7 @@ docker run -d --name queen -p 6632:6632 -p 127.0.0.1:9092:9092 \
   -v /var/lib/queen:/var/lib/queen/raft \
   -e QUEEN_KAFKA_EMBEDDED=true \
   -e QUEEN_KAFKA_ADVERTISED_ADDR=127.0.0.1:9092 \
-  ghcr.io/queen-mq/queen:2.12.3
+  ghcr.io/queen-mq/queen:3.0.0
 ```
 
 `QUEEN_KAFKA_ADVERTISED_ADDR` is the address Kafka clients come back to after their first request, so they must be able to reach it. It has no default: without it the node refuses to start. Send three keyed records with kcat, and read them back:
@@ -124,7 +128,7 @@ And a Kafka consumer reads what a QueenMQ client pushed: a record with no key, w
 | Partition count | What CreateTopics asked for, else 1,024. A topic never gets narrower |
 | Offset, committed offset | The partition's offset; the group's position on that partition |
 | `acks=1`, `acks=all` | One path: answered when the push is committed in the raft log |
-| Replication factor | The raft voters: every voter holds every partition |
+| Replication factor | The raft voters: every voter holds every partition (with sub-clusters, every voter of the topic's sub-cluster) |
 | Idempotent producer | QueenMQ's dedup: producer id, epoch and sequence are the transactionId |
 | Transaction | Kept in the leader's memory, committed with its offsets as one raft entry |
 | `retention.ms` | The queue's retention, set when the topic is created |
@@ -134,6 +138,10 @@ And a Kafka consumer reads what a QueenMQ client pushed: a record with no key, w
 
 On a cluster every node runs the Kafka port, and together they are one Kafka cluster. The raft leader leads every partition and coordinates every group; a client sent to another node is told to go to the leader. Give each node its own `QUEEN_KAFKA_ADVERTISED_ADDR`, and never put the nodes behind one load-balanced address: a client sent to the leader would land on another node, and loop. A load balancer is fine in `bootstrap.servers`, which a client uses once.
 
+## With sub-clusters
+
+A cluster with several [sub-clusters](/architecture/sub-clusters/) is still one Kafka cluster: clients see all of its brokers, and nothing changes in their configuration. New topics are spread over the sub-clusters by a hash of their name, and the leader of a topic's sub-cluster leads its partitions. So adding a sub-cluster adds capacity for Kafka clients too. [How topics are placed and moved](/reference/kafka/#namespaces-and-sub-clusters) is on the reference page.
+
 <Fig id="kafka-cluster" caption="One Kafka cluster: bootstrap once, then straight to the raft leader." />
 
 ## Five things to know
@@ -141,7 +149,7 @@ On a cluster every node runs the Kafka port, and together they are one Kafka clu
 - **Kafka consumers take no lease.** QueenMQ's retries and dead-letter queue do not apply to them: a Kafka consumer handles its own failures, as on Kafka. Kafka and QueenMQ consumers share a group's position, not its work, so hand a group from one kind to the other, and do not run both at once.
 - **Committed offsets never expire.** Kafka forgets an empty group after seven days; here a group keeps its position until you delete it.
 - **Transactions live in the leader's memory**, up to 8 MiB, 50,000 records and 1,000 partitions each. A leader change aborts the transactions that were open.
-- **The Kafka port has no TLS in 2.7**, and SASL passwords travel in clear: keep it on a private network.
+- **The Kafka port has no TLS**, and SASL passwords travel in clear: keep it on a private network.
 - **Advertise an address the client can reach, as it will try it.** On macOS, `localhost` is tried as `::1` first, so a port published on `127.0.0.1` only fails with `localhost`: use `127.0.0.1`.
 
 ## See also

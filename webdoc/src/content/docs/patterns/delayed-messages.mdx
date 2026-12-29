@@ -26,7 +26,7 @@ A timer is a message that waits. It is named by its queue and a key: scheduling 
 
 The first call answered `scheduled` and the second `rescheduled`; after the cancel, no reminder was left. A short timer of the same queue arrived as a message, with its payload as data.
 
-<Why>the key makes a reminder easy to move or cancel, and a retried schedule is harmless. Put the timer in the [transaction](/writing-applications/transactions/) of the step that creates it, and it exists exactly when the step committed.</Why>
+<Why>The key makes a reminder easy to move or cancel, and a retried schedule is harmless. Put the timer in the [transaction](/writing-applications/transactions/) of the step that creates it, and it exists exactly when the step committed.</Why>
 
 One thing to know: a cancel can arrive just after the timer fired. The consumer of the reminder should check the order's state before it sends anything.
 

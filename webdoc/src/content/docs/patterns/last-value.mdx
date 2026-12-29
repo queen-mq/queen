@@ -26,7 +26,7 @@ A consumer group with `.conflation()` gets only the newest message of each parti
 
 Three updates were pushed (12, 11 and 9 rooms). The screen got 9, and the older two were never delivered to it.
 
-<Why>for a value that changes, only the last one matters. Conflation lets a slow consumer catch up in one step instead of replaying every update. Other groups of the same queue still get every message.</Why>
+<Why>For a value that changes, only the last one matters. Conflation lets a slow consumer catch up in one step instead of replaying every update. Other groups of the same queue still get every message.</Why>
 
 One thing to know: use it only where an old message has no meaning of its own. For events that each count, such as payments, every message must be handled.
 

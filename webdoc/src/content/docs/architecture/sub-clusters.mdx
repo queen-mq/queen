@@ -1,0 +1,133 @@
+---
+title: "Sub-clusters: one cluster, several leaders"
+description: "A sub-cluster is a log of its own, with its own nodes and leader. A namespace lives in one of them, a transaction can cross two, and a move takes no downtime window."
+type: concept
+tier: internals
+sidebar:
+  label: "Sub-clusters"
+  order: 1.5
+digest: >-
+  From 3.0 a cluster can have several sub-clusters. Each one is its own raft log with 1, 3 or 5
+  nodes and its own leader, and adds write capacity. A namespace (queues, KV, locks, timers of one
+  application) lives in exactly one sub-cluster. Every node accepts every call and forwards it.
+  A transaction inside one sub-cluster is one log entry; across two it is a two-phase commit that
+  ends in both or in neither. `queenctl cluster move <namespace> --to <n>` moves a namespace while
+  clients work, with a short pause at the end, and can be undone for an hour.
+sourceOfTruth:
+  - server/src/namespaces.rs
+  - server/src/rsm/catalog/mod.rs
+  - server/src/rsm/facade/groups/nsroute.rs
+  - server/src/rsm/facade/groups/mover.rs
+  - server/src/rsm/facade/groups/cluster/take_back.rs
+  - server/src/rsm/planner/cross.rs
+  - server/src/rsm/planner/moving.rs
+---
+
+One raft log has one leader, and every write goes through it. That's what keeps order simple and makes a transaction one log entry. It's also the ceiling: one leader has the cores, the disk and the network of one machine.
+
+A **sub-cluster** is a second log inside the same cluster, with its own nodes and its own leader. When the first log is full, you add one and move some of the work there.
+
+<Fig id="sub-clusters" caption="Two sub-clusters. Each has its own nodes, its own leader and its own log." />
+
+<Why>More nodes in one log don't raise the ceiling. Every node of a log stores every message, so a fifth node adds a copy, not capacity. A second log adds a second leader with a disk of its own.</Why>
+
+## What a sub-cluster is
+
+- **1, 3 or 5 nodes and one raft log.** It holds the messages, KV keys, timers and consumer positions of the namespaces that live there. One node keeps one copy and is only for data you can lose.
+- **A number for life.** The first sub-cluster is 0. You choose the others, from 1 to 4094. A number that has been retired is never used again.
+- **Not visible to applications.** Clients see one cluster: the same API, the same tokens, the same dashboard, any node.
+
+A cluster you already run becomes sub-cluster 0 and keeps its data. With one sub-cluster everything works as it did before 3.0.
+
+## Where the data lives
+
+A [namespace](/writing-applications/namespaces/) lives in exactly one sub-cluster: all its queues, keys, locks and timers, with every message in them. So order, leases, retries and transactions inside a namespace work as they do on one log, because they are on one log.
+
+When a call arrives, the node looks up the queue's namespace and the sub-cluster it lives in:
+
+1. If it's the node's own sub-cluster, the node serves the call.
+2. If it's another one, the node forwards the call there and returns the response.
+3. If the namespace has just moved and the node doesn't know yet, the old place rejects the call without writing anything. The node reads the new place and sends the call again. The client sees one response.
+
+The response header `x-queen-sub-cluster` says which one served the call.
+
+<Why>Splitting by namespace, not by hash, keeps together what commits together. A hash over partitions would spread the load by itself, and would turn most transactions into transactions across machines.</Why>
+
+### The home of a tenant
+
+Every [tenant](/manage/tenants/) has a home sub-cluster, 0 unless you change it. The home holds the table of the tenant's namespaces, and everything that has no namespace of its own: queues created without one, and locks without one. A home can move too.
+
+### The catalog
+
+The nodes of sub-cluster 0 also run a second, small raft log: the catalog. It lists the nodes, the sub-clusters, the homes and the moves. Every other sub-cluster finds the cluster through it, so adding one needs no restart anywhere.
+
+No push, pop, ack or transaction goes through the catalog. If it stops, messages keep flowing. What waits is adding a sub-cluster, moving a namespace and retiring a sub-cluster.
+
+## A transaction across two sub-clusters
+
+A transaction whose queues, keys and timers all live in one sub-cluster is one log entry, however many namespaces it names. If they live in two, the broker runs a two-phase commit. The client sends the same call and gets one response.
+
+<Fig id="cross-sub-clusters" caption="Prepare in both, decide once, apply in both. Then the client gets its response." />
+
+1. **Prepare.** Each sub-cluster checks its part: the leases, the KV conditions, the duplicates. If the part can commit, it writes it to its log and holds the keys, partitions and consumer positions it touches.
+2. **Decide.** If every part said yes, the decision to commit is written once, in the log of one of them. If one said no, the decision is to drop it.
+3. **Apply.** Each sub-cluster applies its part or drops it, and lets go of what it held.
+
+The result is the same as on one log: all of it or none of it. If the node that runs the transaction dies in the middle, the sub-clusters settle it by themselves, 5 seconds after the call's own deadline (30 seconds, `QUEEN_STMT_TIMEOUT_MS`). They apply it if the decision was to commit, and drop it in every other case.
+
+What it costs:
+
+- **Time.** Three log writes one after the other instead of one.
+- **Waiting.** Until the transaction ends, other pushes and writes to the same partitions and keys wait. Pops don't.
+- **A yes from both.** If either sub-cluster has no leader, the transaction can't commit.
+
+What it can't carry, rejected with `cross_step_unsupported`:
+
+- a `link` operation;
+- a KV read of a key that the same transaction also writes;
+- a position on a partition that doesn't exist yet, or one that makes a group forget its place.
+
+Each part can be up to 1 MiB (`QUEEN_CROSS_STEP_PART_MAX_BYTES`). A sub-cluster with one node takes no part in these transactions unless you allow it (`QUEEN_SINGLE_NODE_CROSS_STEPS=1`), because losing its disk would undo half of one.
+
+<Why>The alternative is to reject the transaction, and then every service that grows needs an outbox and a job that repairs halves. Crossing is slower, and that's the reason to keep in one namespace what commits together all day.</Why>
+
+## How a move works
+
+A move takes one namespace from one sub-cluster to another while its clients keep working.
+
+<Fig id="namespace-move" caption="Copy, follow, pause, hand over. The old copy stays for an hour." />
+
+1. **Copy.** The target copies the namespace's messages, then its rows: queues, positions, leases, KV keys, timers, dead letters. Clients use the source all along.
+2. **Follow.** It copies what changed meanwhile, again and again, until little is left.
+3. **Pause.** The source stops taking calls for the namespace. The last changes are copied and the two sides are compared. Calls that arrive now wait, or get a 503 and the client sends them again.
+4. **Hand over.** The source writes to its log that the namespace is no longer its own. From that write on, only the target serves it.
+5. **Keep.** The source keeps its copy for an hour (`QUEEN_MOVE_KEEP_S`), so you can undo the move. Then it deletes it.
+
+Offsets, message ids, leases, retry counts and the place of every group come along, so a worker that holds a message during the move acks it as usual.
+
+Until step 4, any problem calls the move off, and the namespace stays where it was: the copy differs, the pause gets longer than 10 seconds (`QUEEN_MOVE_FREEZE_MAX_MS`), a node dies. After step 4 it only goes forward. There is no moment with two owners or with none, because the hand-over is one entry in one log.
+
+## What a failure stops
+
+| What fails | What keeps working | What doesn't |
+| --- | --- | --- |
+| One node of a sub-cluster | Everything. If it was the leader, calls to that sub-cluster wait a few seconds for a new one. | |
+| The majority of sub-cluster 1 | Every namespace in the other sub-clusters. | Its own namespaces: calls return 503 until the majority is back. Lists leave its part out and say `"incomplete": true`. |
+| The majority of sub-cluster 0 | Namespaces in other sub-clusters, through nodes that already serve the tenant. | Its own namespaces. Moves and new sub-clusters. A node that restarts now, or hasn't served the tenant for 10 minutes, can't look up where its namespaces live, and returns 503. |
+| A whole sub-cluster, for good | The others. | Its namespaces, until you restore its backup. If a namespace moved there less than an hour ago, [take it back](/manage/sub-clusters/#when-a-sub-cluster-is-lost) from the old copy. |
+
+A sub-cluster is a separate failure domain: it can lose its majority and the rest doesn't notice. It isn't a separate copy. Copies are the nodes inside a sub-cluster, and a [standby cluster](/manage/standby/).
+
+## Limits
+
+- One namespace can't be split over two sub-clusters. Its load has to fit behind one leader.
+- A sub-cluster runs one move at a time, and a move takes one namespace.
+- The cluster suggests moves. It never starts one by itself.
+- Queues in the default namespace move only together with the tenant's home.
+- Ephemeral queues move with their namespace, but the messages they hold in memory at that moment are lost.
+
+## See also
+
+- [Scale out with sub-clusters](/manage/sub-clusters/): when to add one, and every command.
+- [Namespaces](/writing-applications/namespaces/): what belongs together, and how to name it.
+- [Raft in QueenMQ](/architecture/raft/): what one log does.

@@ -85,6 +85,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-18 (urls string): QueenServiceProvider::clientConfig splits a comma-separated
 # `urls`, as QueenConnector does, so queen:consume and the Queen facade accept 'urls' => env('QUEEN_URLS'). Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-09: The progress lifecycle uses Laravel queue events for tracked jobs; the Artisan message handler has its own acknowledgment path.
+# sourceOfTruth re-read 2026-12-29 (3.0): HighLevelConsumer.php, QueueBuilder.php, Queen.php and
+# HttpClient.php: a direct push throws when a message is refused, and requests can go to the node
+# of a namespace's sub-cluster. What a consume loop does is as this page says.
 ---
 
 `php artisan queen:consume` reads a QueenMQ queue and passes each message to a class of yours. Use it
@@ -96,7 +99,7 @@ The command connects with the settings of `config/queen.php`, as the queue conne
 page describes PHP client 2.3.0 and later; [before 2.3.0](#before-php-client-230) lists
 what differs in earlier releases.
 
-<Why>other services speak to QueenMQ in plain messages, not Laravel jobs. A handler class per queue lets a Laravel application read them with the same broker and settings, without wrapping them in jobs.</Why>
+<Why>Other services speak to QueenMQ in plain messages, not Laravel jobs. A handler class per queue lets a Laravel application read them with the same broker and settings, without wrapping them in jobs.</Why>
 
 ## Try it
 

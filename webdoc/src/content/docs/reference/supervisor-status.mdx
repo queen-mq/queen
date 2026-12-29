@@ -150,6 +150,8 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-09: Per-job progress uses its own KV keys and leaves the consumer supervisor heartbeat contract intact.
 # sourceOfTruth re-read 2026-12-10 (C++ client 2.12.2): queen_client.hpp moved only its version
 # macros (2.12.2: minor 12, patch 2); nothing on this page changes
+# sourceOfTruth re-read 2026-12-29 (3.0): queue_views.rs and the SDKs' supervision files write and
+# read the document this page describes; its examples have neutral names now.
 ---
 
 The broker dashboard discovers published supervisor status in the `queen-supervisor` KV namespace.
@@ -222,12 +224,12 @@ historical worker counts or per-instance throughput.
 ```text
 namespace: queen-supervisor
 
-pmsintool/<instance_id>/head
-pmsintool/<instance_id>/chunk/0000
-pmsintool/<instance_id>/chunk/0001
+billing-app/<instance_id>/head
+billing-app/<instance_id>/chunk/0000
+billing-app/<instance_id>/chunk/0001
 
-pmsintool-staging/<instance_id>/head
-pmsintool-staging/<instance_id>/chunk/0000
+billing-app-staging/<instance_id>/head
+billing-app-staging/<instance_id>/chunk/0000
 
 coordination/v1/<scope>/<instance_id>
 ```
@@ -241,10 +243,10 @@ coordination/v1/<scope>/<instance_id>
 | Slot | `<group>/<instance_id>`. Each publisher writes only its own slot. Different engines may share a group, but must not reuse an instance ID. |
 
 The full identity is the acting tenant/cluster, namespace, group and instance ID. Give applications
-and environments that share a store distinct groups, such as `pmsintool-production` and
-`pmsintool-staging`. Replicas of the same deployment share the group. Groups with the same queue or
-pool names remain separate. Scan `pmsintool/`, including the slash, to avoid matching
-`pmsintool-staging/`; verify the decoded address belongs to that exact group as well.
+and environments that share a store distinct groups, such as `billing-app-production` and
+`billing-app-staging`. Replicas of the same deployment share the group. Groups with the same queue or
+pool names remain separate. Scan `billing-app/`, including the slash, to avoid matching
+`billing-app-staging/`; verify the decoded address belongs to that exact group as well.
 
 Grouping organizes observations. It does not isolate queue data or define a consumer group.
 Replica coordination uses the reserved `coordination/v1/` protocol: its scope depends on broker
@@ -350,7 +352,7 @@ process are counted once within the same group.
 New PHP and Rust publications reject invalid group names before writing. This is a best-effort
 publication failure: it is logged without stopping local supervision. Rename an old nonconforming
 `remote_status.key` on the publishers and any Laravel dashboard readers when upgrading. Existing
-canonical names, including `pmsintool`, need no migration.
+names that follow the syntax need no migration.
 
 The namespace holds a latest status copy, not worker logs, durable history or remote commands.
 Pause, continue and terminate remain host-local operations.

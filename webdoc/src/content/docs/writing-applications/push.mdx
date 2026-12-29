@@ -122,27 +122,30 @@ verifiedBy:
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written; facade/real/phase2.rs starts a reading queue's catch-up
 # with no instant, and gains a test hook that submits effects. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): every SDK sends a buffer's refused messages again and
+# reports the ones it drops, and a direct push throws in JavaScript, Python and PHP. The page says
+# so. planner/, dedup.rs and maintenance.rs do what it says.
 ---
 
-In Kafka you choose a number of partitions and hash keys onto them, so a slow customer holds up every customer that shares its partition. Here a partition is one entity: a customer, an order, a conversation. The push that names it creates it, order holds inside it, and one queue has held ten million.
+In Kafka you choose a number of partitions and hash keys onto them, so a slow customer holds up every customer that shares its partition. Here a partition is one entity: a customer, an order, a conversation. The push that names it creates it, order holds inside it, and [one queue has held ten million](/benchmarks/partitions/).
 
 The `transactionId` makes a retry safe: the same id within the dedup window (an hour by default) is not written twice.
 
 <SdkCode id="push" />
 
-<Why>order matters per entity (an order's events must be handled in sequence), not across the whole queue. One partition per entity keeps that order without one slow entity holding up the others. A push with no partition goes to a partition called `Default`.</Why>
+<Why>Order matters per entity (an order's events must be handled in sequence), not across the whole queue. One partition per entity keeps that order without one slow entity holding up the others. A push with no partition goes to a partition called `Default`.</Why>
 
 In the JavaScript client one push can carry messages for many partitions: give an item its own `partition` beside its `data` (`{ partition: 'hotel-1', data: { ... } }`). An item without one takes the builder's `.partition()`, or `Default`. Only an item with `data` or `payload` is read this way; a bare object is its own payload, `partition` field and all.
 
 ## Every message gets its own answer
 
-One push can carry up to 10,000 messages (more is refused 400 `too_many_items`), and the broker answers each one: `queued` (stored, with its offset), `duplicate` (that `transactionId` is already there, nothing was written) or `error` (refused, nothing written). The JavaScript client throws when any message is refused, unless you handle it yourself, and never throws for a duplicate. The other clients never throw for a refused message: they return each message's status, and their code below reads it.
+One push can carry up to 10,000 messages (more is refused 400 `too_many_items`), and the broker answers each one: `queued` (stored, with its offset), `duplicate` (that `transactionId` is already there, nothing was written) or `error` (refused, nothing written). JavaScript, Python and PHP throw when any message is refused, unless you handle it yourself. Go, Rust and C++ return each message's status, and their code below reads it. No client throws for a duplicate.
 
 <Fig id="push-verdicts" caption="One push, one answer per message." />
 
 <SdkCode id="push-callbacks" />
 
-<Why>a duplicate is usually good news: it means an earlier attempt already got through. A refusal is not. Telling them apart per message lets one bad item in a batch of a hundred be retried alone, and lets a producer that retried after a timeout know that its first attempt worked.</Why>
+<Why>A duplicate is usually good news: it means an earlier attempt already got through. A refusal is not. Telling them apart per message lets one bad item in a batch of a hundred be retried alone, and lets a producer that retried after a timeout know that its first attempt worked.</Why>
 
 ## Buffering, for many small messages
 
@@ -152,15 +155,21 @@ Each push is one HTTP request. A producer that pushes thousands of small message
 
 A buffer is sent when it holds `messageCount` messages or when `timeMillis` has passed, whichever comes first. If the producer gets far ahead of the network (four times `messageCount` waiting), a buffered push waits instead of letting memory grow.
 
-In the JavaScript client a buffer holds a whole queue: each message keeps its partition, and one batch carries every partition, each in its own order. The whole client holds at most `bufferMaxMessages` (100,000) before a buffered push waits, however many queues it buffers for, and a buffered push gives the event loop a turn now and then, so a `while (true)` producer cannot keep the batches from being sent. A message the broker refuses inside a batch is sent again, up to five times, then dropped and reported to `onBufferError` (else on the console).
+In the JavaScript client a buffer holds a whole queue: each message keeps its partition, and one batch carries every partition, each in its own order. The whole client holds at most `bufferMaxMessages` (100,000) before a buffered push waits, however many queues it buffers for, and a buffered push gives the event loop a turn now and then, so a `while (true)` producer cannot keep the batches from being sent.
+
+In every client, a message the broker refuses inside a batch goes back into the buffer and is sent again. After five refusals the client drops it, counts it in `droppedMessages` and reports it to `onBufferError`, or on the console if you set none.
 
 <Fig id="push-buffer" caption="Client buffering: many small pushes, a few requests." />
 
-<Why>one request per message spends most of its time on the round trip, not on the message. Batching gets far more messages through the same connection. The price: a message is stored only when its batch is sent, so a process that crashes loses what was still in its buffer. Call `flushAllBuffers()` before you exit, and do not buffer messages you cannot afford to lose.</Why>
+<Why>One request per message spends most of its time on the round trip, not on the message. Batching gets far more messages through the same connection. The price: a message is stored only when its batch is sent, so a process that crashes loses what was still in its buffer. Call `flushAllBuffers()` before you exit, and do not buffer messages you cannot afford to lose.</Why>
 
 ## When several messages must land together
 
-A push of several messages is not all-or-nothing: each message gets its own answer, so some can be stored while others are refused. When messages must be stored together or not at all (an order and its payment request, say), push them in a transaction (see [Advanced transactional usage](/writing-applications/transactions/)).
+A push of several messages is not all-or-nothing: each message gets its own answer, so some can be stored while others are refused. The same goes for a 503: some may be stored already. Send the push again with the same `transactionId`s, and those return `duplicate`. When messages must be stored together or not at all (an order and its payment request, say), push them in a [transaction](/writing-applications/transactions/).
+
+## Headers
+
+Every push item takes `"headers": {"name": "value"}`, strings only, stored in clear beside the payload; a framed push marks the frame with flag 8 and carries the block after the transaction id. See [Headers](/writing-applications/headers/) for the rules and the limits.
 
 ## Binary push, compression and framed pop
 
@@ -189,16 +198,13 @@ Compression needs zstd in the client:
 
 Some requests stay JSON by themselves: a push with a `traceId`, a pop of a conflating group, and a pop of an encrypted queue. Acks, KV, timers and locks do not change.
 
-<Why>at a high message rate, the broker spends CPU turning JSON into stored records and back, and the network carries every message uncompressed. These options move that work into the clients, where many processes share it, and send the batches compressed. When neither the broker's CPU nor the network is the limit, leave them off: JSON is easier to read when you debug.</Why>
+<Why>At a high message rate, the broker spends CPU turning JSON into stored records and back, and the network carries every message uncompressed. These options move that work into the clients, where many processes share it, and send the batches compressed. When neither the broker's CPU nor the network is the limit, leave them off: JSON is easier to read when you debug.</Why>
 
-One trap: `binaryPush` and `pushCompression` need broker 2.3.0 or later on every node. An older broker answers 400, and the client does not fall back to JSON, so turn them on after the last node is upgraded. `framedPop` is safe with any broker: an older one ignores it and answers JSON.
+One trap: a broker older than 2.3.0 answers `binaryPush` and `pushCompression` with 400, and the client does not fall back to JSON. `framedPop` is safe with any broker: an older one ignores it and answers JSON.
 
 ## See also
 
 - [Queues](/writing-applications/queues/): the dedup window and the other options a push meets.
 - [Transactions](/writing-applications/transactions/): pushes that commit with an ack and state.
+- [Namespaces](/writing-applications/namespaces/): which namespace a queue created by a push belongs to.
 - [Limits](/reference/limits/): message sizes and how many messages one push takes.
-
-## Headers
-
-Every push item takes `"headers": {"name": "value"}`, strings only, stored in clear beside the payload; a framed push marks the frame with flag 8 and carries the block after the transaction id. See [Headers](/writing-applications/headers/) for the rules and the limits.

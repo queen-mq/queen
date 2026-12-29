@@ -28,6 +28,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
 # waits, it does not die): batcher_scheduler.rs keeps a transaction that rolls back after its first
 # push from sending the planning run back to one-by-one planning. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): batcher_scheduler.rs plans per sub-cluster and knows the
+# steps that cross two. The page says 2.9.0 brought this scheduler, and where the ceiling lies
+# now. Its numbers are of the versions it names.
 ---
 
 A [transaction](/writing-applications/transactions/) is the step QueenMQ is built around: take a message, do the work, then ack it and
@@ -170,7 +173,7 @@ Below about 250,000 msg/s QueenMQ commits faster; above it, Pulsar carries more 
 
 ### The footprint scheduler against 2.8.1
 
-The next release replaces the lanes and the control step with one scheduler: commands that share no
+2.9.0 replaced the lanes and the control step with one scheduler: commands that share no
 partition, queue setting, KV key or timer plan at the same time on eight threads, a transaction
 that acks and writes KV included, and the log entry is the one a single thread would have planned
 ([the write path](/architecture/write-path/)). We measured it against 2.8.1 on 2026-11-12: both
@@ -196,8 +199,14 @@ carries 3% more with acks and pushes, 11% more with a KV write, and 51% more at 
 under overload. Runs: `benchmark-queen/2026-11-12-ab-scheduler/` in the repository.
 
 Bigger transactions still raise the ceiling in messages, because much of the work is paid once per
-transaction. Tenants spread over several raft groups each get a planner of their own, which we have
-not measured.
+transaction.
+
+Since 3.0 the ceiling belongs to a [sub-cluster](/architecture/sub-clusters/), not to the cluster:
+each one has a leader and a planner of its own, so namespaces in different sub-clusters don't share
+it. We've measured that with [pushes and pops](/benchmarks/sub-clusters/), not with transactions. A
+transaction over two sub-clusters needs three log writes one after the other, and commits in 58 to
+64 ms at the median where the same one inside a sub-cluster takes 17 to 18
+([the runs](/benchmarks/sub-clusters/#a-transaction-across-two-sub-clusters)).
 
 ## Partition count
 
@@ -220,6 +229,6 @@ passed. Both runs are in the archive.
 
 Kafka, Redpanda and Pulsar against 2.3.0 or the footprint scheduler: the comparison tables are
 September's, with QueenMQ at 2.0.0-beta.2; the scheduler was measured against 2.8.1 only. Kafka and Redpanda were not run with more workers, or with 100 messages per
-transaction above 9,000 msg/s. No run used transactions through QueenMQ's Kafka facade, and the QueenMQ transactions
-carried acks and pushes only, with no KV writes or timers. Each point offered load for 70 seconds,
+transaction above 9,000 msg/s. No run used transactions through QueenMQ's Kafka facade, and outside the scheduler's
+runs the QueenMQ transactions carried acks and pushes only, with no KV writes or timers. Each point offered load for 70 seconds,
 a 10-second ramp included.

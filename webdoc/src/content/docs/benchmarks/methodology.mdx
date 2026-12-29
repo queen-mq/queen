@@ -83,16 +83,21 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
 # waits, it does not die): raft/log_store.rs sizes its cache by the memory (QUEEN_RAFT_LOG_CACHE_MB)
 # and exits 75 on a refused write. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): log_store.rs, maintenance.rs and qlog/set.rs work once
+# per raft group; the settings, defaults and measures of this page hold. The page lists the runs
+# of December 2026 and their archives.
 ---
 
 Every number in this section comes from a folder of logs, and most can be produced again with one
 command. This page is how: the machines, the load generators and what they count, the settings
 each system ran with, and the scripts.
 
-## Three sets of machines
+## Four sets of machines
 
-The section has three generations of runs, and no page compares a number across two of them.
+The section has four generations of runs, and no page compares a number across two of them.
 
+- **Google Cloud, 2026-12-20 to 28.** Pre-release builds of 3.0 on 3 to 60 brokers. The page on
+  [sub-clusters](/benchmarks/sub-clusters/#how-we-ran-it) has their machines, load and settings.
 - **GCP, 2026-10-14 to 16.** QueenMQ 2.4 against Kafka 4.3.1, Pulsar 4.2.4 and Redpanda 26.2.3:
   [the comparison](/benchmarks/queen-vs-kafka/) and [partition count](/benchmarks/partitions/).
 - **DigitalOcean, 2026-10-12 and 13.** Pre-release builds of 2.3.0: the transactions against 2.2.0
@@ -304,6 +309,8 @@ txn/deploy.sh && txn/grid.sh && report/report.py --txn runs/txn/*/*
 
 | Folder under `benchmark-queen/` | What it holds |
 |---|---|
+| `2026-12-28-sub-clusters/` | the 3.0 runs on 3 to 60 brokers: the result of every sub-cluster, the load of every minute, the settings, and the crossing transactions |
+| `2026-12-28-jepsen-30/` | Jepsen on the code of 3.0: 1,006 tests and 36 repeats, each with its arguments, verdict and results |
 | `2026-10-15-bytes-per-msg/` | QueenMQ 2.4 on the GCP nodes: the 3,000,000 msg/s and 1 KB matrices (`runs/gcp/fm3-*`, `f1k-*`), the ceiling (`fxc-*`), the A/B against 2.3.0, the scripts that made the VMs, and the measurement of what each message writes |
 | `2026-10-12-three-node-new-forms/` | QueenMQ's harness for the GCP runs and QueenMQ 2.4's points of 2026-10-16 (`runs/a24-*`); the 2.3.0 runs: `README.md`, `NIGHT.md`, the DigitalOcean matrix rows (`runs/grid-final.jsonl`), 2.2.0 on the same machines, the transactions, and the probes that found each stall |
 | `2026-09-30-stage03-3node/` | QueenMQ's harness for 2026-09-30 and 10-01 and every QueenMQ run on these pages: the 2.0.0-beta.2 matrix (`runs/mb2c-*`) and the soaks (`runs/soak1` to `soak5`), with the `goload` source |

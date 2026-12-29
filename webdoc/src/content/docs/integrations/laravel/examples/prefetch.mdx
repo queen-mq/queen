@@ -39,13 +39,14 @@ verifiedBy:
 # Nothing this page states changes.
 # sourceOfTruth re-read 2026-11-16 (routing, e0654033f): QueenQueue carries message headers on push, later and release. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-09: Progress is recorded when the worker processes a job; the prefetch lease and batch settings still apply.
+# sourceOfTruth re-read 2026-12-29 (3.0): QueenQueue.php: prefetch fills and settles as before.
 ---
 
 With `prefetch` 1 a worker makes one pop for every job. With `prefetch` `'auto'` it starts at one
 job per pop, doubles the batch after every two full pops, and stops at about 250 ms of work or 16
 jobs. A job that alone takes longer than 250 ms keeps the batch at one job.
 
-<Why>prefetch trades round trips for work held per worker. Seeing how a batch fills tells you when it pays off and when it holds work another worker could run.</Why>
+<Why>Prefetch trades round trips for work held per worker. Seeing how a batch fills tells you when it pays off and when it holds work another worker could run.</Why>
 
 ## Run it
 

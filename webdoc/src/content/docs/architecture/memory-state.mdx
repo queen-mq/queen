@@ -1,6 +1,6 @@
 ---
 title: "The memory state of a QueenMQ node"
-description: "Each node keeps queues, partitions, positions, KV, timers and recent dedup records in memory. Messages stay on disk, so memory grows with partitions and keys, not with retained messages."
+description: "Each node serves queues, partitions, positions, KV and timers from memory, and keeps the rows it doesn't need right now on disk. Messages are always on disk, however many a queue keeps."
 type: concept
 tier: internals
 sidebar:
@@ -94,13 +94,21 @@ sourceOfTruth:
 # 70/80 levels.
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
 # max_parked_pops. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): the store keeps every row in LMDB and only those in use
+# in memory (QUEEN_STORE_CACHE, on by default). The page is rewritten around that.
 ---
 
-Each node keeps its whole state in memory: queues, partitions, consumer positions, KV, timers, request ids, and the dedup records of recent pushes. It is loaded once, at boot.
+Each node serves its state from memory: queues, partitions, consumer positions, KV, timers, request ids, and the dedup records of recent pushes.
 
-Messages are not in memory. They stay in the queue log files and are read from there. So memory grows with the number of partitions and keys, and with the pushes of the dedup window, not with how many messages a queue keeps.
+Messages are not in memory. They stay in the queue log files and are read from there. How many messages a queue keeps doesn't change what a node needs.
 
-Dead letters are the exception: each one keeps a copy of its message, in memory on every node. All of them together hold at most `QUEEN_DLQ_MAX_BYTES_TOTAL` (512 MiB), and past it a new dead letter is filed without its body ([limits](/reference/limits/#dead-letters)).
+The part of the state that grows with your data is a cache: partitions, consumer positions, KV keys, timers and stream state. A node keeps the rows in use in memory, up to 30% of its memory limit (`QUEEN_STORE_CACHE_MB`), and reads the others from the LMDB file when somebody asks for them. The cache shrinks when the node gets close to its limit. If the rows on disk are more than half of the cache, the node doesn't load them at boot, so it starts quickly with many millions of partitions.
+
+The rest is always in memory: queues and groups, request ids, the dedup records, and the dead letters.
+
+<Why>Until 3.0 every row had to fit in memory, on every node. A partition used once a month cost as much as one in use, and the number of partitions was limited by the size of the machine.</Why>
+
+Dead letters are the one place where messages are in memory: each one keeps a copy of its message, on every node. All of them together hold at most `QUEEN_DLQ_MAX_BYTES_TOTAL` (512 MiB), and past it a new dead letter is filed without its body ([limits](/reference/limits/#dead-letters)).
 
 Rows deleted and written again leave the allocator's pages half used, which is why a node uses less memory right after a restart. Every 10 minutes each node copies its tables' rows into fresh allocations and frees the old ones, as a restart would, without one (`QUEEN_STORE_REPACK_EVERY_S`, [configuration](/reference/configuration/)).
 

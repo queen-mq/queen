@@ -18,10 +18,10 @@ This book is written by the authors of QueenMQ. In it, we have tried to explain 
 | 3. [Real applications](/patterns/) | The common messaging patterns, one each, with a real case: work queue, publish/subscribe, request and reply, ordering and batching, workflows, windowed aggregation, rate limiting, last value, delayed messages, retries and dead letters, one worker at a time. |
 | 4. [Integrations](/integrations/) | Kafka clients through the built-in Kafka port, an S3 bucket kept up to date by the sink, PostgreSQL tables read and written by the source and the sink, and the [worker supervisor](/integrations/laravel/supervisors/) that runs Laravel workers. |
 | 5. [Manage clusters](/manage/) | The settings that matter most, a cluster with Docker and inside Kubernetes, the configuration for different needs, upgrades and monitoring, and what to do when something breaks. |
-| 6. [Architecture](/architecture/) | How the broker works inside: one leader per tenant, the path of a write from the request to the disk, Raft, the memory state, the consumption engine, LMDB, and the files on disk down to their bytes. |
+| 6. [Architecture](/architecture/) | How the broker works inside: the leader and its followers, the path of a write from the request to the disk, Raft, the memory state, the consumption engine, LMDB, and the files on disk down to their bytes. |
 
 ## The book and this site
 
-These docs follow the book, chapter by chapter, with the same drawings. The book shows its code in JavaScript; the site shows the same code in all six SDK languages. Every piece of code in both comes from programs that run it against QueenMQ and check the result.
+These docs follow the book, chapter by chapter, with the same drawings. [Sub-clusters](/architecture/sub-clusters/), new in 3.0, are explained on this site only for now. The book shows its code in JavaScript; the site shows the same code in all six SDK languages. Every piece of code in both comes from programs that run it against QueenMQ and check the result.
 
-<Why>a book is for reading in order, and a site is for looking things up. Built from the same text and the same tested programs, the two say the same thing.</Why>
+<Why>A book is for reading in order, and a site is for looking things up. Built from the same text and the same tested programs, the two say the same thing.</Why>

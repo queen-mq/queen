@@ -110,17 +110,20 @@ digest: >-
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written; facade/real/phase2.rs starts a reading queue's catch-up
 # with no instant, and gains a test hook that submits effects. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): groups.rs, facade/real.rs and phase2.rs route a call by
+# its namespace: the page names namespaces and what a step over two of them costs. Push, pop,
+# transactions, timers, retention and encryption are as it says.
 ---
 
 QueenMQ's design is easy to grasp once you see the four ideas it's built on: partitions, leases, transactions, and a plain HTTP interface.
 
 ## Partitions
 
-Partitions are the core of QueenMQ. A partition is an ordered FIFO sub-queue inside a queue, created on the fly, and a queue is a named collection of those sub-queues. The first push to a partition creates it automatically, so there's no partition count to choose up front and no capacity math to revisit later. Give each entity its own partition (a customer, an order, a conversation), and a single queue can easily hold millions of them. We've benchmarked ten million partitions in one queue.
+Partitions are the core of QueenMQ. A partition is an ordered FIFO sub-queue inside a queue, created on the fly, and a queue is a named collection of those sub-queues. The first push to a partition creates it automatically, so there's no partition count to choose up front and no capacity math to revisit later. Give each entity its own partition (a customer, an order, a conversation), and a single queue can easily hold millions of them. We've measured ten million partitions in one queue on three nodes, and a billion on sixty ([how](/benchmarks/sub-clusters/)).
 
 <Fig id="kafka-vs-queen" caption="Hashed partitions force many keys to share one queue; QueenMQ gives every entity its own." />
 
-Unlike Kafka, a QueenMQ partition isn't a physical object with dedicated threads or file handles. It's just a name, a few bytes of metadata in memory, and a cursor per consumer group. Its messages live in the shared log files of its queue.
+Unlike Kafka, a QueenMQ partition isn't a physical object with dedicated threads or file handles. It's a name, a small row and a cursor per consumer group, kept in memory while they're in use. Its messages live in the shared log files of its queue.
 
 <Why>Ordering usually matters per entity, not across an entire queue. When Kafka hashes keys onto a fixed set of partitions, one slow key stalls every other key that lands on the same partition: the exact head-of-line blocking from [the Smartchat story](/introduction/why/). With one partition per entity, a slow conversation only delays itself.</Why>
 
@@ -149,6 +152,16 @@ QueenMQ exposes a plain HTTP and JSON API on a single port for everything: pushi
 <Fig id="thin-clients" caption="Thin clients; the coordination logic lives in the broker." />
 
 <Why>Any language with an HTTP client can talk to QueenMQ right away, and requests on the wire are easy to inspect and debug.</Why>
+
+## How it grows
+
+A cluster starts as three nodes with one log and one leader. When the leader's machine is full, you add three more nodes, with a log and a leader of their own. That's a [sub-cluster](/architecture/sub-clusters/).
+
+What decides where data lives is the [namespace](/writing-applications/namespaces/): the queues, keys, locks and timers of one application. A namespace lives in one sub-cluster, and you move it with a command while its clients keep working. Clients can talk to any node.
+
+<Fig id="sub-clusters" caption="Two sub-clusters. Each has its own nodes, its own leader and its own log." />
+
+<Why>What commits together all day stays on one log, so the usual transaction is still one write. One that touches two sub-clusters commits whole too, with three writes one after the other.</Why>
 
 ## Wrap up
 

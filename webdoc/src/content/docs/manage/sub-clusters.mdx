@@ -1,0 +1,364 @@
+---
+title: "Scale out with sub-clusters"
+description: "Add a second leader to a running cluster, move a namespace to it while clients work, undo the move if you change your mind, and retire what you no longer need."
+type: how-to
+tier: operate
+sidebar:
+  label: "Sub-clusters"
+  order: 2.5
+sourceOfTruth:
+  - deploy/compose/sub-clusters/compose.yaml
+  - deploy/operator/internal/controller/subclusters.go
+  - deploy/prometheus/queen-sub-clusters.rules.yml
+  - server/src/rsm/catalog/advice.rs
+  - server/src/rsm/facade/groups/mover.rs
+  - server/src/rsm/facade/groups/cluster/take_back.rs
+  - server/src/rsm/moving.rs
+verifiedBy:
+  - deploy/compose/sub-clusters/compose.yaml
+---
+
+A [sub-cluster](/architecture/sub-clusters/) is one log with one leader. When that leader is busy, you add a second sub-cluster and move some [namespaces](/writing-applications/namespaces/) to it. Clients keep working all along, and nothing in the application changes.
+
+## When to add one
+
+Add a sub-cluster when both are true:
+
+- **The leader is the limit.** The busiest node uses most of its cores for long stretches, and a bigger machine doesn't exist or costs too much. The cluster tells you: after ten minutes above 85% it writes a piece of [advice](#let-the-cluster-advise).
+- **The load comes from more than one namespace.** One namespace can't be split over two sub-clusters.
+
+It doesn't help when a single partition is slow (a group works a partition with one worker at a time), or when the disk is what waits. A faster disk is cheaper than three more machines.
+
+<Why>Each sub-cluster adds machines to run, a backup to take and transactions that may have to cross. One sub-cluster on good hardware goes a long way, so grow the machine first.</Why>
+
+## Try it on your laptop
+
+The repository has a [Compose file](https://github.com/queen-mq/queen/tree/master/deploy/compose/sub-clusters) with two sub-clusters of three nodes. Start the first one:
+
+```bash
+cd deploy/compose/sub-clusters
+echo "QUEEN_RAFT_TOKEN=$(openssl rand -hex 32)" > .env
+docker compose up -d --wait
+```
+
+`queenctl` is in the image. This function runs it in one of the nodes:
+
+```bash
+queenctl() { docker compose exec sc0-1 queenctl "$@"; }
+```
+
+Make a queue in each of two namespaces, and push a few messages:
+
+```bash
+queenctl queue configure bills --namespace billing
+queenctl queue configure scans --namespace tracking
+queenctl push scans --partition parcel-9 --data '{"scan":1}'
+queenctl push scans --partition parcel-9 --data '{"scan":2}'
+queenctl push scans --partition parcel-9 --data '{"scan":3}'
+```
+
+Now start the second sub-cluster. The first one keeps running, and none of its nodes restarts:
+
+```bash
+docker compose --profile sc1 up -d --wait
+queenctl cluster status
+```
+
+```text
+Catalog: version=8  leader=node-1  majority=true
+Totals:  nodes=6/6 up  sub-clusters=2  namespaces=2  moves-running=0  advice-waiting=0
+
+ID  STATE   LEADER      NODES  NAMESPACES  QUEUES  PUSH/S  POP/S  BUSIEST CPU        HOT
+0   active  node-1      3      2           2       0/s     0/s    0/10 (node-1)      -
+1   active  sc1-node-2  3      0           0       0/s     0/s    0/10 (sc1-node-3)  -
+```
+
+Move `tracking` there:
+
+```bash
+queenctl cluster move tracking --to 1 --wait
+```
+
+```text
+move m-01a2c1a67b0a700185290a3570d35faf: registered
+move m-01a2c1a67b0a700185290a3570d35faf: keeping
+move m-01a2c1a67b0a700185290a3570d35faf: keeping (paused 220ms)
+```
+
+Push a fourth scan to the same node as before, then ask who serves the queue:
+
+```bash
+queenctl push scans --partition parcel-9 --data '{"scan":4}'
+curl -sD- -o /dev/null localhost:7001/api/v1/resources/queues/scans |
+  grep x-queen-sub-cluster
+```
+
+```text
+queued=1 duplicate=0 failed=0
+x-queen-sub-cluster: 1
+```
+
+A consumer now gets scans 1, 2, 3 and 4, in order. The last thing to try is a transaction that writes a key in `billing` and pushes to `tracking`, each in its own sub-cluster:
+
+```bash
+curl -s localhost:7001/api/v1/transaction \
+  -H 'content-type: application/json' -d '{
+  "operations": [{"type": "push", "items": [
+    {"queue": "scans", "partition": "parcel-9",
+     "transactionId": "scan-5", "payload": {"scan": 5}}]}],
+  "kv": [{"op": "put", "ns": "billing", "key": "parcel-9",
+          "value": {"state": "delivered"}, "forever": true}]
+}'
+```
+
+The response has `"success": true` and `"groups": 2`: two logs, one result. Send it again, and it rolls back in both, because `scan-5` is a duplicate.
+
+## 1. Make your cluster sub-cluster 0
+
+Every node must run 3.0 first ([Upgrades](/manage/upgrades-monitoring/)). Then give each node two more settings:
+
+```bash
+QUEEN_SUB_CLUSTER=0
+QUEEN_CATALOG_PEERS="$PEERS"     # the same list as QUEEN_RAFT_PEERS
+```
+
+Restart one node at a time, and wait until it's healthy before you take the next one. The data stays where it is. When the last node is back, the cluster has a catalog and `queenctl cluster status` shows one sub-cluster.
+
+{/* This needs raft/before_catalog.rs (2026-12-29) in the release: without it the nodes that have restarted answer 503 until the last one is back. */}
+
+With the [operator](/manage/operator/), set `subCluster0: true` in the `spec`. It restarts the pods one at a time for you.
+
+Three things to know:
+
+- **There's no way back.** Once the catalog exists, the cluster stays one made of sub-clusters. With a single one it works as before.
+- **A new cluster can start this way.** Set the two settings on the first start, and adding a sub-cluster later restarts nothing.
+- **Not with `QUEEN_RAFT_GROUPS` above 1.** That older setting keeps several logs on the same nodes. Such a cluster would go on with the first log only, and the tenants of the others would look empty. There is no conversion for it.
+
+## 2. Add a sub-cluster
+
+<Tabs syncKey="deploy">
+<TabItem label="Machines">
+
+Start 3 new nodes (or 5) on machines of their own. They have their own peer list, numbered from 1 again, and the catalog list of sub-cluster 0. For its node 1:
+
+```bash
+TOKEN=...              # the same secret as on the other nodes
+CATALOG="1=10.0.0.11:7400/10.0.0.11:6632"
+CATALOG="$CATALOG,2=10.0.0.12:7400/10.0.0.12:6632"
+CATALOG="$CATALOG,3=10.0.0.13:7400/10.0.0.13:6632"
+PEERS="1=10.0.1.11:7400/10.0.1.11:6632"
+PEERS="$PEERS,2=10.0.1.12:7400/10.0.1.12:6632"
+PEERS="$PEERS,3=10.0.1.13:7400/10.0.1.13:6632"
+
+docker run -d --name queen --hostname queen-sc1-1 \
+  --restart unless-stopped --stop-timeout 60 \
+  -p 10.0.1.11:6632:6632 -p 10.0.1.11:7400:7400 \
+  -v /var/lib/queen:/var/lib/queen/raft \
+  -e QUEEN_RAFT_REPLICATOR=openraft \
+  -e QUEEN_SUB_CLUSTER=1 \
+  -e QUEEN_RAFT_NODE_ID=1 \
+  -e QUEEN_RAFT_PEERS="$PEERS" \
+  -e QUEEN_CATALOG_PEERS="$CATALOG" \
+  -e QUEEN_RAFT_TOKEN="$TOKEN" \
+  ghcr.io/queen-mq/queen:3.0.0
+```
+
+Give the new nodes every other setting the old ones have, `QUEEN_ENCRYPTION_KEY` above all. Every node must reach every other node, in all sub-clusters, on both ports.
+
+</TabItem>
+<TabItem label="Operator">
+
+Add it to the list in the cluster's object:
+
+```yaml
+spec:
+  subCluster0: true
+  subClusters:
+    - number: 1
+      replicas: 3
+```
+
+The operator starts a StatefulSet `queen-sc1` with its own headless Service and disruption budget. The client Service sends to the pods of every sub-cluster. `resources` and `nodeSelector` can differ from those of the cluster. `kubectl describe queencluster queen` shows the state of each sub-cluster.
+
+</TabItem>
+</Tabs>
+
+The nodes report to the catalog, and the sub-cluster shows up in `queenctl cluster status` a few seconds after its leader is elected. It's empty until you move something there. New clients can use its nodes right away: every node takes every call.
+
+## 3. Move a namespace
+
+### Before the move
+
+- **Look for transactions.** A transaction that touches two namespaces has to cross once they live apart. It stays correct and gets slower. Move together, one after the other, the namespaces that work together all day.
+- **Bind KV namespaces and locks that have another name.** If the service `shop` keeps its state in the KV namespace `carts` and takes the lock `nightly`, tell the cluster before the move:
+
+  ```bash
+  queenctl namespace aliases shop --kv carts --locks nightly
+  ```
+
+  From then on they belong to `shop` and move with it. A name can be bound once and doesn't change after that.
+- **Name the queues that have no namespace.** Queues created by a push have one already ([the rules](/writing-applications/namespaces/#how-a-queue-gets-its-namespace)): the queue `jobs` moves with `queenctl cluster move jobs --to 1`. A queue configured without a namespace needs one first: `queenctl queue configure letters --namespace mail`. Its messages stay. A namespace with capital letters can't move, so give its queues a lowercase one in the same way.
+- **Keep reading queues with their source.** A [reading queue](/writing-applications/routing/) and the queue it reads must be in the same namespace, or the move ends in `splits_a_route`.
+- **Stop the feed streams that read it.** {/* FAULT 12, 2026-12-29: remove this point when a feed position survives a move (real/phase2/feed.rs). */}A [feed stream](/writing-applications/streams/#streams-from-the-tenant-feed) saves its place as a position in one log, and in the new log that number is another place. It would skip messages without an error. After the move, start it with a `reset`, and with `since` set to the time you stopped it.
+
+### Move it
+
+```bash
+queenctl cluster move tracking --to 1 --wait
+```
+
+Without `--wait` the command returns at once with the move's id. `queenctl cluster moves` lists the moves, and `queenctl cluster move-status <id>` shows how far one is: the step, the bytes copied, the length of the pause.
+
+While the namespace is copied, clients read and write as usual. In the pause at the end, calls wait or get a 503, which the clients send again by themselves. On a laptop, with small namespaces, the pause took 8 to 308 ms. It's never longer than 10 seconds: past that the move is called off, and the namespace stays where it was.
+
+To leave behind the messages that every consumer group has already acked, add `--skip-consumed`. There's less to copy, and a new group can't replay them any more.
+
+One sub-cluster runs one move at a time. A second one is rejected with `move_running`.
+
+### Undo it
+
+The source keeps its copy for an hour. Until then you can go back, with everything that was written since:
+
+```bash
+queenctl cluster move-undo m-01a2c1a67b0a700185290a3570d35faf
+```
+
+An undo is a move in the other direction, with its own short pause. To stop a move that hasn't finished, use `queenctl cluster move-cancel <id>`.
+
+### Place a new namespace
+
+A namespace that doesn't exist yet can start in the right place. Do this before its first queue:
+
+```bash
+queenctl namespace place audit 1 --wait     # or: auto
+```
+
+`auto` takes the sub-cluster whose busiest node has the most free CPU.
+
+## Tenants and their homes
+
+If you run [several tenants](/manage/tenants/), each one has a home sub-cluster, 0 by default. The home holds the tenant's list of namespaces and everything that was never moved by itself. To move a whole tenant, move its home:
+
+```bash
+queenctl cluster homes
+queenctl cluster move-home --tenant 7c9e6679-7425-40de-944b-e07fc1f90ae7 --to 1 --wait
+```
+
+Namespaces you placed one by one stay where you placed them.
+
+`queenctl cluster default-home 1` makes sub-cluster 1 the home of tenants that come later. **Do this only while every tenant that has data also has a home of its own.** A tenant gets one when its home moves for the first time. A tenant without one follows the default: its pushes are refused with `queue_not_configured` and its pops come back empty, until you set the default back. Its data isn't touched.
+
+## Let the cluster advise
+
+When a node has used more than 85% of its cores for ten minutes, the cluster writes down what it would do: move a certain namespace, or use bigger machines when a move wouldn't help. It never parts two namespaces that share a transaction more than once a second, and it never starts a move by itself.
+
+```bash
+queenctl cluster advice
+queenctl cluster advice-start <id>      # or: advice-dismiss <id>
+```
+
+<Why>A move that starts on its own, on the worst day, adds load to the machine that's already full. So the cluster does the counting, and a person picks the moment.</Why>
+
+## Watch it
+
+`queenctl cluster status` and the Cluster page of the dashboard show every sub-cluster, namespace and move. For Prometheus:
+
+| Metric | What it tells you |
+| --- | --- |
+| `queen_cluster_sub_clusters{state}`, `queen_cluster_nodes{sub_cluster}` | The cluster as the catalog sees it. |
+| `queen_moves_running` | Moves in progress. |
+| `queen_namespaces_not_active{group,state}` | Namespaces that are arriving, frozen or moved. `frozen` for more than a few seconds is wrong. |
+| `queen_cross_steps_total{outcome}` | Transactions over two sub-clusters, committed and aborted. |
+| `queen_cross_step_pairs_total{namespaces}` | Which namespaces they join. A pair that grows belongs in one sub-cluster. |
+| `queen_cross_steps_waiting` | Transactions that are still open after 5 seconds. |
+| `queen_cluster_reports_total{outcome}` | `failed` that grows: this node doesn't reach the catalog. |
+
+Four alert rules are ready to load in [`queen-sub-clusters.rules.yml`](https://github.com/queen-mq/queen/blob/master/deploy/prometheus/queen-sub-clusters.rules.yml).
+
+## Retire a sub-cluster
+
+1. Move its namespaces and homes to other sub-clusters.
+2. Wait until no move keeps a copy there any more, an hour after the last one.
+3. Retire it:
+
+   ```bash
+   queenctl cluster retire 1
+   ```
+
+4. Switch its machines off. With the operator, take it out of `subClusters`: the operator removes the StatefulSet, then its volume claims.
+
+The number is never used again. If anything still lives there, the command says what, and changes nothing. Sub-cluster 0 can't be retired: its nodes run the catalog.
+
+## When a sub-cluster loses its majority
+
+Two of its three nodes are down. We stopped two nodes of sub-cluster 1 on a cluster of two sub-clusters, and this is what clients saw:
+
+- **Its namespaces stop.** A push, a pop or a transaction for a queue that lives there returns 503 `timeout` after 30 seconds, with `Retry-After: 1`.
+- **All the others keep working.** Queues of sub-cluster 0 answered as usual, through every node.
+- **A push that names queues of both returns 503, although its messages for the healthy sub-cluster are stored.** Give every message a `transactionId`: when the client sends the push again, the stored ones come back as `duplicate`.
+- **Its nodes ask for no traffic.** `/health` returns 503 on the nodes of that sub-cluster and 200 on the others, so a load balancer stops sending calls to them. The dashboard's health score drops to 0 and names the sub-cluster.
+
+Bring the nodes back, as in any cluster ([Recovery](/manage/recovery/)). Its namespaces served again two seconds after the nodes were up. The rest of the cluster doesn't need anything.
+
+Sub-cluster 0 does more than the others: [What a failure stops](/architecture/sub-clusters/#what-a-failure-stops) says what stops with it.
+
+## When a sub-cluster is lost
+
+If the machines are gone for good, restore the sub-cluster from its [backup](/manage/backups/#a-cluster-with-sub-clusters).
+
+There's a shorter way for a namespace that moved there less than an hour ago, because the source still has its copy:
+
+```bash
+queenctl cluster move-take-back m-01a2c1920cd67000a238c3b2a2b8a5b4 --accept-loss --wait
+```
+
+**Everything written after the move is lost.** So the cluster makes sure first. It refuses while a node of the lost sub-cluster still answers (`target_answers`: use `move-undo` then), and for 30 seconds after the last one was heard (`target_reported`). Switch the machines off before you send it. A node that comes back later serves nothing of that namespace.
+
+## Backups, upgrades, standby
+
+- **Backups:** take one of every sub-cluster. See [Backups](/manage/backups/#a-cluster-with-sub-clusters).
+- **Upgrades:** one node at a time in each sub-cluster, as always. Two sub-clusters can be upgraded at the same time, and the operator does it that way.
+- **Standby:** a standby cluster has the same sub-clusters with the same numbers. See [Standby cluster](/manage/standby/#a-source-with-sub-clusters).
+
+## Settings
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `QUEEN_SUB_CLUSTER` | unset | This node's sub-cluster, for life. Unset: a cluster with one log. |
+| `QUEEN_CATALOG_PEERS` | empty | The nodes of sub-cluster 0, as `id=raft address/HTTP address`. The same list on every node of the cluster. |
+| `QUEEN_NODE_NAME` | `node-1`, `sc1-node-1` | The node's name in the status, the dashboard and the metrics. |
+| `QUEEN_ZONE` | unset | The node's zone, shown beside its name. |
+| `QUEEN_MOVE_KEEP_S` | 3600 | How long the source keeps its copy after a move. |
+| `QUEEN_MOVE_FREEZE_MAX_MS` | 10000 | The longest pause. Past it the move is called off. |
+| `QUEEN_CROSS_STEP_PART_MAX_BYTES` | 1 MiB | The largest part of a transaction in one sub-cluster, when it crosses two. |
+| `QUEEN_SINGLE_NODE_CROSS_STEPS` | false | Lets a sub-cluster of one node take part in such transactions. |
+| `QUEEN_ADVICE_HOT_PCT`, `QUEEN_ADVICE_HOT_MINUTES` | 85, 10 | When a node counts as hot. |
+
+[Configuration](/reference/configuration/#sub-clusters) has the rest.
+
+## Errors
+
+| Code | Cause, and what to do |
+| --- | --- |
+| `move_running` (409) | The sub-cluster is busy with a move, or keeps the copy of one. The message names the move. Wait for it, or undo it. |
+| `kept_copy` (move called off) | The namespace left this sub-cluster less than an hour ago and its old copy is still there. To go back, use `move-undo`. |
+| `namespace_conflict` | A queue, or an alias, already belongs to another namespace. |
+| `not_empty`, `is_home` (409) | The sub-cluster can't be retired yet. The message lists what still lives there. |
+| `splits_a_route` (move called off) | A reading queue and its source are in different namespaces. Put them in one. |
+| `cross_vote_busy` | Another transaction held a key or a partition that this one needs. Send it again. |
+| `single_node_cross_step` | A transaction needs a sub-cluster that has one node. |
+| `no_catalog` (404) | The cluster isn't one of sub-clusters yet. See [step 1](#1-make-your-cluster-sub-cluster-0). |
+
+## Limits
+
+- A move takes one namespace, and a sub-cluster does one move at a time.
+- A sub-cluster of one node keeps one copy of its data, and can't grow to three later.
+- Only the operator of the cluster can use these routes. Through the [proxy](/manage/tenants/), tenants can't see sub-clusters.
+- While sub-cluster 0 has no majority, a node that restarts, or that hasn't served a tenant for 10 minutes, can't look up where the tenant's namespaces live. It returns 503 until the majority is back. The other nodes are not affected.
+- The way back to 2.12 closes when every node runs 3.0, unless you hold it open, and no namespace can move while you do. See [The way back](/manage/upgrades-monitoring/#the-way-back).
+
+## See also
+
+- [Sub-clusters](/architecture/sub-clusters/): how the log, the catalog, a crossing transaction and a move work.
+- [Namespaces](/writing-applications/namespaces/): what belongs to one, and how queues get theirs.
+- [HTTP API](/reference/http/): the routes behind `queenctl cluster` and `queenctl namespace`.

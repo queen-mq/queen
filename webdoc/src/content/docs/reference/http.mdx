@@ -27,6 +27,8 @@ sourceOfTruth:
   - proxy/src/cp.rs
   - server/src/rsm/facade/real/phase2/feed.rs
   - server/src/rsm/facade/real/phase2/admin.rs
+  - server/src/rsm/facade/groups/nsroute.rs
+  - server/src/rsm/facade/groups/cluster.rs
 # sourceOfTruth re-read 2026-10-05 (bc1b5bfb6, 2.0.1): facade/real.rs reads traces from the new on-disk trace store and exports queen_consume_engine, queen_consume_parts_total and queen_raft_traces_*; the trace routes read the on-disk trace store and refuse a key over 511 bytes (400 name_too_long). Nothing this page states changes.
 # sourceOfTruth re-read 2026-10-06 (commitOnDelivery): handlers/data.rs and handlers/ephemeral.rs name the pop's commit at delivery commitOnDelivery; the parameter example names it, and the OpenAPI document lists it on every pop route, with the old name marked deprecated.
 # sourceOfTruth re-read 2026-10-07 (unanswered pop): the engine and the facade take back the
@@ -171,6 +173,9 @@ sourceOfTruth:
 # the records a walk reads, and ages a filtered group's backlog from its oldest message, not from
 # the link a catch-up wrote; phase2/reads/messages.rs fills that address. Nothing this page states
 # changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): the routes, codes, headers and limits of this page were
+# read in the files above and the new ones called on a cluster of two sub-clusters: lists over
+# several of them, namespaces, sub-clusters and moves are new on it.
 ---
 
 Every QueenMQ node serves the whole API over plain HTTP with JSON bodies, on port 6632. There is no
@@ -178,8 +183,9 @@ second protocol to learn and no admin port: `curl` is a complete client, and eve
 layer over the routes on this page. We kept it that way on purpose, so that when something looks
 wrong you can ask the broker directly, with the tools already on your machine.
 
-The page starts with what every route shares, then lists every route the broker registers, then
-documents message browsing, reads by offset, and the control-plane API the embedded proxy adds.
+The page starts with what every route shares, then lists every route the broker registers. After that
+come message browsing, reads by offset, the calls for namespaces and sub-clusters, and the
+control-plane API the embedded proxy adds.
 
 ## Base URL
 
@@ -201,10 +207,16 @@ are set together or not at all. See [security](/manage/security/).
 
 Any node of a cluster answers any request. By default (`QUEEN_RAFT_CLIENT_OFFLOAD`, on) every node
 serves its own clients: it parses and validates the request, prepares the command exactly as the
-leader would, sends the leader only that prepared command, and answers from its own copy of the
-state once it has applied the entry. A pop therefore reads its payloads from the queue logs of the
-node you called. With offload off, a follower forwards each `/api/` and `/streams/` request to the
-leader whole and relays the answer.
+leader would, sends the leader only that prepared command, and answers a push or an ack as soon as
+the entry is committed. A read that would say "nothing there" first waits until the node has caught
+up with the leader. A pop reads its payloads from the queue logs of the node you called. With offload
+off, a follower forwards each `/api/` and `/streams/` request to the leader whole and relays the
+answer.
+
+In a cluster with [sub-clusters](/architecture/sub-clusters/) that is still true: any node takes any
+call and sends it to the sub-cluster where the queue lives. The response says which one served it, in
+the headers `x-queen-group` and `x-queen-sub-cluster`, and the clients use them to go straight there
+with the next call.
 
 Two families never go to the leader. `/api/v1/raft/*` describes the node you asked (its id, its
 role, its view of the members), so that node answers it. An ephemeral push, pop or ack lives in
@@ -280,6 +292,7 @@ read it there:
 |---|---|
 | `201` from `POST /api/v1/push` | The request was handled. Each item has its own `status`: `queued`, `duplicate` (its `transactionId` is already in the partition's dedup window, or repeated in the request) or `error`. |
 | `200` from `POST /api/v1/transaction` with `success: false` | Rolled back: nothing was written. `reason` says why. See [transaction](/reference/transaction/). |
+| `200` from a list, with `"incomplete": true` | A sub-cluster did not answer, so its part is missing. See [lists](#lists-over-several-sub-clusters). |
 | `200` from the KV, lock and timer routes | A business verdict: `applied: false` (a lost `putIfAbsent`, a version mismatch, a write whose TTL was over when it was committed), `acquired: false` (a lock somebody else holds) or `ok: false` (cancelling a timer that is not pending). |
 | `204` from a pop | No message was available before the long-poll ended. |
 | `409` `no_body` from `POST /api/v1/dlq/:id/replay` | The dead letter was filed without its body (the dead letters held `QUEEN_DLQ_MAX_BYTES_TOTAL`): there is nothing to replay. |
@@ -303,7 +316,8 @@ of the voters within `QUEEN_RAFT_READY_QUORUM_MS` (5000 ms). Otherwise it answer
 `"status": "settling"`. The body carries `engine`, `version` and a `raft` block (`role`, `leader`,
 `term`, `applied`, `commit`, `lag`, `quorumAckMs`, `storageReady`, `clusterVersion`, and `link` on
 a cluster that is part of a [standby](/manage/standby/) pair). Those three conditions are the
-whole check. The node contacts nobody to answer: it reads what replication already told it, so a
+whole check. In a cluster with sub-clusters they are about the node's own one: when sub-cluster 1 has
+no majority, its nodes answer `503` and all the others stay healthy. The node contacts nobody to answer: it reads what replication already told it, so a
 probe sees what this node knows, and a node that lost its majority says so five seconds later. It
 does not prove that the cluster commits, which is why
 [monitoring](/manage/upgrades-monitoring/) pairs it with a write.
@@ -315,6 +329,9 @@ every check behind it. It reads what the console's own pages read: every node's 
 `GET /api/v1/raft/members`, the asking tenant's queues as the overview walks them, and the last
 15 minutes of every node's counters for those queues. It changes nothing, and the memory guard
 counts it as a large read.
+
+In a cluster with sub-clusters it covers all of them. The worst one sets the score, `subClusters`
+gives each one's `leaderId` and `voters`, and every node and check names its `subCluster`.
 
 Only the cell's operator sees the nodes. Through the proxy, every other caller with read access (a
 tenant's users, its API keys) gets the same score, band and parts, and its own queues' reasons in
@@ -443,16 +460,36 @@ start of the next minute, which is exclusive: `to=2026-10-06T20:04:00Z` includes
 The queue-log path uses timestamps and offsets in the indexes to select the page before reading
 payloads. A historical window therefore skips newer payloads, and an append containing only
 messages skipped by `offset` is not read. The request still gathers partition and cursor metadata;
-deep offsets and selective status filters can require more metadata work. The legacy segment
-path reads backwards in chunks and can scan payloads newer than `to`.
+deep offsets and selective status filters can require more metadata work.
+
+A `from` or a `to` that isn't a time is refused with 400, here and on the analytics routes: send
+ISO 8601, such as `2026-10-06T20:04:00Z`.
+
+## Lists over several sub-clusters
+
+In a cluster with sub-clusters a list (queues, messages, consumer groups, timers, analytics) is read
+from each of them and joined. When one doesn't answer within `QUEEN_LIST_READ_TIMEOUT_MS` (20 s), you
+still get the rest, and the response says what it lacks:
+
+- `"incomplete": true` in the body, and the header `x-queen-incomplete: true`.
+- `"subClustersMissing": [1]` and `x-queen-sub-clusters-missing: 1`, for the cluster's operator only.
+
+Two lists are read by programs that take a missing queue for a deleted one:
+`GET /api/v1/resources/queues` with `stats=lanes` or `stats=cached`, and
+`POST /api/v1/consumer-groups/positions`. They return 503 `list_incomplete` instead. Send
+`partial=true` when a part is enough for you.
+
+<Why>When a third of the queues can't be read, the other two thirds are still useful to a person
+looking at the dashboard. A script that cleans up what isn't in the list must not get that
+answer.</Why>
 
 ## Reads by offset
 
 Three routes read a partition's log by position. None of them takes a lease or moves a cursor, so
 two readers asking the same question get the same answer and nothing has to be acked. The Kafka
 facade consumes through them, and they are also the right tool for a replay, an audit or a sink
-that keeps its own position. Each is served from the answering node's own state, with no read
-barrier: a follower answers from what it has applied. Every SDK wraps the first and the last as two
+that keeps its own position. Each is served from the answering node's own state: a follower
+answers from what it has applied. Every SDK wraps the first and the last as two
 queue methods, `fetch` and `changedSince`, which also follow the pages and the high watermark for
 you: see [reads by offset in the clients](/writing-applications/clients/).
 
@@ -475,9 +512,9 @@ curl -s localhost:6632/api/v1/fetch -H 'content-type: application/json' -d '{
 |---|---|
 | `entries` | At most 1024. Each names a `queue`, a `partition` (a string, a number, or absent for `Default`) and a non-negative `offset`; a negative one answers 400. |
 | `entries[].maxBytes` | Default 1 MiB, clamped to 1 byte to 8 MiB. |
-| `maxBytes` (top level) | Optional, from 2.3.0: a ceiling for the whole call, counted in payload bytes. The entries are read in order while any of it is left, each for no more than what is left, and an entry reached with none left answers its bounds and no records. The first record of an entry is read whatever it weighs, so a call passes its ceiling by one record at most. Without it every entry is read to its own `maxBytes`. |
+| `maxBytes` (top level) | Optional, from 2.3.0: a ceiling for the whole call, counted in payload bytes. The entries are read in order while any of it is left, and for 500 ms at most once there is something to answer (`QUEEN_FETCH_READ_MS`), each for no more than what is left, and an entry reached with none left answers its bounds and no records. The first record of an entry is read whatever it weighs, so a call passes its ceiling by one record at most. Without it every entry is read to its own `maxBytes`. |
 | `maxWaitMs` | Default 0, at most 30,000. With a wait, the call holds until `minBytes` (default 1) are readable across the entries or the wait ends. A call that has read nothing also answers, empty, once it has waited `QUEEN_FETCH_TOPIC_WAKE_MS` (5 ms) and another partition of a queue it reads was written on the node, so a caller can ask again for partitions it left out; `0` turns that off. |
-| An entry's `error` | `UNKNOWN_TOPIC_OR_PARTITION` for a queue that does not exist; `OFFSET_OUT_OF_RANGE` for an offset below `logStartOffset` or above `highWatermark`. A partition nobody has written yet answers no records and no error. |
+| An entry's `error` | `UNKNOWN_TOPIC_OR_PARTITION` for a queue that does not exist, which a follower says only after it has caught up with the leader; `OFFSET_OUT_OF_RANGE` for an offset below `logStartOffset` or above `highWatermark`. A partition nobody has written yet answers no records and no error. |
 
 `highWatermark` is the next offset the partition will assign; `logStartOffset` is the first one
 retention has kept.
@@ -513,7 +550,8 @@ only those written since a time.
 ```
 
 Each entry answers `partitions` and `next`, a cursor to pass back as `after` while the page was
-full; `limit` defaults to 1000 and is capped there. A queue that does not exist answers
+full; `limit` defaults to 1000 and is capped there. The response has one `safeTime`: every write
+stamped before it is in this answer, so it is the `since` of your next call. A queue that does not exist answers
 `UNKNOWN_TOPIC_OR_PARTITION`, a cursor that does not parse `BAD_CURSOR`. At most 1024 entries.
 
 ### `POST /api/v1/feed`
@@ -550,6 +588,7 @@ is at its source: a reader of every queue can tell a message it already has.
 | `from` | A position (included), `"now"` (the default: only what comes next) or `"earliest"`. Send an answer's `next` back to read on. |
 | `since` | Only messages created at or after this time (ISO-8601). Files holding only older messages are not read. |
 | `queues` | Names or patterns (`*` any run of characters, `?` one); every queue of the tenant when absent. At most 256. |
+| `namespace` | From 3.0: the [namespace](/writing-applications/namespaces/) to read. Needed when it lives in another sub-cluster than the tenant's home: without `namespace` and `queues` the feed reads the home only, and says nothing about the rest. |
 | `partitions` | Partition names, in whichever queue is read. At most 1000. |
 | `where` | Conditions that must all hold: a list of `{field, op, value}`, or one string in the [where language](/writing-applications/routing/) (`data.country = 'IT' and headers.type = 'order.paid'`). Fields: `queue`, `partition`, `transactionId`, `offset`, `position`, `data` and `data.<path>` (a number in the path indexes an array), `headers.<name>`. Ops: `=`, `!=`, `<`, `<=`, `>`, `>=`, `in` (the value is an array), `exists`, `prefix`, `!prefix` (a string that does not start with it). A field the message does not have holds for no op, `!=` and `!prefix` included. At most 16. |
 | `kinds` | `["push"]`, the one kind served so far. |
@@ -558,6 +597,14 @@ is at its source: a reader of every queue can tell a message it already has.
 | `maxWaitMs` | Default 0, at most 30,000. With a wait, a read that is caught up and found nothing waits for a push to one of the queues it reads, or to a queue it names that does not exist yet. |
 | `shard` | `{count, index, queues?}`: only the partitions whose name hashes to `index` of `count` (FNV-1a, 32 bit, over the name's UTF-8 bytes, modulo `count`), left out before their payload is read. In each sealed file of a queue log the broker reads only the shard's records, through the file's index; the file still being written is read through. With `queues` (names or patterns), only those queues are split and the others are read whole. `count` from 1 to 4096. |
 | An unknown field | 400: a typo would widen the read. |
+
+<Aside type="caution">
+{/* FAULT 12, 2026-12-29: remove this when a feed position survives a move (real/phase2/feed.rs). */}
+A position counts entries in the log of one sub-cluster. After a namespace has moved to another one,
+an old `next` points to the wrong place there, and the answer doesn't say so. Start again with
+`"from": "earliest"` and `since`, a time a little before the move, and skip the messages you already
+have by their `id`.
+</Aside>
 
 An answer holds whole positions: a cap that falls inside a transaction's pushes lets that position
 through and stops before the next. `next` is where to read on; `caughtUp` says the answer reached
@@ -573,10 +620,11 @@ goes there by itself. A caller that cannot reach the followers sends `x-queen-fe
 the leader hands the read to a follower and passes its answer back: the follower reads the log, the
 leader only passes the bytes on. The proxy sends that header on every feed read, so a read through
 the proxy is served whichever node it lands on; the route there needs a consumer's authority, like
-`/api/v1/fetch`. A single node serves it. `QUEEN_FEED_ON_LEADER=true` lets a leader serve it too. The read never goes past what the answering node has applied: its queue logs are also the raft
-log, and their tail can hold entries a new leader may still cut.
+`/api/v1/fetch`. A single node serves it. `QUEEN_FEED_ON_LEADER=true` lets a leader serve it too. The
+read never goes past what the answering node has applied: its queue logs are also the raft log, and
+their tail can hold entries a new leader may still cut.
 
-<Why>a reader that sees every queue in one order, from one position, can route, mirror, audit and
+<Why>A reader that sees every queue in one order, from one position, can route, mirror, audit and
 react without a consumer group per queue, and reading on followers keeps all of it off the node
 that orders the writes.</Why>
 
@@ -670,6 +718,45 @@ come first, then the groups' messages in the order written, then the riders (KV 
 so a client that interleaved pushes and acks puts the results back in its own order. Flag 2
 leaves the pushes' and acks' results out and adds `"pushed"`, `"duplicate"` and `"acked"`; any
 other flag bit answers 400.
+
+## Namespaces
+
+From 3.0. These calls are for your application or your deploy script. What they mean is on
+[Namespaces](/writing-applications/namespaces/).
+
+| Call | Body, and what it returns |
+|---|---|
+| `GET /api/v1/namespaces` | The tenant's `namespaces`, each with the `group` that holds it, and its `queues` with their namespace. The SDKs read it to go straight to the right node. |
+| `GET /api/v1/namespaces/:namespace` | `{"namespace": "billing", "subCluster": 1, "group": 1, "declared": true, "placementVersion": 4, "aliases": {"kv": [], "locks": []}}` |
+| `PUT /api/v1/namespaces/:namespace` | `{"subCluster": 1}`, or `"auto"` for the sub-cluster with the most free CPU. 200 when it already lives there. Otherwise 202 with a `move`, the id of the move that takes it there. `"skipConsumed": true` leaves out what every group has acked. |
+| `PUT /api/v1/namespaces/:namespace/aliases` | `{"kv": ["sessions"], "locks": ["billing-run"]}` adds KV namespaces and locks with other names to this one, so they move with it. 409 `alias_elsewhere` when one has data in another sub-cluster. |
+
+## Sub-clusters and moves
+
+From 3.0, for the cluster's operator: the calls behind `queenctl cluster` and the Cluster page of the
+dashboard. A cluster that isn't one of sub-clusters answers 404 `no_catalog`. The steps to use them
+are on [Run sub-clusters](/manage/sub-clusters/).
+
+| Call | Body, and what it returns |
+|---|---|
+| `GET /api/v1/cluster` | All of it in one answer: `subClusters`, `nodes`, `namespaces`, `moves`, `advice`, `totals`, and `catalog` with its leader. |
+| `GET /api/v1/cluster/sub-clusters` | Each sub-cluster: its `state` (`joining`, `active`, `retired`), `nodes`, `leader`, `namespaces`, `queues`, `storedBytes`, rates, and `busiestNode`. |
+| `POST /api/v1/cluster/sub-clusters/:n/retire` | No body. 409 with a code and what still lives there, when it can't go yet. |
+| `POST /api/v1/cluster/moves` | `{"namespaces": ["billing"], "to": 1}`, one namespace a call. Also `"tenant"` and `"skipConsumed"`. 201 with the move's `id`. |
+| `GET /api/v1/cluster/moves`, `/moves/:id` | The moves, or one: its `step` and the time of each in `steps`, `rows` and `messages` copied, `pausedMs`, `keepUntil`, and `canCancel`, `canUndo`, `canTakeBack`. `?state=running` lists the running ones. |
+| `POST /api/v1/cluster/moves/:id/cancel`, `/undo` | No body. Stops a move that hasn't given the namespace away; brings back one that has, while the source keeps its copy. |
+| `POST /api/v1/cluster/moves/:id/take-back` | `{"acceptLoss": true}`. Serves the source's copy again when the target is lost. |
+| `POST /api/v1/cluster/moves/:id/release` | No body. Frees a namespace that a restored sub-cluster holds back. |
+| `GET /api/v1/cluster/homes` | `defaultHome`, and each tenant's `subCluster`. |
+| `POST /api/v1/cluster/homes/move` | `{"tenant": "7c9e…", "to": 1}`, or `"auto"`. |
+| `PUT /api/v1/cluster/homes/default` | `{"subCluster": 1}`: the home of tenants that have none of their own. |
+| `GET /api/v1/cluster/advice`, `POST …/advice/:id/start`, `/dismiss` | What the cluster would move, and your answer to it. |
+| `GET /api/v1/cluster/history` | `nodes` and `subClusters`, each with one value a minute per measure (CPU, memory, disk and network; push, pop and ack rates, pending), between `from` and `to`: the last hour when you name none. |
+
+A membership change in such a cluster names its raft group, `?group=1` for sub-cluster 1 or
+`?group=catalog`. In what it returns, a member of sub-cluster 1 has the raft port plus 1 in its
+address (`10.0.1.11:7401`). That number is only a name: the node listens on its one raft port, and
+that is the one to open in a firewall.
 
 ## Control plane: `/api/cp`
 

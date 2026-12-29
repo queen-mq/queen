@@ -33,4 +33,6 @@ That Rust + Postgres version was already faster than anything we needed, but it 
 
 So we started experimenting with a new queue engine backed by local disk logs alongside the database queues. The results were strong enough that we decided to drop the Postgres storage engine altogether, write our own on-disk log storage, and replicate it with Raft.
 
-That rewrite is QueenMQ today: more than another message broker, it's a kernel for distributed systems, replicated with Raft with one leader per tenant, sustaining millions of messages per second at low latency across virtually unlimited partitions.
+One limit was left. Raft has one leader, and one leader has one machine. In December 2026 we removed it: since version 3.0 a cluster can have several leaders, each with its own nodes and its own log, and an application moves from one to another while it runs.
+
+That's QueenMQ today: more than another message broker, it's a kernel for distributed systems, replicated with Raft, sustaining millions of messages per second at low latency across virtually unlimited partitions.

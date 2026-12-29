@@ -9,6 +9,7 @@ sidebar:
 sourceOfTruth:
   - test/jepsen/src/jepsen/queen/core.clj
   - test/jepsen/src/jepsen/queen/nemesis.clj
+  - test/jepsen/src/jepsen/queen/moves.clj
   - test/jepsen/src/jepsen/queen/workload/log.clj
   - test/jepsen/src/jepsen/queen/workload/queue.clj
   - test/jepsen/src/jepsen/queen/workload/pipeline.clj
@@ -17,6 +18,8 @@ sourceOfTruth:
   - test/jepsen/src/jepsen/queen/workload/locks.clj
   - test/jepsen/src/jepsen/queen/workload/failover.clj
   - test/jepsen/src/jepsen/queen/workload/feed.clj
+  - test/jepsen/src/jepsen/queen/workload/bank.clj
+  - test/jepsen/src/jepsen/queen/workload/lists.clj
   - test/jepsen/src/jepsen/queen/db.clj
   - test/jepsen/run-campaign.sh
   - test/jepsen/run-matrix.sh
@@ -44,19 +47,23 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-16 (locks.clj): the rule that an `already` answer names a permit its owner was granted is reported but not judged under clock faults, like the lease rule; the failures this page lists do not change.
 # sourceOfTruth re-read 2026-11-16 (3120e4729, pipeline.clj): under clock faults, the record of a transaction answered rolled back with `rejected_ack` is counted (:phantom-after-clock-jump), not judged; the Limits section now says so.
 # sourceOfTruth re-read 2026-11-17 (locks.clj): under clock faults, the record of a step answered rolled back with `duplicate` is counted (:phantom-after-clock-jump), not judged, the same retry as W5's; the Limits section now names the lock checker too.
+# sourceOfTruth re-read 2026-12-29 (3.0): the campaign on 3.0 is on the page, with the workloads,
+# faults and node counts of the test program as it is (core.clj, nemesis.clj, the workload files
+# above). The checkers of log, queue, pipeline, dlq, timers, locks and failover ask what the table
+# says; pipeline's "no partition" rule is new in it.
 ---
 
 A million messages a second is worth nothing if one of them can go missing. We check that with
-Jepsen: five nodes, clients driving the native API as hard as they can, a nemesis that kills,
-pauses, partitions, skews clocks and cuts power, and checkers that read the whole history
-afterwards looking for a message lost, delivered twice, acked twice or seen out of order. The
-latest campaign, on 2026-11-16 and 17, ran the whole suite on the code of 2.9.0: 568 tests, the
-standby failovers, the Kafka facade and the routing of 2.9 among them, and all 568 came back valid.
-561 were valid at their first run. Four ephemeral tests found the bug at the end of the list below
-and were valid on its fix, and so was a seek test once its own mistake was fixed. The last two are
-valid with three wrong answers counted, not judged, that only clocks minutes apart produce
-([Limits](#limits)). That is evidence, not proof. Jepsen finds bugs and cannot show there are
-none, and further down is every bug it found in QueenMQ 2.
+Jepsen: a fresh cluster for every test, clients driving the native API as hard as they can, a
+nemesis that kills, pauses, partitions, skews clocks and cuts power, and checkers that read the
+whole history afterwards looking for a message lost, delivered twice, acked twice or seen out of
+order. The latest campaign, on 2026-12-28 and 29, ran the whole suite on the code of 3.0: 1,006
+tests, 241 of them on a cluster of two [sub-clusters](/manage/sub-clusters/), most with namespaces
+moving from one to the other under load. 1,004 were valid at their first run. One of the other two
+found the last bug [below](#what-the-tests-found), the other a mistake in the test itself. Both are
+fixed, and 36 runs on the fixed code, of these two tests and the ones closest to them, were all
+valid. That is evidence, not proof. Jepsen finds bugs and cannot show there are none, and further
+down are the bugs it found since QueenMQ 2.0.
 
 ## How a test runs
 
@@ -64,16 +71,24 @@ Each test starts a fresh five-node cluster, which needs three nodes for a quorum
 workload for 300 seconds at 100 to 200 operations a second while the nemesis injects one class of
 fault (a few tests combine two), then heals everything, lets the clients finish (drain the queues,
 read every partition) and hands the full history to the workload's checkers. A test is valid only
-when every checker is. The failover workload is the exception in its shape: it starts two
-clusters of three nodes, one following the other, and the faults run on both. The harness is in
-`test/jepsen/` (Clojure, Jepsen 0.3.14), and `run-campaign.sh` runs a list of tests and writes
-one verdict line per test. The checkers judge the history, and three nodes of five can carry a
+when every checker is.
+
+Some tests have another shape. The failover workload starts two clusters of three nodes, one
+following the other, and the faults run on both. The tests for sub-clusters start one cluster of
+six nodes, two sub-clusters of three, and most of them move namespaces from one to the other while
+the clients work. Others give each of two namespaces a raft group of its own on the same nodes, so
+a transaction over two namespaces is one over two groups.
+
+The harness is in `test/jepsen/` (Clojure, Jepsen 0.3.14), and `run-campaign.sh` runs a list of
+tests and writes one verdict line per test. The checkers judge the history, and three nodes of five can carry a
 history while the other two are down, so after each test the script also reads every node's log:
 a node that refused to start or panicked turns the line into `REFUSED`, whatever the checkers
 said. The tests that damage a node's files on purpose are left out of that, because there a
 refusal is the right answer. The panic checker inside each test, which looks for a panic, a
 poisoned lock or `NA-QLOG-I1` in every node's log, leaves out the same refusals since 2.5.0: an
-`NA-QLOG-I1` line the nemesis recorded as its victim's reason to refuse a boot.
+`NA-QLOG-I1` line the nemesis recorded as its victim's reason to refuse a boot. Since 3.0 it also
+fails a test in which a node stopped because it refused an entry of the raft log, whatever the
+clients saw.
 
 <Figure id="benchmarks/jepsen-test" />
 
@@ -94,7 +109,7 @@ lein run test --nodes n1,n2,n3,n4,n5 --username root --bin /root/bin/queen \
 | Workload | What the clients do | What the checker rejects |
 |---|---|---|
 | W1 `log` | push, and read partitions by offset; with `--txn`, pushes to several partitions in one transaction; with `--batch-sends N`, pushes of up to N messages of one partition | an acknowledged record lost or duplicated, two orders of one partition, a gap in the offsets, a transaction partly visible |
-| W2 `queue` | push, leased pop, one batch ack carrying the lease | an acknowledged message lost, a message acked twice, a redelivery after a successful ack, two unexpired leases on one message, order skipped within a partition |
+| W2 `queue` | push, leased pop, one batch ack carrying the lease | an acknowledged message lost, a message acked twice, a redelivery after a successful ack, two unexpired leases on one message, order skipped within a partition, an ack refused because the broker doesn't know the partition it had just delivered from |
 | W3 `register`, W3b `counter`, W3c `claim` | KV get, put and compare-and-set; increments; `putIfAbsent` | a history that is not linearizable; an increment lost or doubled; two winners of one claim |
 | W4 `elle` | KV calls that write and read several keys | any history that is not strict serializable, as Elle finds it: G0, G1, G-single, G2 and their real-time forms |
 | W5 `pipeline` | pop one message, then one `/api/v1/transaction` that acks it with its lease, pushes its output and increments a KV counter | an input lost, an input committed twice, output from a transaction that rolled back |
@@ -107,7 +122,7 @@ lein run test --nodes n1,n2,n3,n4,n5 --username root --bin /root/bin/queen \
 | W12 `failover` | two clusters of three nodes, one [following the other](/manage/standby/): push to the source, one record or a transaction over several partitions, and keep sending writes to the standby, which must refuse them; then the source stops (a crash, a crash while the standby is 10 s behind, or a planned switch that waits for the standby), the standby is promoted, and the clients write to it | a write a standby took before its promotion; a promoted log that is not the source's, record for record, up to where it ends; a transaction there in part; a planned switch that lost a write; after a crash, an acknowledged write missing while a later one is there; a write of the promoted cluster lost; a write refused as a standby's and found in the log |
 | W13 `feed` | push to 48 partitions: one message, several of one partition, or a transaction over several partitions. Ten readers read the [tenant feed](/reference/http/#post-apiv1feed) from the start on every node, five whole and five one shard each, with small pages and short long polls, and move to the next node when a read fails. At the end one transaction covers every shard, and each reader reads until it has it. With `--feed-relay`, every read asks to be relayed, as the proxy's reads do, so a leader passes it to a follower | an acknowledged message that a reader selecting it did not read exactly once, a failed push that was read, two orders, a hole, part of a transaction or of a position in one answer, a message at or after an answer's `next` stamped at or before its resolvedTs, a resolvedTs that goes back between two answers of one node with no restart in between, stamps that do not rise with position, a shard reader that reads another shard |
 
-Since 2.8 the harness has nineteen more, each with its own checker in
+Since 2.8 the harness has twenty-one more, each with its own checker in
 `test/jepsen/src/jepsen/queen/workload/`: W14 the Kafka facade, W15 filtered consumer groups, W16
 reading queues, W17 a link in a transaction, W18 transactions that roll back on purpose, W19 the
 SDKs' feed streams as processes under test, W20 ephemeral queues, W21 tenants and raft groups side
@@ -115,7 +130,9 @@ by side, W22 scoped keys and client tokens, W23 ack retries, dead-letter replays
 deletes, W24 delayed processing, window buffers and long-poll waits, W25 KV keys and claims with a
 ttl, W26 a group sought to the end and back in time, W27 a queue deleted and made again under load,
 W28 and W29 the PostgreSQL source and sink, W30 the S3 sink, W31 copies of one push sent together,
-and W32 Elle over `/api/v1/transaction`.
+W32 Elle over `/api/v1/transaction`, W33 a bank whose accounts live in several namespaces, where
+every transfer is one transaction and every read has to show the whole sum, and W34 the lists a
+node answers for every sub-cluster, which have to say when a part is missing.
 
 ## The faults
 
@@ -137,6 +154,12 @@ and W32 Elle over `/api/v1/transaction`.
 - a rolling upgrade under load: the nodes restarted one at a time from the previous release onto
   the new one
 - kills of the SDKs' stream runners, which W19 runs as processes under test
+- on a cluster with several raft groups, one group's leader or a majority of one group killed or
+  paused while the others go on
+- on two sub-clusters, a namespace or the tenant's home moved to the other one while the clients
+  work, one move at a time, some of them called off or undone. In some tests a node of the source,
+  the target or the catalog is killed or paused when the move reaches a step picked at random, and
+  in others a node kills itself at a chosen point inside the move
 
 ## The campaigns
 
@@ -160,7 +183,9 @@ and W32 Elle over `/api/v1/transaction`.
 | 2.7.0 | 2026-10-30 and 31 | `f9c9a37f2`, the server code of 2.7.0 without its version lines, the disk fields of `107aaaf9b`, a lint fix in the Kafka facade and the streams list of `97b0f2f8e`; the first 19 tests ran `19f3d492c` | 226: the tests of the 2.6.0 campaign without its 31 standby failovers, the stream tests closing quiet partitions under a claim | 226 valid, all at their first run |
 | Feed | 2026-11-07 | the tenant feed's code before its commit, with the fix for the first resolvedTs bug below | 43: W13 (19: one without faults; kills, power loss, partitions, pauses, clock faults, a deaf leader, restarts, membership changes, partitions with kills, pauses with kills and bridges; kills, power loss and partitions on 256 KiB log files sealed after 10 s; kills and partitions on shared logs; partitions and a deaf leader with the leader serving feed reads), then the log, the queue, the pipeline and streams (24) under kills, partitions, pauses, clock faults, a deaf leader and restarts | 40 valid; the other 3 were the second resolvedTs bug below |
 | Feed, on the fix | 2026-11-07 | the broker code of `a6e85381d`, the tenant feed's commit, with an older copy of three files of the embedded proxy, which no test runs | 21: the 18 W13 tests with faults, and 3 whose every read asks to be relayed, under kills, partitions and a deaf leader | 21 valid, all at their first run |
-| 2.9.0 | 2026-11-16 and 17 | `4b641a866`, the server code of 2.9.0-beta.3; its five reruns ran `72d5e6360`, the code of 2.9.0, which adds the ephemeral fix below | 568: every workload of the harness, 36 of them, the standby failovers (58), power loss (60), rolling upgrades (9), several raft groups (16), several tenants (18), the Kafka facade (30), the embedded proxy (10) and the binary wire forms (18) among them | 568 valid: 561 at their first run; four ephemeral tests on the fix below and a seek test on a fixed test; two with three wrong answers under clock jumps counted, not judged |
+| 2.9.0 | 2026-11-16 and 17 | `4b641a866`, the server code of 2.9.0-beta.3; its five reruns ran `72d5e6360`, the code of 2.9.0, which adds the ephemeral fix below | 568: every workload of the harness, 35 of them, the standby failovers (58), power loss (60), rolling upgrades (9), several raft groups (16), several tenants (18), the Kafka facade (30), the embedded proxy (10) and the binary wire forms (18) among them | 568 valid: 561 at their first run; four ephemeral tests on the fix below and a seek test on a fixed test; two with three wrong answers under clock jumps counted, not judged |
+| 2.10.0, 2.11.0 and 2.12.0 | 2026-11-19 and 20, 11-26 and 27, 12-01 and 02 | `b0d3a5c67`, `04541a304` and `1b0a7ab1c`, each before the last commits of its release | 568 each: the tests of the 2.9.0 campaign; then 59 of them on 2.10.0 itself (`930578e2b`) | all valid; in the 2.12.0 campaign the S3 sink under kills ran twice, because its bucket was missing the first time. The [release notes](/reference/changelog/) say what came after each build |
+| 3.0 | 2026-12-28 and 29 | `20836b19c`, the code of 3.0 before its release; the 36 repeats ran it with the ephemeral fix below | 1,006: every workload of the harness, 37 of them; 577 on one group of nodes, 241 on two sub-clusters (229 with namespaces moving between them, 56 of these with the tenant's home as well), 188 with a raft group for each of two namespaces; the standby failovers (58), power loss (112) and rolling upgrades from 2.12.3 (9) among them | 1,004 valid at their first run; an ephemeral test found the last bug below, and a pipeline test had stopped reading too early. 36 of 36 repeats valid |
 
 The unknown of 2026-10-02 is W9 under bridge partitions. After the last heal, a follower's pops
 kept timing out for about 90 seconds although it had caught up, so the final reads did not finish
@@ -327,6 +352,16 @@ checkers now count that answer under clock faults instead of failing the run, an
 histories, checked again, are valid. Every verdict, the reruns and the second checks are in
 `benchmark-queen/2026-11-16-jepsen-29/`.
 
+The 3.0 campaign ran every test the harness has, on twelve rigs of a control and six nodes each,
+from 2026-12-28 22:55 to 2026-12-29 07:33 UTC: 102 hours of tests. 577 of them run on one group of
+nodes, the only cluster 2.x had, and all of these were valid at their first run. The other 429 test what 3.0 adds. In 229 the clients push, pop, commit and read while
+their namespaces move between two sub-clusters, with kills, power loss, partitions, pauses and
+clock jumps on top. Of the two tests that weren't valid, one is an ephemeral push that got one
+answer and was stored twice, 1 push of 27,440: the last bug below. The other counted 1,236 inputs
+as lost that were still waiting, a mistake of ours told further down. On the fixed code the first
+ran 8 more times, the second 6, and the tests closest to them 22 times: all 36 valid. Every verdict
+is in `benchmark-queen/2026-12-28-jepsen-30/`.
+
 ## What the tests found
 
 Every row is a bug in QueenMQ that a campaign caught, and the commit that fixed it names the test
@@ -350,9 +385,46 @@ that found it.
 | Feed | W13, no faults | a caught-up answer could claim a resolvedTs at or past the stamp of the entry at its `next`: the node read its applied index before its clock, and an entry that applied in between gave it the clock of the next one | `a6e85381d` |
 | Feed | W13, kills and partitions | resolvedTs went back by 1 µs on one node: an answer cut short claimed the stamp of its newest entry, and a new leader's empty entry moves the applied index but not the clock, so the next caught-up answer claimed 1 µs less | `a6e85381d` |
 | 2.9.0 | W20, restarts, kills, partitions and pauses | an ephemeral partition that moved to another node lost messages: the new owner's ring knew only the groups that had popped there, and freed what the first of them took before the other groups' places arrived with the old ring. And a ring that landed in a busy one dropped every group's place, so a group was handed again what it had taken | `5543add64` |
+| 3.0 | W20, kills, on two sub-clusters | a node that passes an ephemeral push on to another sub-cluster sent it to the next node there after any error, also when the first one had passed it on and was killed before it answered: the queue had the message twice. The client gets a 503 now | `9fe8f1099` |
 
 The campaigns on the way to 2.9.0, from 2026-11-13 to 15, found more bugs, all fixed in 2.9.0: the
 [2.9.0 release notes](/reference/changelog/) say of each one that the Jepsen tests found it.
+
+Sub-clusters, moves and transactions over several namespaces are new in 3.0, and the campaigns on
+the way to it, from 2026-12-18 to 26, found their bugs there, before any release had them. "Stopped"
+means that every node of the sub-cluster refused the same entry of its raft log, and refused it
+again at each start.
+
+| Workload and fault | What went wrong | Fixed in |
+|---|---|---|
+| W32 and W33, moves | a transaction over two namespaces finished in one that a move had just frozen: the sub-cluster stopped | `524d219fd` |
+| W5, W18 and W32, moves | the entry right behind the one that ends a move counted its KV versions from before the move: the sub-cluster stopped | `65be6ae51` |
+| W5, a node killed at a step of a move | a write reached a namespace that was still arriving: the sub-cluster stopped | `42cba433d` |
+| W11, partitions during a move | a move's import brought messages before their partition: the sub-cluster stopped | `bfa188b3a` |
+| W5, a node killed at a step of a move | a partition that moves away and comes back has the same offset twice in its log. A node that replayed the log after a kill took the wrong one, and didn't start | `e673ab39f` |
+| W18 and W32, a node killed at a step of a move | a queue that had moved lost its row in the catalog together with the copy its move deleted: committed transactions were gone, whole or in part | `42cba433d` |
+| W1 with `--txn`, moves and clock jumps | a node whose clock was 53 s ahead took a running transaction for an expired one, let go of its part and forgot that it had. The transaction returned success with one of its two messages missing | `642d4d242` |
+| W1 with `--txn`, moves and clock jumps | a move was undone while the sub-cluster it had left was still deleting its copy, and the namespace came back without 9 of its messages | `97a858664` |
+| W20, moves | for up to 10 s after a move both sub-clusters served the namespace's ephemeral queues, and 16 acknowledged pushes stayed where nobody read them | `f9c18cfaf` |
+| W5, a node killed at a step of a move | after a namespace had moved away and back, its acks went to the copy it had left and were refused at every delivery: 3,451 of 11,100 inputs were never processed | `1e88ed8c7` |
+| W2, moves | pops and acks that still waited for their write when the namespace left were answered as done, though that write never came: two workers got the same message, and acks were lost | `bfa188b3a` |
+| W18, restarts during a move | a node that restarted in the middle of the copy came back without the ids of the messages that had arrived. Once it led, two pushes sent again were stored twice | `712e94972` |
+| W1 with `--txn`, a node killed at a step of a move | two transactions over two namespaces landed in opposite orders on two partitions (G0) | `1e88ed8c7` |
+| W33, kills | a read of accounts in two namespaces returned success without the values of the namespace that hadn't answered | `bfa188b3a` |
+| W18, moves and kills | reads were answered from the copy a namespace had left, and missed messages that were all in place | `49d6c0f88` |
+| W14 with `--txn`, moves | a Kafka commit over two sub-clusters that had been rolled back came back as an error the Java producer doesn't survive, where a retry was right | `a18a72f83` |
+| W9, moves and power loss | a node back from a power loss didn't know the other sub-cluster yet, and returned 404 for its streams instead of a 503 | `8f01579d1` |
+
+Three more are in 2.12 as well:
+
+| Workload and fault | What went wrong | Fixed in |
+|---|---|---|
+| W9, partitions | a node cut off from its cluster returned 404 for a stream partition created since, instead of a 503 | `2126cc93e` |
+| W14, kills on a slow disk | a consumer far behind never got an answer: a fetch read on until it had every byte asked for, longer than the client waits | `15a2c1702` |
+| W8, pauses | an ack whose answer was lost was sent again and refused, once the ids of its batch were forgotten, though it had counted | `3982cbc3a` |
+
+The smaller ones, moves that were called off or answers that came late, are in the
+[release notes](/reference/changelog/).
 
 Two of P8's failures were our own. The claim workload lost ids when a call timed out, and Elle
 reported version cycles that did not exist, because a set union in its `bifurcan` dependency
@@ -383,16 +455,28 @@ The 2.9.0 campaign had one of our own. The seek test sent each of its two seeks 
 both met a node that was down and failed, so the run checked nothing about seek. It now sends a
 seek again until one is answered (`fc0b6f978`), and it ran again valid.
 
+The 3.0 campaign had one too. The last kill of a pipeline test over two namespaces interrupted four
+transactions, which held their partitions until they were settled, 22.5 s after the last restart.
+The test had stopped asking for messages after 15 s, and counted the 1,236 inputs behind them as
+lost. It waits 45 s now (`4e7d471cb`). The campaigns on the way there had more of the kind: a last
+read sent only once, which met such a transaction (`0c3e1e39f`) or a 500 of the test's own S3
+server (`68bcda0be`), and a rule of the log checker that took a partition a fetch hadn't got to in
+time for a hole (`35fae79f2`).
+
 ## Limits
 
 This is testing. A valid run shows that these histories, under these faults, broke no rule a
-checker knows. The clients speak the native HTTP API, the Kafka facade and, in 18 tests of the
-2.9.0 campaign, the binary wire forms of 2.3.0 (binary push, compressed groups, framed pops, the
-binary transaction body); 16 of its tests run several raft groups, 18 several tenants, and 10 go
-through the embedded proxy. Some paths no test drives: a pop over several partitions at once
-(`autopilot`, which the JavaScript client turns on by default), a consumer group that starts at
-`new` or at a time (every group in the tests starts at `all`), KV `delete` and `getPrefix`, and
-the MySQL source.
+checker knows. The clients speak the native HTTP API, the Kafka facade and, in 20 tests of the
+3.0 campaign, the binary wire forms of 2.3.0 (binary push, compressed groups, framed pops, the
+binary transaction body); 18 of its tests run several tenants, and 10 go through the embedded
+proxy. Some paths no test drives: a pop over several partitions at once (`autopilot`, which the
+JavaScript client turns on by default), a consumer group that starts at `new` or at a time (every
+group in the tests starts at `all`), KV `delete` and `getPrefix`, and the MySQL source.
+
+A test with sub-clusters has two of them, never more. Namespaces move under 22 of the 37 workloads;
+filtered groups, reading queues, feeds, feed streams, retention and the connectors are among those
+that only run where nothing moves. No test has a standby of a cluster with several sub-clusters.
+
 Lease exclusivity across a leader change needs the nodes' clocks within
 `QUEEN_RAFT_MAX_CLOCK_SKEW_MS` (500 ms) of each other. Further apart, the pipeline and lock
 checkers count one wrong answer and do not judge it (the [guarantees](/introduction/guarantees/)
@@ -401,13 +485,12 @@ kept for retries, so a transaction a node relayed during the change runs again a
 ack was made already, or its push is already there), and the client is told it rolled back
 although its first run committed. Nothing is lost or committed twice. Losing a majority of the
 disks for good can lose acknowledged writes, since raft survives the loss of a minority. The full
-campaign, standby failovers included, last ran on the code of 2.9.0-beta.3 (`4b641a866`), and its
-five tests that needed a second run on the code of 2.9.0 (`72d5e6360`), which adds the ephemeral
-fix and its version lines and nothing else. No test sets a completed retention above its queue's
+campaign, standby failovers included, last ran on `20836b19c`, before the ephemeral fix, which the
+36 repeats ran. No test sets a completed retention above its queue's
 dedup window, so none of them checks the rule of 2.2.0 by which a queue's completed retention no
 longer extends how long a push keeps its row. A standby's failover has its own workload since
 2026-10-08; since the 2.9.0 campaign it also runs on a seeded standby and across a rolling
-upgrade, but two clusters in different places were not part of it.
+upgrade, but two clusters in different places weren't part of it.
 
 What each API guarantees, written for the developer using it, is on
 [guarantees](/introduction/guarantees/).

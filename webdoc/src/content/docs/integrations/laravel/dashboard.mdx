@@ -197,6 +197,9 @@ sourceOfTruth:
 # that submits effects; phase2/reads.rs keeps a link's address on the records a walk reads, and ages
 # a filtered group's backlog from its oldest message, not from the link a catch-up wrote. Nothing
 # this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): phase2.rs, reads.rs, dashboard/ and planner/kv.rs read
+# and write per sub-cluster. The panel's reads and the KV documents it needs are as this page
+# says.
 ---
 
 The Laravel panel shows what this application's QueenMQ supervisors are doing. It reads the state the
@@ -205,7 +208,7 @@ PHP or Rust engine writes on its host, and the copy each engine can
 also read the broker for what the queues hold and how many jobs ran. It is off until you turn it
 on, and in production it lets nobody in until your application says who may.
 
-<Why>a supervisor you cannot see is a supervisor you cannot trust. The panel shows, in the application itself, which workers run, what each queue holds and which jobs failed, without a second tool to deploy.</Why>
+<Why>A supervisor you cannot see is a supervisor you cannot trust. The panel shows, in the application itself, which workers run, what each queue holds and which jobs failed, without a second tool to deploy.</Why>
 
 ```dotenv
 QUEEN_DASHBOARD_ENABLED=true

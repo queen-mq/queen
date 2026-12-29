@@ -24,7 +24,7 @@ Each trace is a partition, and each event's `transactionId` is the trace and the
 
 Two seconds after the last event, the `traces` queue held one message: 3 spans and 168 ms. The retried database event was counted once.
 
-<Why>every trace is its own ordered stream, so "this partition went quiet" is exactly "this trace is finished". The open traces live in the broker, so a restart of the merger loses nothing.</Why>
+<Why>Every trace is its own ordered stream, so "this partition went quiet" is exactly "this trace is finished". The open traces live in the broker, so a restart of the merger loses nothing.</Why>
 
 With many traces, delete the empty trace partitions quickly ([Many short-lived partitions](/manage/configuration/#many-short-lived-partitions)), and copy the finished traces to a bucket ([the S3 sink](/integrations/s3/)). One thing to know: a trace that pauses longer than the gap becomes two records, and the reader merges them.
 

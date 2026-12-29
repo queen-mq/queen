@@ -93,6 +93,9 @@ sourceOfTruth:
 # short; a group's first pop loads only the partitions with work, two groups at a time.
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
 # max_parked_pops. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): consume/mod.rs loads a group on several threads, keeps
+# only partitions with work, and lets go of what the group has read while it still loads. The page
+# says so.
 ---
 
 Pops, acks and leases do not go through the planner. The leader keeps each consumer group's positions and leases in memory, and gives out the oldest ready partition first.
@@ -105,4 +108,6 @@ We moved consumption out of the planner because acks were waiting behind pushes:
 
 A partition idle for 10 minutes leaves memory, and is loaded again with its next message; when memory is short it leaves sooner, after 30 seconds past the memory guard's soft level and at once past its hard level. A new leader waits about half a second before it serves pops, so the same messages are never given out twice.
 
-A consumer group's first pop on a leader loads the group's positions, but only for the partitions that have work: an idle partition is not loaded, and one with work is only its id until a pop reaches it. Two groups load at a time, and a load stops before it would leave the node short of memory; that group's pops answer 429 until there is room. Since 2.12: before, the first pop loaded every partition at once, and a leader with millions of partitions ran out of memory doing it, again at every restart.
+A consumer group's first pop on a leader loads the group's positions, on up to eight threads. Only partitions with work are loaded, and one with work is only its id until a pop reaches it. A partition the group has finished reading leaves memory again, also while the rest is still loading, so a group that is 100 million partitions behind doesn't fill the leader.
+
+Two groups load at a time, and a load stops before it would leave the node short of memory. That group's pops return 429 until there is room.

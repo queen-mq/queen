@@ -37,6 +37,9 @@ sourceOfTruth:
 # and reads no next Fetch while answers wait to be written; queen-kafka fetch.rs holds a Fetch's
 # room in the answers budget, and answers empty with throttle_time_ms when there is none. Nothing
 # this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): conn.rs, produce.rs and fetch.rs place topics in
+# sub-clusters and give a fetch's read a time limit; coalescing, the versions and what a client is
+# told are as this page says. The page names the Jepsen workload that drives the facade.
 ---
 
 QueenMQ speaks the Kafka wire protocol from inside the broker process (`QUEEN_KAFKA_EMBEDDED=true`),
@@ -190,8 +193,10 @@ p99 at 10 to 12 seconds. The first began when free memory on the nodes ran out a
 fell into direct reclaim, while each node's anonymous memory grew by about 13 GB over the ten
 minutes.
 
-The facade is also outside the [Jepsen](/benchmarks/jepsen/) tests, which drive the native HTTP
-API; it has a compatibility suite of its own.
+The facade has a compatibility suite of its own, and since 2.9 a workload of the
+[Jepsen](/benchmarks/jepsen/) tests, W14, which runs Kafka's Java client against it under the same
+faults as the native API: 45 tests in the 3.0 campaign, transactions and topics on two sub-clusters
+among them.
 
 How to point a Kafka client at QueenMQ, and what the facade supports, is in the
 [Kafka guide](/integrations/kafka/).

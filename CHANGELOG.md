@@ -3,6 +3,170 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
+## Unreleased
+
+**Upgrading from 2.12: a rolling restart, and three things to check first.** 3.0.0 reads the data of
+2.12 where it is, nodes of the two releases replicate to each other while the roll runs, and your
+clients can stay as they are. Check these before you start:
+
+- **Settings.** A value the node can't read now stops the start (see below). Try yours on a test
+  node.
+- **A proxy of your own.** With `QUEEN_TENANCY_HEADER=1`, set `QUEEN_KV_TRUSTED_PROXY=1` too, or the
+  node doesn't start.
+- **The way back.** It closes when the last node runs 3.0, because the cluster then writes data
+  format 10. `QUEEN_RAFT_CLUSTER_VERSION_MS=0` on every node keeps it open for as long as you want.
+
+After the roll the cluster has one leader and works as before, until you add a sub-cluster. On three
+24-vCPU nodes a pre-release build carried the same 3 million messages a second as 2.12.3. With 10
+million partitions the push p99 was the same, about 9 ms. With 1,000 partitions 2.12.3 stopped for
+about a second in each run, and this build didn't. The leader used 6 to 15% more memory. Every step
+is in [From 2.12 to 3.0](https://queenmq.com/manage/upgrades-monitoring/#from-212-to-30).
+
+**Server: sub-clusters, several leaders in one cluster.** A cluster had one log and one leader, so
+it carried what one machine can. Now you can add a sub-cluster to a running cluster: 1, 3 or 5 more
+nodes with a log and a leader of their own (`QUEEN_SUB_CLUSTER`, `QUEEN_CATALOG_PEERS`). No other
+node restarts for it, and clients still use any node. We ran 20 of them on 60 nodes, on pre-release
+builds: 205 billion messages in 70 minutes, 48.9 million a second on average, and one billion
+partitions at 20 million messages a second for an hour ([scaling
+out](https://queenmq.com/benchmarks/sub-clusters/)). A cluster you already run becomes sub-cluster 0
+and keeps its data. It can't go back to being a plain one, and one with `QUEEN_RAFT_GROUPS` above 1
+can't take this step. See [how it works](https://queenmq.com/architecture/sub-clusters/) and [every
+step](https://queenmq.com/manage/sub-clusters/).
+
+**Server: a namespace moves to another sub-cluster while its clients work.** A
+[namespace](https://queenmq.com/writing-applications/namespaces/) is what one application owns: its
+queues, KV keys, locks and timers. It lives in one sub-cluster. `queenctl cluster move billing --to
+1`, the dashboard or `POST /api/v1/cluster/moves` copies it to another one, pauses its writes for
+the last changes (10 seconds at most, `QUEEN_MOVE_FREEZE_MAX_MS`) and hands it over. Offsets,
+leases, retry counts and the place of every group come along. Any problem before the hand-over calls
+the move off, and the namespace stays where it was. The old copy is kept for an hour, so a move can
+be undone, or taken back when the new place is lost for good. `skipConsumed` leaves out what every
+group has already read. A busy cluster suggests moves and never starts one by itself.
+
+**Server: a transaction over two sub-clusters is all or nothing.** The client sends the same call.
+The broker prepares both parts, writes one decision and applies both: three log writes one after the
+other, where a transaction inside one sub-cluster is still one. On 8-vCPU nodes under load it took
+58 to 64 ms at the median, against 17 to 18. A `link` and a KV read of a key that the same
+transaction writes are rejected there. If the node that runs it dies, the sub-clusters settle it by
+themselves.
+
+**Server: everything else follows its namespace.** With sub-clusters, new Kafka topics are spread
+over 32 namespaces by their name (`QUEEN_KAFKA_BUCKETS`), or go where the topic's `queen.namespace`
+says. A connector takes a `namespace` and runs in the sub-cluster that holds it. Feed streams, locks
+and ephemeral queues can live in a namespace and move with it. Lists, searches and the health score
+cover every sub-cluster, and a list says `"incomplete": true` when one of them doesn't answer. The
+new routes are `/api/v1/cluster` and `/api/v1/namespaces` ([HTTP
+reference](https://queenmq.com/reference/http/)). Through the proxy they are for operators only.
+
+**Dashboard, queenctl and operator.** The Cluster page has three new tabs, Sub-clusters, Namespaces
+and Moves, and lists the nodes of every sub-cluster. queenctl has `cluster` (status, moves, homes,
+advice), `lock`, `namespace get|place|aliases|routes` and a global `--tenant`. The Kubernetes
+operator runs sub-clusters from one object: `spec.subClusters` adds them, scales them between 3 and
+5 nodes and retires them, `spec.subCluster0: true` prepares a cluster for the first one, and
+`spec.hostNetwork: true` takes the pods off the pod network.
+
+**Clients: a message the broker refuses is sent again, then reported.** A push can return 201 and
+still refuse single messages in it. The buffers of the Python, PHP, Go, Rust and C++ clients took
+the 201 for all of them, and a refused message was lost without a word. Now a buffer sends it again,
+as the JavaScript client did. After five refusals it drops the message, counts it
+(`droppedMessages`) and reports it to `on_buffer_error`, or on stderr if you gave none. A direct
+push with refused messages throws in Python (`PushRejectedError`) and PHP (`PushRejectedException`),
+and Go, Rust and C++ return each message's status. `queenctl push` and `queenctl bench` end with an
+error when it happens.
+
+**Clients: the `namespace` strategy.** Every node takes every call and passes it on. With
+`namespace` as the load balancing strategy, a client reads the map of namespaces from the broker and
+sends each call straight to a node that holds the data. The default stays `affinity`. All six
+clients have it, and their locks take a `namespace`.
+
+**Server: the state on disk can be larger than the memory.** The rows of partitions, cursors, KV
+keys and timers used to be in memory, all of them. Now memory is a cache of the store on disk: 30%
+of the node's memory, at least 64 MiB (`QUEEN_STORE_CACHE_MB`, 0 for no limit). A new consumer
+group, a restart, a retention scan and a stop each took minutes at 100 million partitions, or didn't
+end. They now work through them in parallel, and skip what can't have changed.
+
+**Server: a pop finds the message that's there.** All of these are in 2.12 too:
+
+- With `wait=true` and a `timeout` under about 67 ms, a pop never got a message. Now `timeout` is
+  how long it waits for one, and the response has at least a second more.
+- Long polls that each named a partition waited for one another inside a group. Ten consumers on ten
+  partitions got their messages after 12 to 578 ms, and now after 11 to 18.
+- A pop right behind a confirmed push could come back empty on a busy leader. The next one had the
+  message.
+- Large answers that shared a full answer budget could block each other for two seconds, and most
+  were then rejected with 429.
+- A pop that had found nothing could answer too late, with a 503. A connector then showed as failing
+  for some seconds. A connector's sink now says so at the third late poll in a row.
+
+**Server: a push over several partitions stores every message.** While a transaction held one of the
+partitions, its messages came back with status `error` inside a 201, and a client that didn't read
+each status lost them. The broker now sends that part again until it's stored or the deadline
+passes, and stores the others meanwhile.
+
+**Server: a wrong value is rejected, not ignored.** Each of these did something you hadn't asked
+for:
+
+- An ack with a status word the broker doesn't know, such as `fail`, completed the message. It's a
+  failed ack now.
+- A `subscriptionFrom` that is no time started the group at the end. It returns 400, as a bad `from`
+  or `to` does in the lists and the analytics.
+- A lease renewal of `90.5` seconds, or of a number sent as text, lasted 60. It lasts what it asks,
+  and returns 400 when it asks for no number.
+- A timer whose payload isn't JSON made the whole answer of the pop that took it unreadable. It
+  returns 400 `timers_payload_not_json`.
+- A KV `incr` past the largest number stored 0. It doesn't apply now, with reason `limit`.
+
+**Server: settings are checked at the start.** An on/off setting takes `true`/`false`, `1`/`0`,
+`yes`/`no` or `on`/`off`, and a number takes digits only. On any other value the node ends and names
+all the wrong ones. Before, it took the default in silence: `QUEEN_PROXY_ENFORCE=1`, for one, left
+the proxy's limits off. 25 settings that only switched back to older code are gone with that code
+(`QUEEN_RAFT_QLOG`, `QUEEN_RAFT_APPLY_WRITERS` and others). The node names the ones you still set,
+and starts. A data directory written with `QUEEN_RAFT_QLOG=0` is refused, and no file of it is
+touched.
+
+**Server: limits and switches of KV and timers hold on every node.** A tenant's limit on rows, bytes
+and timers, and the switch that turns its KV off, were read by the other nodes only when they
+started. Each node now reads them every second, and counts what a limited tenant holds at most every
+10 seconds (`QUEEN_KV_QUOTA_COUNT_S`). The timers' switch had no effect, and now it does.
+
+**Server: smaller fixes, all for faults that 2.12 has.**
+
+- A node cut off from the others returned 404 for what the cluster had made since. It returns 503,
+  and the client asks again (found by the Jepsen tests).
+- A fetch far behind on a slow disk read on until it had every byte asked for, and a client with a
+  time limit never got an answer. It answers after 500 ms with what it has (`QUEEN_FETCH_READ_MS`,
+  found by the Jepsen tests).
+- An ack sent again after its message ids were forgotten was refused, though it had counted (found
+  by the Jepsen tests).
+- The dead letters of a filtered group were filed under a hidden queue, where no list showed them
+  and no replay took them. They belong to the queue the group reads.
+- Nodes named by their place in a StatefulSet (`QUEEN_RAFT_NODE_ID=ordinal`) all synced their disks
+  at the same moment. They take turns again.
+- A message that reached an encrypted queue through a node that didn't know the option yet was
+  stored in clear. The leader encrypts it.
+- The leader's memory of recent log entries counted less than it held.
+
+**Server: replacing and restarting a node.** `QUEEN_RAFT_SNAPSHOT_BYTES_PER_S` limits the speed of a
+snapshot, and one that breaks off goes on with the files that are missing. A node locks its data
+directory, and waits up to 30 seconds for it and for its ports (`QUEEN_BOOT_WAIT_S`), so a second
+broker on the same directory can't touch it. After a restore (`QUEEN_RESTORED=1`) a node of a
+sub-cluster serves nothing until it has asked the others which namespaces are still its own.
+
+**Metrics.** New: `queen_cross_steps_total` and its family for transactions over two sub-clusters,
+`queen_moves_running`, `queen_cluster_*` for the nodes and sub-clusters, `queen_timers_due`. Gone
+with the old code: the stages `apply_other` and `apply_segment`, `durable_dir_fsync` and
+`durable_seg_fsync`. The [metrics page](https://queenmq.com/reference/metrics/) has them all.
+`deploy/prometheus/queen-sub-clusters.rules.yml` has alerts for sub-clusters.
+
+**Tests.** The whole suite of our own tests, written with the Jepsen library, ran on the code of 3.0
+before its release (`20836b19c`): 1,006 tests, 429 of them on clusters with several leaders, with
+nodes killed, paused, cut off and out of power while namespaces moved. 1,004 were valid. One of the
+other two found an ephemeral push that was stored twice when a node died while passing it on, fixed
+in `9fe8f1099`. The other was a mistake in the test. 36 more runs of these two and the tests closest
+to them were all valid. The runs on the way there had found more faults in the new parts, all fixed
+before any release had them, and [the Jepsen
+page](https://queenmq.com/benchmarks/jepsen/#what-the-tests-found) lists them.
+
 ## 2.12.3 - 2026-12-11
 
 **Upgrading from 2.12.2: the broker needs nothing.** Its code is 2.12.2's with the version moved

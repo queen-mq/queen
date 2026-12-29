@@ -234,7 +234,6 @@ export const cores: MapCore[] = [
         use: "Route and trace on a header, even on an encrypted queue. No secret in a header: it is never encrypted.",
         snippet: { lang: "js", code: ROUTING_HEADERS },
         docs: "/writing-applications/headers/",
-        since: "2.9",
       },
     ],
   },
@@ -356,18 +355,20 @@ export const cores: MapCore[] = [
         docs: "/writing-applications/queues/#every-option",
       },
       {
-        id: "labels",
-        label: "Labels",
+        id: "namespace",
+        label: "Namespace",
+        aka: { Kafka: ["topic prefix"], RabbitMQ: ["virtual host", "vhost"], Pulsar: ["namespace"], NATS: ["subject prefix"] },
         line:
-          "`namespace` and `task` group queues in the dashboard and in a discovery pop, one pop over every queue " +
-          "of a namespace or a task.",
+          "The name of what one application owns: its queues, its KV keys, its locks. On a cluster with sub-clusters " +
+          "it decides where they live, and they move together.",
         settings: [
-          { name: ".namespace(name)", value: "from the queue's name" },
-          { name: ".task(name)", value: "from the queue's name" },
+          { name: ".namespace(name)", value: "default for a queue you create; the queue's name up to the first dot for one a push creates" },
+          { name: ".task(name)", value: "a second label, for a discovery pop over many queues" },
         ],
-        use: "Find a team's queues at a glance, and pop from all of them in one call.",
-        code: "configure",
-        docs: "/writing-applications/queues/#every-option",
+        use: "One per service, from the first day: you can add machines later without changing the application.",
+        code: "namespaces",
+        docs: "/writing-applications/namespaces/",
+        since: "3.0",
       },
       {
         id: "reading-queue",
@@ -385,7 +386,6 @@ export const cores: MapCore[] = [
         use: "A reader that needs settings of its own, partitions of its own or several sources.",
         snippet: { lang: "js", code: ROUTING_READING },
         docs: "/writing-applications/routing/#reading-queues",
-        since: "2.9",
       },
     ],
   },
@@ -438,7 +438,6 @@ export const cores: MapCore[] = [
         settingsHead: "What it needs",
         use: "The same as the PostgreSQL source, for a MySQL table.",
         docs: "/integrations/mysql/#the-source",
-        since: "2.9",
       },
       {
         id: "postgres-sink",
@@ -609,7 +608,6 @@ export const cores: MapCore[] = [
         use: "\"Only some of these\", in one line in the consumer, with no queue to create.",
         snippet: { lang: "js", code: ROUTING_FILTERED },
         docs: "/writing-applications/routing/#filtered-consumer-groups",
-        since: "2.9",
       },
       {
         id: "fetch",
@@ -856,7 +854,6 @@ export const cores: MapCore[] = [
         use: "Relays and pipelines: a hop costs about 20 bytes, whatever the payload weighs.",
         snippet: { lang: "js", code: ROUTING_LINK },
         docs: "/writing-applications/routing/#link-forward-a-message-without-its-payload",
-        since: "2.9",
       },
       {
         id: "rollback",

@@ -91,6 +91,9 @@ sourceOfTruth:
 # state call (a field a 2.11 node ignores). Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
 # max_parked_pops. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): replicator/raft/mod.rs and stream.rs: every sub-cluster
+# is a raft group of its own on the one raft port, and a broken snapshot transfer leaves out the
+# log files that arrived. The page says both.
 ---
 
 The nodes agree on the log with Raft, through the openraft library. Raft decides who leads and when an entry is committed. An entry is committed when a majority of the nodes has written it and synced it to disk (fsync).
@@ -101,4 +104,6 @@ A leader that hears from no majority for 1.5 seconds stops logging new writes an
 
 <Fig id="raft-timings" caption="The timings Raft runs on." />
 
-A node that was away gets the entries it missed from the leader, who keeps them for 6 hours while its disk has room. After that, the leader sends a snapshot instead: since 2.6, only the part the node is missing. The node exits with code 75 and loads the snapshot when it starts again.
+A node that was away gets the entries it missed from the leader, who keeps them for 6 hours while its disk has room. After that, the leader sends a snapshot instead, with only the part the node is missing. If the transfer breaks, the next one leaves out the log files that already arrived. The node exits with code 75 and loads the snapshot when it starts again. A snapshot takes all the network it can get; `QUEEN_RAFT_SNAPSHOT_BYTES_PER_S` limits it.
+
+In a cluster with [sub-clusters](/architecture/sub-clusters/) all of this happens once per sub-cluster. Each has its own leader and its own majority, and an election in one doesn't touch the others. They share port 7400.

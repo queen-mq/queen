@@ -148,11 +148,13 @@ verifiedBy:
 # (and its pop lag), not the time its link was written. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-10 (C++ client 2.12.2): queen_client.hpp moved only its version
 # macros (2.12.2: minor 12, patch 2); nothing on this page changes
+# sourceOfTruth re-read 2026-12-29 (3.0): consume/ack.rs, state.rs and phase2/admin.rs count,
+# dead-letter and replay as this page says, and the SDK gaps it names are still there.
 ---
 
 Every `failed` ack spends one retry. The message comes back after the queue's `retryDelay`, and its partition waits with it, for that consumer group. After `retryLimit` failures, the message goes to the dead-letter queue and the group moves on. You set both on the queue (see [Create and configure queues](/writing-applications/queues/)).
 
-<Why>retrying is how temporary failures heal by themselves, and the limit is how a message that can never succeed stops blocking everything behind it in its partition.</Why>
+<Why>Retrying is how temporary failures heal by themselves, and the limit is how a message that can never succeed stops blocking everything behind it in its partition.</Why>
 
 Two cases do not spend a retry: a `retry` ack, and a lease that runs out. So a message that crashes its worker's process every time comes back forever and never reaches the dead-letter queue. If some input can crash your worker, check for it before the work starts and ack such a message with `dlq`.
 
@@ -166,15 +168,15 @@ All queues together have one more cap, on memory: once the dead letters hold 512
 
 Three cases file no dead letter at all: not even its bare row fits in that cap, its queue already holds 200,000, twice its row cap, while the oldest are still being removed, or the node's memory is past the guard's hard level. The ack still succeeds, and the message stays in its queue's log until its retention, so you can still read it there. `queen_dlq_not_filed_total` counts them by reason.
 
-<Why>a failure you cannot see is a failure you cannot fix. The dead-letter queue is where they wait for a person, or for a fix in the code.</Why>
+<Why>A failure you cannot see is a failure you cannot fix. The dead-letter queue is where they wait for a person, or for a fix in the code.</Why>
 
-Some SDKs lose the error text on the way in 2.7.0: a Go transaction ack with `dlq`, and the automatic nack of PHP's consume loop, file the message as "Retries exhausted". Ack with `failed` or `dlq` and an `error` outside a transaction when the reason matters.
+Some SDKs lose the error text on the way: a Go transaction ack with `dlq`, and the automatic nack of PHP's consume loop, file the message as "Retries exhausted". Ack with `failed` or `dlq` and an `error` outside a transaction when the reason matters.
 
 ## Read it
 
 <SdkCode id="dlq-read" />
 
-`limit()` and `offset()` page through it, newest first. The JavaScript client also has `from()` and `to()`, but the 2.12.3 broker ignores them.
+`limit()` and `offset()` page through it, newest first. The JavaScript client also has `from()` and `to()`, but the broker ignores them.
 
 ## Replay it
 
@@ -184,13 +186,13 @@ Once the cause is fixed, put the messages back:
 
 A replay moves the dead letter back into its partition, at the end, as a new message with the `transactionId` `dlq:<id>`, and removes it from the dead-letter queue in the same step. Doing it twice cannot create a second copy. Every group that reads that partition sees the replayed message, not only the group that gave up on it. Over HTTP the same thing is `POST /api/v1/dlq/:id/replay`. A dead letter filed without its payload cannot be replayed: the call answers 409 with `result: "no_body"`, and the message has to come from its source again.
 
-<Why>the fix usually comes after the failure: a bug deployed, a provider back up. Replay lets the same messages go through again without anyone pushing them by hand.</Why>
+<Why>The fix usually comes after the failure: a bug deployed, a provider back up. Replay lets the same messages go through again without anyone pushing them by hand.</Why>
 
 ## Skip it, or turn it off
 
 An ack with `dlq` files a message straight away, without spending its retries. Setting `deadLetterQueue` and `dlqAfterMaxRetries` to false on the queue drops a message that runs out of retries instead of keeping it.
 
-<Why>some messages are worth nothing once they fail (a typing indicator, a stale price), and keeping them would only fill a list nobody reads.</Why>
+<Why>Some messages are worth nothing once they fail (a typing indicator, a stale price), and keeping them would only fill a list nobody reads.</Why>
 
 ## See also
 

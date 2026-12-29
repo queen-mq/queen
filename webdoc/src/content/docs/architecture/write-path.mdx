@@ -108,6 +108,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): a push or an ack is answered at the commit, before apply
+# (facade/real.rs), and a read that would say "nothing there" waits for apply. The page says so.
+# planner/, dedup.rs and consume/ change what a step over two sub-clusters holds, which is on the
+# page on sub-clusters.
 ---
 
 A write goes through four steps.
@@ -123,5 +127,7 @@ A write goes through four steps.
 <Fig id="planner-groups" caption="Commands that share no state plan at the same time; the entry keeps their order." />
 
 **Apply.** Every node executes the committed entries, in order. Apply reads no clock and no random number, so every node ends with the same bytes. Four threads apply the work of different partitions at the same time.
+
+The client doesn't wait for Apply. A push or an ack is confirmed as soon as its entry is committed, which means a majority has it on disk. A read that is about to say "nothing there" first waits until everything committed before it has been applied, so a pop right behind a push finds the message.
 
 A push to a queue that others read (a [reading queue](/writing-applications/routing/) or a filtered group) also writes its readers' partitions: its plan appends, in the same entry, a link to every reader whose `where` takes the message, so it plans in the group of those partitions. The leader decides once; followers apply the links. What a group cannot bound (a queue's new settings, a delete, a push of links) is planned on its own, in its place in the batch.

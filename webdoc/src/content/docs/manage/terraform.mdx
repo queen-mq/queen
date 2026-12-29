@@ -22,7 +22,7 @@ A queue's retention and a cluster's S3 sink are settings of the broker, and they
 beside the infrastructure they depend on: the sink next to the bucket it writes to. The provider
 declares them from Terraform or OpenTofu, through the same HTTP API you would call by hand.
 
-<Why>a setting changed by hand is a setting nobody remembers. Declared next to the bucket and the network it depends on, it is reviewed, versioned and put back when someone changes it.</Why>
+<Why>A setting changed by hand is a setting nobody remembers. Declared next to the bucket and the network it depends on, it is reviewed, versioned and put back when someone changes it.</Why>
 
 ```hcl
 terraform {
@@ -54,7 +54,7 @@ resource "queen_queue" "orders" {
 }
 ```
 
-The arguments are the [queue options](/writing-applications/queues/) in snake case. One you
+The arguments are the [queue options](/writing-applications/queues/) in snake case, and `namespace` puts the queue in a [namespace](/writing-applications/namespaces/). One you
 leave out stays as the broker has it, because the broker merges what it is sent. That is also what
 makes it safe to take over a queue a push already created: only what you name changes, and its
 `namespace` and `task` stay. A change made by hand shows in the next plan and is put back by the

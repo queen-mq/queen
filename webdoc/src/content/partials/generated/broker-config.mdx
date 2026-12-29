@@ -10,13 +10,26 @@ description: "Every environment variable the broker reads, with the default the 
       - server/src/handlers/kv.rs
       - server/src/handlers/timers.rs
       - server/src/kafka_inproc.rs
+      - server/src/membudget.rs
+      - server/src/memguard.rs
       - server/src/proxy_embed.rs
       - server/src/rsm/batcher.rs
+      - server/src/rsm/boot_wait.rs
+      - server/src/rsm/catalog/advice.rs
+      - server/src/rsm/catalog/mod.rs
+      - server/src/rsm/consume/mod.rs
+      - server/src/rsm/consume/wait.rs
       - server/src/rsm/dashboard/collector.rs
       - server/src/rsm/dashboard/store.rs
       - server/src/rsm/facade/groups.rs
+      - server/src/rsm/facade/groups/nsroute.rs
       - server/src/rsm/facade/mod.rs
+      - server/src/rsm/facade/real.rs
+      - server/src/rsm/facade/real/cluster.rs
+      - server/src/rsm/facade/real/phase2/reads.rs
       - server/src/rsm/link/driver.rs
+      - server/src/rsm/maintenance.rs
+      - server/src/rsm/moving.rs
       - server/src/rsm/planner/kv.rs
       - server/src/rsm/planner/timers.rs
       - server/src/rsm/qlog/hashside.rs
@@ -25,10 +38,11 @@ description: "Every environment variable the broker reads, with the default the 
       - server/src/rsm/replicator/raft/cluster.rs
       - server/src/rsm/replicator/raft/link.rs
       - server/src/rsm/replicator/raft/mod.rs
+      - server/src/rsm/replicator/raft/snapshot.rs
       - server/src/s3_inproc.rs
 */}
 
-The broker is configured entirely through environment variables: 121 of them, listed below with the defaults the code actually applies. Booleans go through one strict parser: an unparseable value is a fatal boot error, while unset and empty both fall back to the default.
+The broker is configured through environment variables. The tables list the 152 you may need, with the defaults the code applies. [Tuning settings](#tuning-settings) names the other 154. A switch or a number the broker can't read stops the boot, and the log names every wrong one. Unset and empty both mean the default.
 
 **Also read as** is an older name for the same setting: either name configures the same thing, and the row's name wins when both are set.
 
@@ -38,6 +52,7 @@ The broker is configured entirely through environment variables: 121 of them, li
 | --- | --- | --- | --- |
 | `PORT` | string | `6632` |  |
 | `QUEEN_BIND_ADDR` | string | `0.0.0.0` |  |
+| `QUEEN_BOOT_WAIT_S` | integer | `30` |  |
 | `QUEEN_MAX_BODY_BYTES` | integer | `67108864 (64 MiB)` |  |
 | `QUEEN_SERVER_ID` | string | `HOSTNAME, else a random queen-<hex> name` |  |
 
@@ -55,7 +70,6 @@ The broker is configured entirely through environment variables: 121 of them, li
 | `QUEEN_KV_READ_BURST` | integer | `400` |  |
 | `QUEEN_KV_READ_RATE` | integer | `200` |  |
 | `QUEEN_KV_REQUIRE_GRANT` | boolean | `the value of QUEEN_TENANCY_HEADER (so: false)` |  |
-| `QUEEN_KV_TRUSTED_PROXY` | boolean | `false` |  |
 | `QUEEN_KV_TXN_WRITE_BURST` | integer | `20_000` |  |
 | `QUEEN_KV_TXN_WRITE_RATE` | integer | `10_000` |  |
 | `QUEEN_KV_WRITE_BURST` | integer | `200` |  |
@@ -93,6 +107,41 @@ The broker is configured entirely through environment variables: 121 of them, li
 | `RETENTION_BATCH_SIZE` | integer | `1000` |  |
 | `RETENTION_INTERVAL` | integer | `5000` |  |
 
+### Sub-clusters
+
+| Variable | Type | Default | Also read as |
+| --- | --- | --- | --- |
+| `QUEEN_ADVICE_COPY_MBPS` | number | `100` |  |
+| `QUEEN_ADVICE_CROSS_LINE` | number | `1 (transactions a second)` |  |
+| `QUEEN_ADVICE_HOT_MINUTES` | number | `10` |  |
+| `QUEEN_ADVICE_HOT_PCT` | number (percent) | `85` |  |
+| `QUEEN_CATALOG_FOUND_WAIT_S` | integer | `30` |  |
+| `QUEEN_CATALOG_LINK_SOURCE` | string | `the QUEEN_LINK_SOURCE of sub-cluster 0` |  |
+| `QUEEN_CATALOG_PEERS` | string | `(empty)` |  |
+| `QUEEN_CROSS_STEP_PART_MAX_BYTES` | integer | `1048576 (1 MiB)` |  |
+| `QUEEN_CROSS_STEP_WAIT_S` | integer | `5` |  |
+| `QUEEN_LIST_READ_TIMEOUT_MS` | integer | `20000` |  |
+| `QUEEN_MOVE_FREEZE_MAX_MS` | integer | `10000` |  |
+| `QUEEN_MOVE_KEEP_S` | integer | `3600` |  |
+| `QUEEN_MOVE_PAGE_BYTES` | integer | `2097152 (2 MiB)` |  |
+| `QUEEN_MOVE_STEPS_WAIT_MS` | integer | `30000` |  |
+| `QUEEN_NODE_NAME` | string | `node-<id> in sub-cluster 0, sc<n>-node-<id> in the others` |  |
+| `QUEEN_RAFT_CLIENT_OFFLOAD` | boolean | `true (a node of a sub-cluster needs it on)` |  |
+| `QUEEN_RESTORED` | boolean | `false` |  |
+| `QUEEN_SINGLE_NODE_CROSS_STEPS` | boolean | `false` |  |
+| `QUEEN_SUB_CLUSTER` | integer | `(unset: a cluster with one log)` |  |
+| `QUEEN_ZONE` | string | `(unset)` |  |
+
+### Memory and disk
+
+| Variable | Type | Default | Also read as |
+| --- | --- | --- | --- |
+| `QUEEN_ANSWER_BUDGET_MB` | integer | `12% of the memory limit, 32 to 4096` |  |
+| `QUEEN_DLQ_MAX_BYTES_TOTAL` | integer | `536870912 (512 MiB)` |  |
+| `QUEEN_MEMORY_LIMIT_BYTES` | integer | `the container's limit, else the machine's memory` |  |
+| `QUEEN_STORE_CACHE` | boolean | `true` |  |
+| `QUEEN_STORE_CACHE_MB` | integer | `30% of the memory limit, at least 64` |  |
+
 ### Storage and replication
 
 | Variable | Type | Default | Also read as |
@@ -109,6 +158,7 @@ The broker is configured entirely through environment variables: 121 of them, li
 | `QUEEN_RAFT_HEARTBEAT_MS` | integer | `100 on a cluster, 50 on a single node` |  |
 | `QUEEN_RAFT_JOIN` | boolean | `false` |  |
 | `QUEEN_RAFT_LISTEN` | string | `0.0.0.0 at this node's raft port in QUEEN_RAFT_PEERS` |  |
+| `QUEEN_RAFT_MAX_CLOCK_SKEW_MS` | integer | `500` |  |
 | `QUEEN_RAFT_MEMBER_HOLD_DISK_PCT` | number (percent) | `QUEEN_RAFT_DISK_LOW_PCT (80)` |  |
 | `QUEEN_RAFT_MEMBER_HOLD_S` | integer | `21600` |  |
 | `QUEEN_RAFT_NODE_ID` | string | `1 (a number from 1, or ordinal)` |  |
@@ -118,6 +168,7 @@ The broker is configured entirely through environment variables: 121 of them, li
 | `QUEEN_RAFT_READY_LAG_MS` | integer | `2000` |  |
 | `QUEEN_RAFT_READY_QUORUM_MS` | integer | `5000` |  |
 | `QUEEN_RAFT_REPLICATOR` | string | `local (openraft for a cluster)` |  |
+| `QUEEN_RAFT_SNAPSHOT_BYTES_PER_S` | integer | `0 (no limit)` |  |
 | `QUEEN_RAFT_TOKEN` | string | `(empty)` |  |
 | `QUEEN_TENANT_GROUPS` | string | `(empty: placement by hash)` |  |
 
@@ -164,12 +215,16 @@ The broker is configured entirely through environment variables: 121 of them, li
 | `DEFAULT_SUBSCRIPTION_MODE` | string | `new` |  |
 | `DEFAULT_TIMEOUT` | integer | `30000` | `POP_DEFAULT_TIMEOUT_MS` |
 | `POP_DEFAULT_TIMEOUT_MS` | integer | `30000` |  |
+| `QUEEN_FETCH_READ_MS` | integer | `500` |  |
+| `QUEEN_MAX_DEDUP_WINDOW_S` | integer | `604800 (7 days)` |  |
+| `QUEEN_MAX_PARKED_POPS` | integer | `50000` |  |
 
 ### Security and tenancy
 
 | Variable | Type | Default | Also read as |
 | --- | --- | --- | --- |
 | `QUEEN_ENCRYPTION_KEY` | string | `(empty)` |  |
+| `QUEEN_KV_TRUSTED_PROXY` | boolean | `false` |  |
 | `QUEEN_TENANCY_HEADER` | boolean | `false` |  |
 
 ### Ephemeral queues
@@ -217,3 +272,15 @@ The broker is configured entirely through environment variables: 121 of them, li
 | `LOG_LEVEL` | string | `info` |  |
 | `QUEEN_LOG_JSON` | boolean | `false` |  |
 | `RUST_LOG` | string | `info` | `LOG_LEVEL` |
+
+### Tuning settings
+
+The broker reads these too. Their defaults fit almost every cluster, and some exist for our own tests and measurements. [Engine tuning](#engine-tuning) explains the ones worth knowing.
+
+`QUEEN_ANSWER_BUDGET_FREE_PCT`, `QUEEN_ASK_BODY_BUDGET_MB`, `QUEEN_BODY_FREE_KB`, `QUEEN_BOOT_MIN_FREE_MB`, `QUEEN_CHUNKED_BODY_MAX_KB`, `QUEEN_CONNECTORS_MAX`, `QUEEN_CONSUME_CHECKPOINT_EAGER`, `QUEEN_CONSUME_CHECKPOINT_MS`, `QUEEN_CONSUME_FAST`, `QUEEN_CONSUME_IDLE_UNLOAD_S`, `QUEEN_CONSUME_LEADER_LEASE_MS`, `QUEEN_CONSUME_LOADS_MAX`, `QUEEN_CONSUME_LOAD_RESERVE_MB`, `QUEEN_CONSUME_ROWS_PER_COMMAND`, `QUEEN_CONSUME_TXN_TTL_MS`, `QUEEN_DASH_EXACT_PARTITIONS`, `QUEEN_DASH_SAMPLE_PER_S`, `QUEEN_DASH_SIZES_MAX`, `QUEEN_DATA_READS_MAX`, `QUEEN_DEBUG_MALLINFO`, `QUEEN_DLQ_MAX_AGE_S`, `QUEEN_DLQ_MAX_BYTES_PER_QUEUE`, `QUEEN_DLQ_MAX_ROWS_PER_QUEUE`, `QUEEN_DRAIN_BODY_BUDGET_MB`, `QUEEN_EPHEMERAL_IMPLICIT_TTL_S`, `QUEEN_EPHEMERAL_MAX_QUEUES`, `QUEEN_EPHEMERAL_MEMBER_TTL_MS`, `QUEEN_EPHEMERAL_POP_MAX_BYTES`, `QUEEN_EXIT_ON_STORAGE_ERROR`, `QUEEN_FEED_ON_LEADER`, `QUEEN_FETCH_CEILING_BYTES`, `QUEEN_FETCH_MAX_BYTES`, `QUEEN_FETCH_TOPIC_WAKE_MS`, `QUEEN_HEAVY_READS_MAX`, `QUEEN_HTTP_BODY_STALL_MS`, `QUEEN_HTTP_HEADER_READ_TIMEOUT_MS`, `QUEEN_HTTP_WRITE_STALL_MS`, `QUEEN_LANES`, `QUEEN_MAX_CONNECTIONS`, `QUEEN_MAX_HEADERS`, `QUEEN_MAX_HEADER_BYTES`, `QUEEN_MAX_READERS_PER_QUEUE`, `QUEEN_MAX_SOURCES_PER_QUEUE`, `QUEEN_MEMGUARD_HARD_PCT`, `QUEEN_MEMGUARD_HOLD_MS`, `QUEEN_MEMGUARD_SOFT_PCT`, `QUEEN_MESSAGES_MAX_OFFSET`, `QUEEN_NAMESPACE_GROUPS`, `QUEEN_PLANNER_THREADS`, `QUEEN_POP_MAX_BATCH`, `QUEEN_POP_MAX_BYTES`, `QUEEN_POP_PIECE_BYTES`, `QUEEN_POP_PIECE_STALL_MS`, `QUEEN_PUSH_FORWARD_STORED`, `QUEEN_PUSH_MAX_ITEMS`, `QUEEN_QLOG_COMPACT_MIN_DEAD_PCT`, `QUEEN_QLOG_DROP_BEHIND_MB`, `QUEEN_QLOG_FSYNC_THREADS`, `QUEEN_QLOG_HASH_SIDECARS_HOLD_MB`, `QUEEN_QLOG_LANES`, `QUEEN_QLOG_READ_AHEAD_MB`, `QUEEN_QLOG_RECLAIM_BOOST`, `QUEEN_QLOG_REWRITE_GRACE_MS`, `QUEEN_QLOG_SEAL_AGE_S`, `QUEEN_QLOG_WRITE_THREADS`, `QUEEN_QUEUE_DELETE_EXTRA_PAGES`, `QUEEN_QUEUE_DELETE_HOLD_MS`, `QUEEN_RAFT_ADMIT_FWD_HOLD_MS`, `QUEEN_RAFT_ADMIT_HOLD_MS`, `QUEEN_RAFT_ADMIT_MAX_MB`, `QUEEN_RAFT_ANSWER_AT_COMMIT`, `QUEEN_RAFT_APPLY_SHARDS`, `QUEEN_RAFT_APPLY_SHARD_MIN`, `QUEEN_RAFT_APPLY_WARM_THREADS`, `QUEEN_RAFT_AUTOPILOT_BATCH_MAX`, `QUEEN_RAFT_AUTOPILOT_BATCH_MIN`, `QUEEN_RAFT_AUTOPILOT_DRAIN_MS`, `QUEEN_RAFT_BATCH_MAX_BYTES`, `QUEEN_RAFT_BATCH_MAX_CMDS`, `QUEEN_RAFT_CHECKPOINT_FLUSH_STEP_MB`, `QUEEN_RAFT_CLUSTER_VERSION_MS`, `QUEEN_RAFT_COMMAND_QUEUE_DEPTH`, `QUEEN_RAFT_COMMIT_LAG_MAX`, `QUEEN_RAFT_CYCLE_TRACE`, `QUEEN_RAFT_DEDUP_FRONT`, `QUEEN_RAFT_DEDUP_FRONT_MB`, `QUEEN_RAFT_DEDUP_FRONT_QUIET_S`, `QUEEN_RAFT_DISK_CHECK_MS`, `QUEEN_RAFT_DISK_CRITICAL_PCT`, `QUEEN_RAFT_DURABLE_EVERY_MS`, `QUEEN_RAFT_DURABLE_PHASE_MS`, `QUEEN_RAFT_ENTRY_MAX_BYTES`, `QUEEN_RAFT_FOLLOWER_ANSWER_AT_DONE`, `QUEEN_RAFT_FWD_BATCH_KB`, `QUEEN_RAFT_FWD_DRAIN_INFLIGHT_MB`, `QUEEN_RAFT_FWD_INFLIGHT`, `QUEEN_RAFT_FWD_INFLIGHT_MB`, `QUEEN_RAFT_FWD_LINGER_US`, `QUEEN_RAFT_FWD_STREAMS`, `QUEEN_RAFT_GROUP_PORTS`, `QUEEN_RAFT_KEEP_OVERLAY_VERIFY`, `QUEEN_RAFT_LOG_CACHE_MB`, `QUEEN_RAFT_LOG_KEEP`, `QUEEN_RAFT_MAP_BYTES`, `QUEEN_RAFT_MEMBER_HEALTH_MS`, `QUEEN_RAFT_METRICS`, `QUEEN_RAFT_PIPELINE`, `QUEEN_RAFT_PLAN_MAX_MS`, `QUEEN_RAFT_PLAN_NICE`, `QUEEN_RAFT_POP_PARK_RECHECK_MS`, `QUEEN_RAFT_POP_REPLY_MARGIN_MS`, `QUEEN_RAFT_POP_SUBMIT_MIN_MS`, `QUEEN_RAFT_PROMOTE_MAX_LAG`, `QUEEN_RAFT_PROPOSE_MS`, `QUEEN_RAFT_QLOG_FD_CACHE`, `QUEEN_RAFT_QLOG_HASH_CACHE_MB`, `QUEEN_RAFT_QLOG_PREALLOC_KB`, `QUEEN_RAFT_QLOG_PREALLOC_MIN_SYNCS`, `QUEEN_RAFT_QLOG_ZSTD_LEVEL`, `QUEEN_RAFT_QLOG_ZSTD_THREADS`, `QUEEN_RAFT_READY_LAG_ENTRIES`, `QUEEN_RAFT_REQUEST_EXPIRE_FAST_MS`, `QUEEN_RAFT_REQUEST_ID_WINDOW_S`, `QUEEN_RAFT_RETENTION_SCAN_PER_S`, `QUEEN_RAFT_RETENTION_VISIT_TOTAL`, `QUEEN_RAFT_RPC_POOL`, `QUEEN_RAFT_RT_THREADS`, `QUEEN_RAFT_SEGMENT_BYTES`, `QUEEN_RAFT_SLOW_COMMAND_MS`, `QUEEN_RAFT_STORE_COMMIT_ENTRIES`, `QUEEN_RAFT_STORE_COMMIT_MS`, `QUEEN_RAFT_STREAM_INFLIGHT_MB`, `QUEEN_RAFT_SYNC_AHEAD`, `QUEEN_RAFT_TIMING_LOG_MS`, `QUEEN_RAFT_TRACE_MAP_BYTES`, `QUEEN_RAFT_TRACE_TRIM_LIMIT`, `QUEEN_READ_PAGE_MAX_BYTES`, `QUEEN_SMALL_BODY_MAX_KB`, `QUEEN_STORE_CACHE_BYTES`, `QUEEN_STORE_MIGRATE`, `QUEEN_STORE_REPACK_EVERY_S`, `QUEEN_STORE_REPACK_ROWS_PER_S`, `QUEEN_STORE_SCRUB_EVERY_S`, `QUEEN_STORE_SCRUB_ROWS_PER_S`, `QUEEN_STORE_VERIFY`, `QUEEN_STORE_VERIFY_READS`, `QUEEN_STREAMS_MAX_STATE_OPS`, `QUEEN_STREAMS_STATE_TTL_S`, `QUEEN_TEST_FSYNC_DELAY_MS`, `QUEEN_TIMERS_MAX_PAYLOAD_BYTES`, `QUEEN_TRACE_MAX_BYTES`, `QUEEN_WARM_CONCURRENCY`, `QUEEN_WHERE_MAX_CONDITIONS`, `QUEEN_WHERE_MAX_IN`.
+
+### No longer read
+
+Settings of 2.12 and before. One that's still set changes nothing, and the boot log names it.
+
+`QUEEN_QLOG_PRECREATE`, `QUEEN_QLOG_RECLAIM`, `QUEEN_RAFT_APPLY_AHEAD`, `QUEEN_RAFT_APPLY_WRITERS`, `QUEEN_RAFT_BATCH_COUNTERS`, `QUEEN_RAFT_BUCKETS`, `QUEEN_RAFT_CHECKPOINT_ASYNC`, `QUEEN_RAFT_DRAIN_GREEDY`, `QUEEN_RAFT_DRAIN_LANE`, `QUEEN_RAFT_DRIVER_NOTIFY`, `QUEEN_RAFT_DURABLE_ASYNC`, `QUEEN_RAFT_DURABLE_EVERY_BYTES`, `QUEEN_RAFT_FWD_BATCH`, `QUEEN_RAFT_KEEP_OVERLAY`, `QUEEN_RAFT_LOG_SEGMENT_BYTES`, `QUEEN_RAFT_MULTIPUSH`, `QUEEN_RAFT_PIPELINED_PLANNING`, `QUEEN_RAFT_PROPOSE_ENTRY`, `QUEEN_RAFT_PUSH_PRIORITY`, `QUEEN_RAFT_QLOG`, `QUEEN_RAFT_RETENTION_SCAN`, `QUEEN_RAFT_SEG_BUFFERED`, `QUEEN_RAFT_STREAM_APPEND`, `QUEEN_RAFT_WIRE_ZSTD`, `QUEEN_RAFT_WRITER_PIPELINE`.

@@ -21,7 +21,7 @@ sourceOfTruth:
   - server/src/rsm/link/driver.rs
   - server/src/rsm/qlog/codec.rs
   - server/src/rsm/qlog/set.rs
-  - server/src/rsm/segments/mod.rs
+  - server/src/rsm/qlog/mod.rs
   - server/src/rsm/scrub.rs
   - server/src/rsm/repack.rs
   - server/src/rsm/retention_scan.rs
@@ -185,29 +185,38 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): every setting, default and rule of this page was
+# compared with the files above; the settings of sub-clusters, moves and advice are new on it, and
+# the ones 3.0 removed are gone.
 ---
 
 A node reads its whole configuration from environment variables when it starts. There is no
 configuration file and nothing to keep in sync between a file and the process: change a variable and
 restart the node. A single node needs none of them to run, and a cluster needs a handful
 (`QUEEN_RAFT_REPLICATOR=openraft`, `QUEEN_RAFT_NODE_ID`, `QUEEN_RAFT_PEERS`), which
-[cluster](/manage/docker/) walks through. Everything else is here for when you want to change a
+[cluster](/manage/docker/) walks through. A cluster of several
+[sub-clusters](/manage/sub-clusters/) needs two more, `QUEEN_SUB_CLUSTER` and
+`QUEEN_CATALOG_PEERS`. Everything else is here for when you want to change a
 default, with the value the code applies when you don't.
 
 ```bash
 docker run -p 6632:6632 -v queen-data:/var/lib/queen/raft \
   -e QUEEN_KV_MAX_VALUE_BYTES=262144 -e LOG_LEVEL=info \
-  ghcr.io/queen-mq/queen:2.12.3
+  ghcr.io/queen-mq/queen:3.0.0
 ```
 
 In a cluster, give every node the same values except the per-node ones: `QUEEN_RAFT_NODE_ID`,
 `QUEEN_RAFT_LISTEN`, `QUEEN_SERVER_ID` and, with the Kafka facade, `QUEEN_KAFKA_ADVERTISED_ADDR`.
+With sub-clusters, `QUEEN_SUB_CLUSTER` and `QUEEN_RAFT_PEERS` are the same only inside one
+sub-cluster, and `QUEEN_CATALOG_PEERS` is the same on every node.
 
 ## Broker
 
-The table below is generated from `server/src/config.rs` and the files named in its header. The
-booleans it lists accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off`; unset or empty takes
-the default, and any other value stops the node at boot with the variable's name.
+The tables below are generated from `server/src/config.rs` and the files named in their header. The
+booleans accept `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off`. From 3.0 a number is checked the
+same way: a value that isn't one stops the node at boot, instead of leaving the default in place.
+
+What the sub-cluster settings do is on [operating sub-clusters](/manage/sub-clusters/#settings).
 
 <Render file="generated/broker-config" />
 
@@ -219,8 +228,7 @@ channel is `QUEEN_RAFT_COMMAND_QUEUE_DEPTH`, below.
 The replicated log, the planner and the consumption engine read their settings where they are
 used, so the generator above does not see them. These are the ones worth knowing. The defaults are
 the result of measuring on real load, so change one when a measurement tells you to, and change
-one at a time. A numeric setting that is not a positive integer keeps its default; a switch that is
-on by default turns off only with `0`, `false`, `off` or `no`.
+one at a time.
 
 ### Planner and log
 
@@ -240,10 +248,13 @@ on by default turns off only with `0`, `false`, `off` or `no`.
 | `QUEEN_QUEUE_DELETE_HOLD_MS` | `30000` | How long after the last step of a queue's delete the leader still answers a push into that queue 503 `retry`. |
 | `QUEEN_QUEUE_DELETE_EXTRA_PAGES` | `8` | Pages of 4,096 partitions a queue's delete takes past what it counted at its start before it answers 503 `queue_still_written`. |
 | `QUEEN_RAFT_ANSWER_AT_COMMIT` | on | Answer pushes and acks when their entry commits, without waiting for it to apply on the leader. |
+| `QUEEN_RAFT_COMMIT_LAG_MAX` | `64` | How many entries past the pipeline may be committed and not applied yet on the leader before it stops planning new ones. Each is held in memory until then. |
+| `QUEEN_WARM_CONCURRENCY` | `64` (1 to 512) | How many reads bring rows the planner will need from the disk into memory at once, ahead of a command. It matters when the store is larger than its cache. |
 | `QUEEN_RAFT_DEDUP_INDEX` | `txns` | How each append's `transactionId` hashes are indexed: `txns` (one row per append), `segment` (read back from the queue log) or `rows`. |
 | `QUEEN_RAFT_ROWS_WINDOW` | on | A push's index row leaves memory when it leaves the queue's dedup window (never before 900 s), whether or not the message is still retained; older messages are read through the queue log's own index. Needs cluster version 6. Off: a row stays for as long as its message. |
 | `QUEEN_QLOG_DIRX` | on | Keep the directory that says which file of a queue log holds a partition's offsets, so a read of an old message does not ask every file. Off: no new directory file is built. |
 | `QUEEN_QLOG_HASH_SIDECARS` | on | Write a hash sidecar beside each sealed queue-log file (about 16 bytes a message), so a restart refills the dedup rows without reading the files. Off: a restart reads every file the rows need, and existing sidecars are not used. |
+| `QUEEN_QLOG_HASH_SIDECARS_HOLD_MB` | `1024` (1 GiB) | How much of a log stays in the page cache while its closed files wait for their sidecars, so that writing those doesn't read the disk. The system can take these pages back. `0` turns it off. |
 
 ### Admission
 
@@ -266,6 +277,7 @@ What each one bounds, and what a client gets when it is full, is on
 | `QUEEN_MEMGUARD_SOFT_PCT` | `70` | Past this share of the limit, large reads go one at a time. |
 | `QUEEN_MEMGUARD_HARD_PCT` | `80` (never under the soft level) | Past this share, writes that grow the stored state answer 429, a pop does not wait, and no dead letter is filed. |
 | `QUEEN_MEMGUARD_HOLD_MS` | `10000` | How long memory stays under a level before the guard leaves it. `0`: no hold. |
+| `QUEEN_STORE_CACHE_MB` | 30% of the memory, at least 64 | The rows of partitions, cursors, KV and timers kept in memory; the others are read from the store's file. `0`: no limit. `QUEEN_STORE_CACHE_BYTES` sets it in bytes and wins. `QUEEN_STORE_CACHE=0` keeps every row in memory, as 2.12 did. |
 | `QUEEN_MAX_CONNECTIONS` | 20,000 on a node of 6 GiB or more, fewer below, never under 1,000 | Open connections on the broker port. |
 | `QUEEN_ANSWER_BUDGET_MB` | 12% of the memory, 32 MiB to 4 GiB | Bytes of answers being written at once: pops, fetch, feed, pages, KV lists, Kafka fetches. An answer under 16 KiB takes none. |
 | `QUEEN_ANSWER_BUDGET_FREE_PCT` | `50` | The budget for answers being written never hands out more than this share of the memory free now. `0`: its whole size, whatever the memory. |
@@ -274,6 +286,8 @@ What each one bounds, and what a client gets when it is full, is on
 | `QUEEN_HTTP_WRITE_STALL_MS` | `30000` | A client that takes none of any other answer for this long is disconnected. `0` turns it off. |
 | `QUEEN_HEAVY_READS_MAX` | `32` | Large reads served at once (pages, listings, status). |
 | `QUEEN_DATA_READS_MAX` | `64` | Feeds and fetches reading at once; one holds its slot while it reads, not while it waits for data. |
+| `QUEEN_FETCH_READ_MS` | `500` | How long a fetch goes on reading once it has something to answer, a Kafka Fetch included. |
+| `QUEEN_LIST_READ_TIMEOUT_MS` | `20000` | How long a list waits for the parts of the other sub-clusters. A part that's missing then is [named in the answer](/reference/http/#lists-over-several-sub-clusters). |
 | `QUEEN_FETCH_CEILING_BYTES` | `67108864` (64 MiB) | The most one `POST /api/v1/fetch` returns, whatever its `maxBytes`. |
 | `QUEEN_BODY_FREE_KB` | `8` | A request body this size or smaller takes no budget. |
 | `QUEEN_DRAIN_BODY_BUDGET_MB` | 4% of the memory, 16 MiB to 512 MiB | Larger bodies of acks, lease renewals and deletes being read and handled at once. |
@@ -304,7 +318,7 @@ What each one bounds, and what a client gets when it is full, is on
 
 | Variable | Default | Effect |
 |---|---|---|
-| `QUEEN_RAFT_CLIENT_OFFLOAD` | on | Every node serves its own clients and sends the leader only prepared commands. Off, a follower forwards whole HTTP requests. Required for `QUEEN_RAFT_GROUPS` above 1. |
+| `QUEEN_RAFT_CLIENT_OFFLOAD` | on | Every node serves its own clients and sends the leader only prepared commands. Off, a follower forwards whole HTTP requests. Sub-clusters need it on, and so does `QUEEN_RAFT_GROUPS` above 1. |
 | `QUEEN_RAFT_FOLLOWER_ANSWER_AT_DONE` | on | A follower answers a push or an ack once it knows the entry committed, before applying it. Pops and pushes with a duplicate still wait for the local apply. |
 | `QUEEN_RAFT_FWD_STREAMS` | `4` (1 to 64) | Long-lived streams a follower forwards prepared commands over. |
 | `QUEEN_RAFT_CLUSTER_VERSION_MS` | `1000` | How often the leader compares the cluster's data format version with what every member reads, and raises it once all read the new one. A raise is one-way: older builds refuse the data from then on. `0` never raises it, which keeps a rollback open while a new release bakes. |
@@ -318,15 +332,17 @@ What each one bounds, and what a client gets when it is full, is on
 
 The nine `QUEEN_LINK_*` variables in the table above set up a
 [standby cluster](/manage/standby/) and what its source keeps for it. That page says
-what each one does. A cluster with none of them set is neither a standby nor read by one.
+what each one does. A cluster with none of them set is neither a standby nor read by one. A standby
+with sub-clusters can take one more, `QUEEN_CATALOG_LINK_SOURCE`, when its catalog follows another
+address than sub-cluster 0 does.
 
 ### Apply and storage
 
 | Variable | Default | Effect |
 |---|---|---|
 | `QUEEN_RAFT_APPLY_SHARDS` | `4` (at most 64) | Threads that apply partition-keyed effects in parallel. Node-local: the replicated state is the same at every value. |
+| `QUEEN_RAFT_APPLY_WARM_THREADS` | `24` (at most 64) | Threads that read the rows an entry will change before it's applied, when they aren't in the store's cache. `0` reads them while applying. |
 | `QUEEN_RAFT_DURABLE_EVERY_MS` | `250` | How often the store checkpoint is written to disk. It bounds what a restart replays; no answer waits for it. |
-| `QUEEN_RAFT_DURABLE_EVERY_BYTES` | `268435456` (256 MiB) | ...or after this many bytes, whichever comes first. |
 | `QUEEN_RAFT_DURABLE_PHASE_MS` | from the node's raft id | Where in that period a node of a cluster writes its checkpoint, so that the nodes do not all write theirs at the same instant. A number of milliseconds sets it; `off` leaves the node on its own timer. |
 | `QUEEN_RAFT_CHECKPOINT_FLUSH_STEP_MB` | `8` | The megabytes of the store file a checkpoint hands to the disk at a time before its sync, so that the raft log's own sync does not wait behind the whole checkpoint. `0` hands it over in one go. Linux only. |
 | `QUEEN_RAFT_CHECKPOINT_TXNS` | unset | From cluster version 7, a checkpoint writes a push's index row without the 16-byte hashes of its `transactionId`s: they are in the push's message record in the queue log, which is kept as long as the row, and a boot puts them back from there before it replays ([storage](/architecture/storage/)). `whole` writes them into the checkpoint, as before 2.4.0. With the `txns` dedup index and the queue logs on only. |
@@ -336,6 +352,7 @@ what each one does. A cluster with none of them set is neither a standby nor rea
 | `QUEEN_QLOG_SHARDS` | `0` (0 to 4096) | Shared queue logs. `0` gives every queue a log of its own; `K` maps every queue onto one of K shared logs, the layout for thousands of queues: a write fsyncs at most K files, and files fill at the rate of all the queues in them. Read only when the data directory is created. |
 | `QUEEN_QLOG_COMPACT_MIN_DEAD_PCT` | unset | Rewrite a sealed file once this percentage of it is dead; the raft entries it carries count as dead. Unset: a per-queue log file on its first dead message or once half of it is entries, a shared one at 50%. |
 | `QUEEN_QLOG_RECLAIM_BOOST` | `4` | How many times bigger a reclaim pass is, in files judged, partitions looked up, time and rewrites, while the last pass left work (it ran out of its budget, or rewrote a file). 1 to 64; `1` keeps every pass at 256 files, 200 ms and one rewrite. |
+| `QUEEN_QLOG_REWRITE_GRACE_MS` | `60000` | How long a file worth rewriting waits first. Most such files die whole within that minute, and a dead file is deleted without copying anything. `0` rewrites at once. |
 | `QUEEN_QLOG_SEAL_AGE_S` | `600` | An active file holding data this old is sealed so retention can reclaim it, once retention has a dead message in it or it holds an eighth of a full file; `0` never seals by age. |
 | `QUEEN_QLOG_READ_AHEAD_MB` | `1` | When a fetch finds a record out of the page cache, the kernel is asked for that record and for this many MiB of the partition's records after it. `0` turns it off. |
 | `QUEEN_QLOG_ENTRY_HASHES` | unset | From cluster version 7, an entry record leaves out the `transactionId` hashes of the appends whose message records are written with it, in the same log and the same write; a read puts them back from those records and checks the result against the entry record's checksum ([storage](/architecture/storage/)). `keep` writes them in the entry record, as before 2.4.0. |
@@ -345,6 +362,7 @@ what each one does. A cluster with none of them set is neither a standby nor rea
 | `QUEEN_STORE_REPACK_ROWS_PER_S` | `100000` | The repack's pace, at most 1,024 rows under one table lock. |
 | `QUEEN_EXIT_ON_STORAGE_ERROR` | on in the broker, off in the embedded library | When the operating system refuses a write (no space, no file descriptor, an I/O error), the broker logs a `STORAGE ERROR` line and exits 75 to be started again. Off, it stays up and stopped until someone restarts it. |
 | `QUEEN_BOOT_MIN_FREE_MB` | `256` | At start, the node waits for this much free space on its data directory's file system before it opens its store. |
+| `QUEEN_BOOT_WAIT_S` | `30` | How long a starting node waits for its data directory and its ports while another process has them, such as the node it replaces. `0`: no wait. |
 | `QUEEN_RAFT_RETENTION_SCAN_PER_S` | `50000` | Partitions the leader's retention scanner walks per second. |
 | `PARTITION_CLEANUP_SECONDS` | unset | How long a partition that retention has emptied (no message, no dead letter, no lease) must go unwritten before it is deleted, in seconds, at least 60. Unset, `PARTITION_CLEANUP_DAYS` (30) applies. Never shorter than the queue's dedup window (at least 900 s), so a repeated push still finds the partition's hashes. A workload that opens a partition per entity (a trace, a session) keeps fewer of them with a short age. |
 
@@ -357,7 +375,7 @@ what each one does. A cluster with none of them set is neither a standby nor rea
 | `QUEEN_RAFT_METRICS` | on | The pipeline timing and admission families on `/metrics/prometheus`. |
 
 The Kafka facade's own settings (`QUEEN_KAFKA_ADDR`, `QUEEN_KAFKA_ADVERTISED_ADDR`,
-`QUEEN_KAFKA_PEERS`, SASL, the dedup window of the topics it creates) are in the
+`QUEEN_KAFKA_PEERS`, SASL, the dedup window and the namespaces of the topics it creates) are in the
 [Kafka reference](/reference/kafka/#settings).
 
 ## Embedded proxy

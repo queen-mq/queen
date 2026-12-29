@@ -60,6 +60,7 @@ const FEATURE_DOCS: Record<string, string> = {
   "Tenants, API keys and quotas": "/manage/tenants/",
   Encryption: "/writing-applications/queues/#every-option",
   "Replicated with Raft": "/architecture/raft/",
+  "Scales out with sub-clusters": "/manage/sub-clusters/",
   "A standby cluster": "/manage/standby/",
   "A plain HTTP and JSON interface": "/writing-applications/clients/",
   "The console": "/manage/upgrades-monitoring/",

@@ -74,6 +74,10 @@ sourceOfTruth:
 # carries each voter's storage health on the raft state call (a field a 2.11 node ignores);
 # store/heed_store.rs counts a RAM keyspace's rows for the dead-letter ceiling. Nothing this page
 # states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): the .seg files and their directories are gone, a node
+# locks its directory, sub-clusters keep their files in groups/g<n>, a file is rewritten once half
+# of it has been dead for QUEEN_QLOG_REWRITE_GRACE_MS, and the retention scan skips what cannot
+# expire yet (qlog/set.rs, retention_scan.rs). The page says so.
 ---
 
 A message is written once, in its queue's log files, and that write is what makes it durable: there is no second copy. We built it this way on purpose. An earlier design wrote every message twice, first in a consensus log and then in a segment file. Now the bytes that make a message durable are the bytes a pop reads back.
@@ -95,10 +99,12 @@ Everything a node knows is in one directory:
   traces/data.mdb          message traces (LMDB)
   raft/                    cluster only: vote, members, what is kept for an away node
   snapshots/               a snapshot from the leader, waiting for the next start
-  seg/  log/               almost empty, from an earlier design
   local.db  dash.db        this node's own metrics and dashboard data
-  groups/g1/               the same tree for each extra raft group
+  catalog-copy.json        with sub-clusters: this node's copy of the catalog
+  groups/g4095/            with sub-clusters, on sub-cluster 0: the catalog's own log
 ```
+
+On a node of sub-cluster 3 the messages and the state are in `groups/g3/`, with the same tree inside. A node locks its directory while it runs, so a second broker can't open it by mistake.
 
 A closed file never changes again. Payloads of 512 bytes or more are compressed with zstd, when it saves at least a tenth. With thousands of queues, `QUEEN_QLOG_SHARDS` puts them all into a few shared logs, so a write syncs a few files instead of thousands.
 
@@ -143,7 +149,7 @@ The next record (474 bytes, at 0x92) has the same seq, 11: it is the log entry i
 
 ## How retention works
 
-Retention is decided once, on the leader, like every write. A scanner walks all the partitions (50,000 a second) and proposes what can go. The planner checks each proposal and logs watermarks: below one the messages are gone, below another their dedup records are gone. A partition that is empty, with no dead letter, no lease and no write for the cleanup age, is deleted.
+Retention is decided once, on the leader, like every write. A scanner walks the partitions (50,000 a second) and proposes what can go. For every 2,048 partitions it remembers when the next message can expire, and skips them until then. The planner checks each proposal and logs watermarks: below one the messages are gone, below another their dedup records are gone. A partition that is empty, with no dead letter, no lease and no write for the cleanup age, is deleted.
 
 Moving a watermark frees no disk by itself. Each node then frees its own files, one whole file at a time.
 
@@ -151,13 +157,13 @@ Moving a watermark frees no disk by itself. Each node then frees its own files, 
 
 ## Rewriting a file
 
-A closed file with no live record is deleted. A closed file that is partly live is rewritten: the node copies only the live records into a new file, without stopping the writes, and swaps it in. A queue's own file is rewritten at its first dead message, a shared file when half of it is dead.
+A closed file with no live record is deleted. A closed file that is partly live is rewritten: the node copies only the live records into a new file, without stopping the writes, and swaps it in. That happens when half of the file has been dead for a minute (`QUEEN_QLOG_REWRITE_GRACE_MS`), because most files die whole shortly after.
 
 The active file is never touched, and neither is a file that recovery or a node that is behind still needs. One pass looks at up to 256 files, for at most 200 ms, and rewrites at most one file; while work is left, the next pass is four times bigger. An active file with data older than 10 minutes is closed early, so retention can reach it, when it holds a dead message or is an eighth full.
 
 <Fig id="file-rewrite" caption="Reclaim: dead files deleted, partly live files rewritten." />
 
-<Why>a file is the unit the disk gives back. Rewriting a file with only its live records gives back the space of the dead ones without waiting for the whole file to die, and the small passes keep the rewrite from slowing down the writes.</Why>
+<Why>A file is the unit the disk gives back. Rewriting a file with only its live records gives back the space of the dead ones without waiting for the whole file to die, and the small passes keep the rewrite from slowing down the writes.</Why>
 
 ## Headers and links in a frame
 

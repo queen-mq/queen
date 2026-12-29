@@ -43,6 +43,9 @@ sourceOfTruth:
 # returns a fetch's records with their room in the answers budget; planner/push.rs answers a push
 # into a queue being deleted 503 retry and creates no partition under a name still being swept.
 # Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): one leader per namespace, not per tenant (groups.rs,
+# txn.rs): the page says how a cluster grows and that one namespace does not split. push.rs and
+# admin.rs change nothing it states.
 ---
 
 For application workloads, QueenMQ is usually the better fit: services processing events per customer, order, or conversation, microservices handing work to each other, and stateful steps that must commit cleanly as a unit. The main exception is a raw firehose pushing millions of messages per second across a few thousand partitions or fewer, where Kafka and Pulsar pull ahead.
@@ -56,11 +59,11 @@ For application workloads, QueenMQ is usually the better fit: services processin
 
 ## The firehose
 
-Because a single Raft leader orders all writes for a queue, adding more nodes doesn't raise the write ceiling of one queue. On three 24-vCPU nodes with local NVMe, a single queue with 1,000 partitions sustained 3,000,000 msg/s at 15 ms p99 and 5,000,000 msg/s at 87 ms, and topped out before 5,500,000, with every write fsynced to two disks before returning. On the same hardware, Kafka sustained around 8,000,000 msg/s on one topic at roughly 12 ms p99 by confirming writes from memory without an `fsync`. That advantage disappears as partition counts climb: at 10,000 partitions Kafka used twice QueenMQ's CPU, and it couldn't sustain 50,000. Full runs are in [QueenMQ vs Kafka, Pulsar, and Redpanda](/benchmarks/queen-vs-kafka/).
+One leader orders all the writes of a queue. A cluster grows with [sub-clusters](/architecture/sub-clusters/), three nodes at a time, and we've measured 48.9 million msg/s on sixty of them ([how](/benchmarks/sub-clusters/)). But a queue lives in one sub-cluster, so more nodes don't raise the ceiling of a single queue. With QueenMQ 2.4 on three 24-vCPU nodes with local NVMe, a single queue with 1,000 partitions sustained 3,000,000 msg/s at 15 ms p99 and 5,000,000 msg/s at 87 ms, and topped out before 5,500,000, with every write fsynced to two disks before returning. On the same hardware, Kafka sustained around 8,000,000 msg/s on one topic at roughly 12 ms p99 by confirming writes from memory without an `fsync`. That advantage disappears as partition counts climb: at 10,000 partitions Kafka used twice QueenMQ's CPU, and it couldn't sustain 50,000. Full runs are in [QueenMQ vs Kafka, Pulsar, and Redpanda](/benchmarks/queen-vs-kafka/).
 
-Transactions share the same single-leader ceiling per tenant. Since 2.9, the leader plans non-overlapping transactions in parallel across multiple threads, reaching 24,000–28,000 ten-message transactions per second on 22-vCPU NVMe nodes (and 1.5M msg/s in 100-message transactions on 2.12 with 24 vCPU; see [transaction benchmarks](/benchmarks/transactions/)). Adding more Raft groups scales throughput across tenants, not within a single tenant. If one tenant needs higher pure message-only transaction throughput spread across brokers, look at Pulsar.
+Transactions have the same ceiling per sub-cluster. The leader plans non-overlapping transactions in parallel across multiple threads, reaching 24,000–28,000 ten-message transactions per second on 22-vCPU NVMe nodes (and 1.5M msg/s in 100-message transactions on 2.12 with 24 vCPU; see [transaction benchmarks](/benchmarks/transactions/)). Several applications scale by living in several sub-clusters. If one application alone needs more than one leader's worth of transactions, and they carry only messages, look at Pulsar.
 
-<Why>One leader per tenant is what lets a multi-queue transaction commit as a single log entry with no two-phase commit coordinator. That's the core tradeoff: a per-tenant write ceiling in exchange for steps that can never break halfway.</Why>
+<Why>One leader per namespace is what lets a multi-queue transaction commit as a single log entry with no two-phase commit coordinator. That's the core tradeoff: a write ceiling per application in exchange for steps that can never break halfway.</Why>
 
 ## Workloads that look like another tool's (and how QueenMQ handles them)
 
@@ -74,8 +77,9 @@ Teams often assume these patterns require a different system, even though QueenM
 
 ## Limits you design around
 
-Three limits are built into QueenMQ's model, and each has a straightforward workaround:
+Four limits are built into QueenMQ's model, and each has a straightforward workaround:
 
 - **Partitions are strictly sequential.** Events for a single entity run one step at a time, in order. Parallelism comes from having many active partitions. If a single entity is too hot for one worker, split it into finer-grained partitions (for example, individual line items instead of the whole order).
 - **Delivery is at-least-once.** State changes inside QueenMQ are exactly-once through transactions and deduplication, but external API calls still need their own idempotency keys. No broker can eliminate that over a real network.
+- **A namespace fits behind one leader.** Its queues, state and timers live in one sub-cluster and can't be split over two. Give services that rarely commit together [namespaces of their own](/writing-applications/namespaces/) from the start, so you can move them apart later.
 - **Ephemeral queues aren't durable.** They live in RAM, so a node crash loses whatever they held. Use them for short-lived request/reply traffic, and use regular queues for anything that has to survive a crash.

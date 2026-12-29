@@ -32,6 +32,9 @@ sourceOfTruth:
 # waits, it does not die): replicator/local.rs exits 75 on a refused fsync; raft/mod.rs carries each
 # voter's storage health on the raft state call (a field a 2.11 node ignores). Nothing this page
 # states changes.
+# sourceOfTruth re-read 2026-12-29 (3.0): replicator/raft/mod.rs and local.rs: a data group
+# started with QUEEN_RAFT_FORCE_RECOVER or QUEEN_RESTORED asks the others before it serves. The
+# page has a section on a cluster with sub-clusters, run on six nodes.
 ---
 
 Three nodes protect you from losing a machine, not from a mistake: a deleted queue or a retention that was too short reaches every node as faithfully as a good write. A backup is the copy that lives outside the cluster. [Recovery](/manage/recovery/#backups) says it in short; this page has every command.
@@ -44,7 +47,7 @@ The data directory (`QUEEN_RAFT_DIR`) is a node's whole state: the messages (`ql
 
 Two things are not in it: ephemeral queues, which live in memory, and the settings (`QUEEN_RAFT_TOKEN`, the JWT and proxy secrets, `QUEEN_ENCRYPTION_KEY`). Keep the encryption key apart, with the same care: without it the payloads of encrypted queues cannot be read, and a node started with another key hands out the ciphertext without an error.
 
-<Why>a copy that freezes the directory at one instant is what a power cut leaves behind, and QueenMQ survives a power cut without losing an acknowledged write. So any tool that copies the directory at one instant takes a consistent backup.</Why>
+<Why>A copy that freezes the directory at one instant is what a power cut leaves behind, and QueenMQ survives a power cut without losing an acknowledged write. So any tool that copies the directory at one instant takes a consistent backup.</Why>
 
 ## Take one
 
@@ -73,7 +76,7 @@ kill -CONT "$PID"          # thaw whether or not the copy worked
 # Freeze the container, copy its volume through a helper container, thaw.
 docker pause queen
 docker run --rm --entrypoint tar -v queen-data:/data:ro -v /backup:/backup \
-  ghcr.io/queen-mq/queen:2.12.3 -C /data -cf "/backup/queen-$(date -u +%Y%m%dT%H%MZ).tar" .
+  ghcr.io/queen-mq/queen:3.0.0 -C /data -cf "/backup/queen-$(date -u +%Y%m%dT%H%MZ).tar" .
 docker unpause queen
 ```
 
@@ -174,7 +177,40 @@ q queen-0 /api/v1/system/raft/membership/promote -X POST -H 'content-type: appli
 
 If the copy comes from a node that once ran a forced recovery, node 1 refuses to start: move `raft/force_recovered.json` out of the restored directory first.
 
-<Why>the cluster comes back at the moment of the copy, consumers included: what they acked after it is delivered again. Producers can push what was lost again, and deduplication writes only what is missing, within the queue's dedup window.</Why>
+<Why>The cluster comes back at the moment of the copy, consumers included: what they acked after it is delivered again. Producers can push what was lost again, and deduplication writes only what is missing, within the queue's dedup window.</Why>
+
+## A cluster with sub-clusters
+
+Each [sub-cluster](/architecture/sub-clusters/) has its own data, so take one copy of one node **in every sub-cluster**. The copies don't have to be from the same moment.
+
+A lost sub-cluster comes back from its copy alone, while the others keep working. The steps are the ones above, with one addition: name the raft group in the membership calls. For sub-cluster 1:
+
+1. Unpack the copy as node 1's data directory. Start node 1 with all its settings plus `QUEEN_RAFT_FORCE_RECOVER=1`. Its log ends the check with `the restore check is done`.
+2. Restart it without the variable.
+3. Start nodes 2 and 3 on empty directories with `QUEEN_RAFT_JOIN=true`. Add them with `?group=1`:
+
+   ```bash
+   A=http://10.0.1.11:6632/api/v1/system/raft/membership
+   curl -s -X POST "$A/learners?group=1" -H 'content-type: application/json' \
+     -d '{"id":2,"raft":"10.0.1.12:7400","http":"10.0.1.12:6632"}'
+   curl -s -X POST "$A/learners?group=1" -H 'content-type: application/json' \
+     -d '{"id":3,"raft":"10.0.1.13:7400","http":"10.0.1.13:6632"}'
+   curl -s -X POST "$A/promote?group=1" -H 'content-type: application/json' -d '{"ids":[2,3]}'
+   ```
+
+Sub-cluster 0 also holds the catalog, and its copy brings back both. In step 3, add the nodes twice: once with `?group=0`, once with `?group=catalog`.
+
+Namespaces may have moved since the copy was made. Before it serves anything, the restored sub-cluster asks the others:
+
+| The namespace | What happens |
+| --- | --- |
+| Was here at the time of the copy, and still is | It goes back to the moment of the copy. |
+| Moved away since | Nothing. It lives in the other sub-cluster, with all its data. |
+| Moved here since | The copy doesn't have it, so it isn't served: pushes are refused and pops are empty. If the move is less than an hour old, get it back from the sub-cluster it came from: `queenctl cluster move-take-back <move id> --accept-loss`. |
+
+A sub-cluster of one node needs no forced recovery. Start it on its copy with `QUEEN_RESTORED=1`, so that it makes the same check, and remove the setting afterwards.
+
+<Why>One sub-cluster goes back in time and the others don't. A transaction that crossed two of them after the copy is then missing in the restored one only. Producers and consumers fill the gap the usual way: a repeated push writes only what is missing, and a repeated step is a duplicate where it's already done.</Why>
 
 ## Limits
 

@@ -226,6 +226,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-10 (78640e7ba, the Nodes tab's network charts in Mb/s): clusterRows.js
 # draws the network and the Raft port in bits a second, which they had been since 4ad0e534b everywhere
 # but those two charts: the sentence on the Nodes tab says so instead of "the bytes on its Raft port".
+# sourceOfTruth re-read 2026-12-29 (3.0): health, versions, metrics and the console's Cluster page
+# as they are in 3.0 (health_score.rs, handlers/raft.rs, raft/mod.rs, metrics.rs,
+# app/src/pages/cluster). The page has a section on the way from 2.12 and a table of formats, both
+# from upgrades we ran.
 ---
 
 ## Upgrade one node at a time
@@ -239,7 +243,7 @@ echo "QUEEN_VERSION=<new-version>" >> .env
 for n in 1 2 3; do docker compose up -d --wait queen-$n; done
 ```
 
-We rolled three nodes from 2.5.0 to 2.6.0 this way in 18 seconds. Every message pushed before the roll was there after it, and pushing one of them again was answered `duplicate`: the deduplication memory survived too.
+We rolled three nodes from 2.12.2 to 3.0 this way while a client pushed a message every 100 ms. All 425 were stored, 423 of them at the first try, and the longest gap between two was one second. Pushing an old one again returned `duplicate`: the deduplication memory survived too.
 
 On your own machines, do the same by hand, one machine at a time:
 
@@ -259,17 +263,42 @@ kubectl -n queen patch queencluster queen --type merge \
 
 (The first line is for the manifest, the second for the operator.) A single node has no one to take over: its upgrade is a stop and a start, a few seconds without service. Give the stop 60 seconds, because pops that are waiting for messages may take up to 30 seconds to finish.
 
-While 2.11 and 2.12 nodes run side by side, a queue's DELETE sent to a 2.11 node while a 2.12 node leads answers 503: send it again, or to a 2.12 node. A 2.12 leader removes a queue's partitions before its name, and refuses the delete in one step that a 2.11 node sends while the queue still has partitions.
+A cluster with [sub-clusters](/manage/sub-clusters/) is upgraded the same way, one node at a time inside each sub-cluster. Two sub-clusters can go at the same time: each keeps its own majority.
 
-<Why>two nodes of three must be up for anything to commit. One node at a time, each one healthy before the next, keeps two up at every moment, and the clients see at most a slower answer.</Why>
+<Why>Two nodes of three must be up for anything to commit. One node at a time, each one healthy before the next, keeps two up at every moment, and the clients see at most a slower answer.</Why>
+
+## From 2.12 to 3.0
+
+The upgrade is the same roll, and your clients can stay as they are. Four things are different:
+
+- **A mistyped setting stops the start.** A node used to take the default in silence. Now the start ends and names every wrong value: an on/off setting takes `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`, and a number takes digits only. Try your settings on one test node first.
+- **25 old settings are gone.** They turned off code that no longer exists. The node names the ones you still set, and starts. Only a data directory written with `QUEEN_RAFT_QLOG=0` is refused, untouched.
+- **A proxy of your own needs one more setting.** With `QUEEN_TENANCY_HEADER=1`, set `QUEEN_KV_TRUSTED_PROXY=1` too, or the node doesn't start.
+- **The way back closes when the last node runs 3.0**, unless you hold it open as below.
+
+The smaller changes are in the [changelog](/reference/changelog/). The cluster keeps its one leader until you [add a sub-cluster](/manage/sub-clusters/).
 
 ## The way back
 
 A release can change how data is written. It does so only when every node runs it: until the last node is upgraded, the cluster keeps writing the old format, and the new feature stays off. The format is the `clusterVersion` in `/health`. While it has not moved, you can go back by starting the old release on the same data. Once it moves, an older release refuses to start on that data.
 
-To keep the way back open while a new release proves itself, set `QUEEN_RAFT_CLUSTER_VERSION_MS=0` on every node: the version then never moves. Remove the setting when you decide to stay, and the version moves within a second. 2.5.0, 2.6.0, 2.7.0, 2.7.1, 2.8.0 and 2.8.1 write the same format (version 7). 2.9.0 writes version 8 once every node runs it: until then, headers and routing are refused with `cluster_version`. 2.10.0, 2.11.0 and 2.12.0 write the same version 8.
+To keep the way back open while a new release proves itself, set `QUEEN_RAFT_CLUSTER_VERSION_MS=0` on every node: the version then never moves. Remove the setting when you decide to stay, and the version moves within a second.
 
-<Why>a rolling upgrade means old and new nodes run side by side for a while. If a new node wrote something an old node cannot read, the old node would stop. Waiting for the last node is what makes the roll safe in both directions, up to the moment you choose.</Why>
+| Releases | `clusterVersion` | What waits until every node runs them |
+| --- | --- | --- |
+| 2.5.0 to 2.8.1 | 7 | |
+| 2.9.0 to 2.12.3 | 8 | Headers and routing |
+| 3.0.0 | 10 | Placing and moving namespaces, sub-clusters |
+
+We tried it on three nodes: 2.12.2, then 3.0 with the setting at `0`, then 2.12.2 again on the same data. The 150 messages pushed at the three stages were all read, once each. Then we let the version move, and 2.12.2 refused to start:
+
+```text
+FATAL: raft storage failed to open: ... this build reads effect catalogue version 8, and the cluster
+this store belongs to writes version 10 (§12.8): run a release that reads it (the one the other nodes
+run), never an older one
+```
+
+<Why>A rolling upgrade means old and new nodes run side by side for a while. If a new node wrote something an old node cannot read, the old node would stop. Waiting for the last node is what makes the roll safe in both directions, up to the moment you choose.</Why>
 
 <Fig id="rolling-upgrade" caption="A rolling upgrade, and when the data format moves." />
 
@@ -278,6 +307,8 @@ To keep the way back open while a new release proves itself, set `QUEEN_RAFT_CLU
 Every node serves three things on port 6632: the dashboard at `/`, its health at `/health`, and its metrics at `/metrics/prometheus`. Each one describes the node that answered, so probe and scrape every node at its own address, never through a load balancer.
 
 **The dashboard.** For an operator, its Cluster page's **In this cell** card, beside every tab, says which node leads and in which term, and the version every node runs (each version, marked, while they differ). It opens on its **Health** tab when the broker answers the health score (below), and its **Nodes** tab lists every node: its role, how long it has been up (or its version, while the nodes run more than one), its CPU, memory and disk, how far it is behind the leader and when the leader last heard from it. Its **Log and store** tab lists, for each node, the last entry it applied, its Raft log's size and files, the size of its store's map, how much of it is used (from 85% the node refuses writes) and how many readers it has. A node's details add its version and addresses, what fills its disk, and how much is committed or durable behind the entry it applied. An operator also has six numbers in the bar across the top of every page (in the menu on a phone), after the health score: the highest CPU and memory of any node, the fullest disk, the network of all nodes, the commits a second and how many voters vote. A yellow ring marks the CPU, memory, disk or voting number when it needs you, and the score from act today. They open Cluster's Health tab. Queues' tabs, Streams, Connectors and Workload share one namespace: picked on one, it holds on the others, and the address keeps it.
+
+In a cluster with sub-clusters the Cluster page has three tabs more. **Sub-clusters** lists each one with its nodes, its leader, its traffic, what it stores and its busiest node. **Namespaces** says which sub-cluster each one lives in, and which ones share transactions across two. **Moves** shows every move, its step and its pause, and the moves the cluster suggests. The Nodes and Log and store tabs, the health score and the six numbers cover the nodes of every sub-cluster.
 
 The Nodes tab also charts each node over the time window, the leader's line bright: its CPU, memory, disk use, network in and out (Linux only), its Raft port in and out, both in bits a second (Mb/s, Gb/s), and its connections. The **Log and store** tab charts its commits, its transactions, its Raft log's size and how full its store's map is. A node's details add its disk reads and writes, and its Raft traffic by channel: `replication` (the leader's appends), `forward` (client commands a follower hands to the leader), `snapshot`, `link` (a standby cluster's reads) and `control` (votes, membership). The figures are averages over the metrics interval (`METRICS_FLUSH_MS`, 60 s), and the Raft traffic counts message bodies, so it reads a little below the network.
 
@@ -297,15 +328,15 @@ The same problems head the Nodes tab, over its rows, each with why. The six numb
 
 **The health score.** `GET /api/v1/status/health` sums all of this up in one number from 0 to 100, with every check behind it: the cluster (60 points: leader, voters, replication, memory, disk, refusals, setup), its capacity (20: CPU over 10 minutes, connections, waiting pops) and the asking tenant's queues (20: the oldest unread message, the backlog in minutes of work, ack failures). A cluster problem, or unread messages close to their queue's retention, set the number on their own. 90 and above is fine, 70 watch, 40 act today, 10 act now, under 10 down. Each reason says what it measured, against which line, in one sentence. A tenant's users get the same number, with the cluster's reasons about "a node" and no node's name, release or figures. The fields are on [HTTP](/reference/http/#health-score). The dashboard reads it once a minute: first in the bar across the top, and in full on Cluster's Health tab, with its four parts, what lowers it against its lines, and the checks that are fine.
 
-<Why>a cell in trouble is trouble for every queue on it. A follower that falls behind or a snapshot that runs for minutes shows here before it shows as latency.</Why>
+<Why>A cell in trouble is trouble for every queue on it. A follower that falls behind or a snapshot that runs for minutes shows here before it shows as latency.</Why>
 
 **/health.** It answers 200 `healthy` when the node knows a leader, is less than two seconds behind, and the leader has heard from a majority in the last five seconds. Otherwise it answers 503 `settling`.
 
 ```bash
 curl -s http://10.0.0.13:6632/health
-{"status":"healthy","engine":"raft","version":"2.12.3",
+{"status":"healthy","engine":"raft","version":"3.0.0",
  "raft":{"role":"leader","leader":true,"term":1,"applied":5,"commit":5,"lag":0,
-  "quorumAckMs":8,"storageReady":true,"clusterVersion":8,"kinds":8,
+  "quorumAckMs":8,"storageReady":true,"clusterVersion":10,"kinds":10,
   "apply":{"failure":null,"skipped":[]}}}
 ```
 
@@ -317,6 +348,8 @@ curl -s http://10.0.0.13:6632/health
 | `quorumAckMs` | small | Milliseconds since the leader last heard from a majority. It grows when the majority is lost. |
 | `apply.failure` | null | The entry that stopped this node, if one did (see [Recovery](/manage/recovery/)). |
 | `clusterVersion`, `kinds` |  | The format the cluster writes, and the newest this build can read. |
+
+In a cluster with sub-clusters, `/health` is about the node's own sub-cluster: a node of sub-cluster 1 stays healthy while sub-cluster 0 has no leader.
 
 Use `/health` for readiness. Use a plain TCP check on port 6632 for liveness, never `/health`: a 503 during an election is no reason to restart a node.
 
@@ -347,6 +380,8 @@ On a healthy cluster it answers in a few tens of milliseconds. The key expires a
 | `queen_uptime_seconds` | &lt; 300 | The node restarted. |
 | `queen_raft_traffic_bytes_total` | `channel="snapshot"`, `direction="sent"` rises | A member is being sent the whole store: minutes of the network. |
 
+A cluster with sub-clusters has a few more, with four alert rules ready to load: [Watch it](/manage/sub-clusters/#watch-it).
+
 For memory, compare the process's own memory with its limit (`container_memory_rss` on Kubernetes). The resident size also counts files the kernel keeps in its cache and drops before it runs out of memory.
 
 **Log lines.** A few lines deserve an alert of their own:
@@ -361,4 +396,4 @@ For memory, compare the process's own memory with its limit (`container_memory_r
 | `STORAGE ERROR: the operating system refused a write` | ERROR | Exit code 75: the disk is full, the open-file limit is reached, or the disk failed. The line says what to do. |
 | `the data directory's disk is too full to open the node safely` | WARN | The node waits at start for `QUEEN_BOOT_MIN_FREE_MB` (256) free. Grow the disk. |
 
-<Why>a cluster hides a failure well, which is the point of it, and also the danger: two nodes serve while the third is broken, and nobody notices until a second one goes. The probe and these alerts are how you notice while one failure is still free.</Why>
+<Why>A cluster hides a failure well, which is the point of it, and also the danger: two nodes serve while the third is broken, and nobody notices until a second one goes. The probe and these alerts are how you notice while one failure is still free.</Why>
