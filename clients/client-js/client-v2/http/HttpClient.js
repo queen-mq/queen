@@ -5,8 +5,11 @@
 import * as logger from '../utils/logger.js'
 import { binaryPushBody, transactionFrames, restoreResultOrder, PUSH_BINARY_CONTENT_TYPE } from './pushBinary.js'
 import { decodePopFrames, isPopFrames } from './popFrames.js'
-import { WRONG_GROUP_CODE } from './NamespaceRouter.js'
+import { ROUTES_PATH, WRONG_GROUP_CODE } from './NamespaceRouter.js'
 import { TokenSource } from '../utils/tokenSource.js'
+
+/** How long a node has to answer the router's question whether it is reachable. */
+const PROBE_TIMEOUT_MILLIS = 5000
 
 /**
  * The error a request ends with when its caller aborted it (a consumer being
@@ -424,9 +427,10 @@ export class HttpClient {
     }
   }
 
-  async #executeRequest(url, method, body = null, requestTimeoutMillis = null, signal = null, token = null, observe = null) {
+  async #executeRequest(url, method, body = null, requestTimeoutMillis = null, signal = null, token = null, observe = null, quiet = false) {
     if (signal?.aborted) throw callerAborted(method, url)
     const effectiveTimeout = requestTimeoutMillis || this.#timeoutMillis
+    const logFailure = quiet ? logger.log : logger.error
     logger.log('HttpClient.request', { method, url, hasBody: !!body, timeout: effectiveTimeout, host: this.#hostOverride ? this.#hostOverride.authority : undefined })
 
     const controller = new AbortController()
@@ -482,6 +486,8 @@ export class HttpClient {
 
       if (observe) {
         observe(response.headers)
+      } else {
+        this.#loadBalancer?.wakeRouter(response.headers)
       }
 
       // The broker granted the leases of a pop when it sent these headers. From
@@ -532,7 +538,7 @@ export class HttpClient {
           // Ignore JSON parse errors
         }
 
-        logger.error('HttpClient.request', { method, url, status: error.status, error: error.message, code: error.code })
+        logFailure('HttpClient.request', { method, url, status: error.status, error: error.message, code: error.code })
         throw error
       }
 
@@ -579,7 +585,7 @@ export class HttpClient {
         const timeoutError = new Error(`Request timeout after ${effectiveTimeout}ms`)
         timeoutError.name = 'AbortError'
         timeoutError.timeout = effectiveTimeout
-        logger.error('HttpClient.request', { method, url, error: 'timeout', timeout: effectiveTimeout })
+        logFailure('HttpClient.request', { method, url, error: 'timeout', timeout: effectiveTimeout })
         throw timeoutError
       }
       // undici reports every network-level failure as a bare TypeError "fetch
@@ -589,7 +595,7 @@ export class HttpClient {
         const cause = error.cause.code || error.cause.message || String(error.cause)
         error.message = `fetch failed (${cause})`
       }
-      logger.error('HttpClient.request', { method, url, error: error.message })
+      logFailure('HttpClient.request', { method, url, error: error.message })
       throw error
     } finally {
       signal?.removeEventListener('abort', abortFromCaller)
@@ -598,10 +604,16 @@ export class HttpClient {
   }
 
   async #requestWithRetry(method, path, body = null, requestTimeoutMillis = null, affinityKey = null, retryKind = null, signal = null, reqOpts = null) {
-    let lastError = null
+    // `firstError`: the first attempt was made already, and failed with it.
+    let lastError = reqOpts?.firstError ?? null
     const maxAttempts = reqOpts?.noFailoverRetry ? 1 : Math.max(1, this.#retryAttempts)
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    for (let attempt = lastError ? 1 : 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
+        const delay = this.#retryDelayMillis * Math.pow(2, attempt - 1)
+        logger.warn('HttpClient.retry', { method, path, attempt, delay, error: lastError.message })
+        await waitBeforeRetry(delay, signal, method, path)
+      }
       let baseUrl = null
       let group = 0
       let isRouted = false
@@ -636,13 +648,6 @@ export class HttpClient {
 
         if (isRouted) {
           this.#loadBalancer.routeFailed(baseUrl, false)
-        }
-
-        // Wait before retry (except on last attempt)
-        if (attempt < maxAttempts - 1) {
-          const delay = this.#retryDelayMillis * Math.pow(2, attempt)
-          logger.warn('HttpClient.retry', { method, path, attempt: attempt + 1, delay, error: error.message })
-          await waitBeforeRetry(delay, signal, method, path)
         }
       }
     }
@@ -727,6 +732,13 @@ export class HttpClient {
       }
     }
 
+    if (urls.length === 1) {
+      // One configured node, so no other to go to: it gets the attempts and
+      // the waits a client of one node has always made.
+      const firstError = attemptedUrls.has(urls[0]) ? lastError : null
+      return this.#requestWithRetry(method, path, body, requestTimeoutMillis, affinityKey, retryKind, signal, { firstError })
+    }
+
     for (let i = 0; i < urls.length; i++) {
       // Pass affinity key to load balancer for consistent routing
       const url = this.#loadBalancer.getNextUrl(affinityKey)
@@ -773,6 +785,15 @@ export class HttpClient {
 
     logger.error('HttpClient.failover', { method, path, error: 'All servers failed', attempted: attemptedUrls.size })
     throw lastError || new Error('All servers failed')
+  }
+
+  /**
+   * Read the routing map from the node at `baseUrl`, once: the router's
+   * question whether this client reaches it.
+   */
+  async readRoutesFrom(baseUrl, signal = null) {
+    const token = await this.#tokens.get()
+    return this.#executeRequest(baseUrl + ROUTES_PATH, 'GET', null, PROBE_TIMEOUT_MILLIS, signal, token, null, true)
   }
 
   #getUrl(affinityKey = null) {

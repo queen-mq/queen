@@ -36,10 +36,16 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace queen;
 using json = nlohmann::json;
@@ -277,6 +283,10 @@ public:
     }
 };
 
+std::shared_ptr<NamespaceRouter> router_of(const Queen& q) {
+    return q.get_http_client()->get_load_balancer()->namespace_router();
+}
+
 std::unique_ptr<Queen> make_ns_client(const std::vector<std::string>& urls,
                                       const NamespaceRoutingConfig& nr = NamespaceRoutingConfig(),
                                       bool use_string_strategy = false) {
@@ -291,11 +301,27 @@ std::unique_ptr<Queen> make_ns_client(const std::vector<std::string>& urls,
     cfg.retry_delay_millis = 1;
     cfg.enable_failover = true;
     cfg.timeout_millis = 5000;
-    return std::make_unique<Queen>(urls, cfg);
+    auto q = std::make_unique<Queen>(urls, cfg);
+    // It sleeps until an answer names a sub-cluster, which most of these
+    // nodes' answers do not.
+    router_of(*q)->start();
+    return q;
 }
 
-std::shared_ptr<NamespaceRouter> router_of(const Queen& q) {
-    return q.get_http_client()->get_load_balancer()->namespace_router();
+RouteHint queue_hint(const std::string& queue) {
+    RouteHint hint;
+    hint.queue = queue;
+    return hint;
+}
+
+// Every one of `urls` has answered `q` and gets the requests of `queue`.
+bool reaches(const Queen& q, const std::string& queue, const std::vector<std::string>& urls) {
+    std::set<std::string> seen;
+    return wait_for([&] {
+        if (auto routed = router_of(q)->route(queue_hint(queue))) seen.insert(routed->url);
+        return std::all_of(urls.begin(), urls.end(),
+                           [&](const std::string& url) { return seen.count(url) > 0; });
+    });
 }
 
 void push_invoices(Queen& q) {
@@ -483,7 +509,10 @@ void test_default_sticky_followers_and_fallback() {
 
     // Default NamespaceRoutingConfig with string strategy "namespace".
     auto q = make_ns_client({c.url(1)}, NamespaceRoutingConfig{}, /*use_string_strategy=*/true);
-    check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map loaded");
+    check(reaches(*q, "invoices", {c.url(3)}), "invoices routed to 3");
+    check(reaches(*q, "solo-q", {c.url(5)}), "solo-q routed to 5");
+    check(wait_for([&] { return router_of(*q)->route(queue_hint("orders")).has_value(); }),
+          "orders routed");
     c.clear_hits();
 
     // Group 1 has 1 follower (node 3): all 6 pushes go to follower 3, 0 to leader 4.
@@ -511,7 +540,7 @@ void test_default_sticky_followers_and_fallback() {
     seeded0.seed = 2;  // 2 % 2 == 0 -> first follower (node 2)
     seeded0.refresh_millis = 60000;
     auto qs0 = make_ns_client({c.url(1)}, seeded0);
-    check(wait_for([&] { return router_of(*qs0)->map() != nullptr; }), "qs0 map");
+    check(reaches(*qs0, "orders", {c.url(2)}), "qs0 routed to 2");
     c.clear_hits();
     qs0->queue("orders").push(json{{"a", 1}});
     check(c.who_took().first == 2, "seed=2 picks followers[0] (node 2)");
@@ -520,7 +549,7 @@ void test_default_sticky_followers_and_fallback() {
     seeded1.seed = 1;  // 1 % 2 == 1 -> second follower (node 5)
     seeded1.refresh_millis = 60000;
     auto qs1 = make_ns_client({c.url(1)}, seeded1);
-    check(wait_for([&] { return router_of(*qs1)->map() != nullptr; }), "qs1 map");
+    check(reaches(*qs1, "orders", {c.url(5)}), "qs1 routed to 5");
     c.clear_hits();
     qs1->queue("orders").push(json{{"a", 1}});
     check(c.who_took().first == 5, "seed=1 picks followers[1] (node 5)");
@@ -528,6 +557,7 @@ void test_default_sticky_followers_and_fallback() {
     // All followers suspected -> falls back to non-suspected member (leader 4).
     // All members suspected -> falls back to configured seed (node 1).
     router_of(*q)->failed(c.url(3));
+    check(reaches(*q, "invoices", {c.url(4)}), "invoices routed to 4");
     c.clear_hits();
     push_invoices(*q);
     check(c.who_took().first == 4,
@@ -618,7 +648,8 @@ void test_all_call_sites_in_leader_mode() {
     nr.leader_only = true;
     nr.refresh_millis = 60000;
     auto q = make_ns_client({c.url(2)}, nr);
-    check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map loaded");
+    check(reaches(*q, "invoices", {c.url(4)}), "invoices routed to 4");
+    check(reaches(*q, "orders", {c.url(1)}), "orders routed to 1");
 
     const std::string g1_pid = std::to_string((uint64_t{1} << 40) + 5);
 
@@ -733,7 +764,7 @@ void test_all_call_sites_in_leader_mode() {
     mfalse.members = false;
     mfalse.refresh_millis = 60000;
     auto q2 = make_ns_client({c.url(2)}, mfalse);
-    check(wait_for([&] { return router_of(*q2)->map() != nullptr; }), "q2 map");
+    check(reaches(*q2, "invoices", {c.url(4)}), "q2 routed to 4");
     c.clear_hits();
     q2->queue("invoices").push(json{{"n", 1}});
     check(c.who_took().first == 4, "members=false routes to leader 4");
@@ -745,13 +776,18 @@ void test_all_call_sites_in_leader_mode() {
 
 void test_header_observation() {
     FakeCluster c{1, 2, 3, 4};
-    c.set_billing_map("v1");
+    // Node 3 led before, so it has answered this client already.
+    c.set_map("v0", 0, {{"billing", 1}}, {{"invoices", "billing"}},
+              {{0, 1, {1, 2}}, {1, 3, {3, 4}}});
     NamespaceRoutingConfig nr;
     nr.leader_only = true;
     nr.refresh_millis = 60000;
     nr.min_refresh_gap_millis = 1;
     auto q = make_ns_client({c.url(1)}, nr);
-    check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map loaded");
+    check(reaches(*q, "invoices", {c.url(3)}), "invoices routed to 3");
+    c.set_billing_map("v1");
+    router_of(*q)->refresh();
+    check(reaches(*q, "invoices", {c.url(4)}), "invoices routed to 4");
 
     // 4a. Legacy x-queen-group / x-queen-group-leader failover (mixed case!).
     const int64_t reads_before = c.route_reads.load();
@@ -835,7 +871,7 @@ void test_wrong_group_periodic_and_failover() {
         nr.refresh_millis = 60000;
         nr.min_refresh_gap_millis = 1;
         auto q = make_ns_client({c.url(1)}, nr);
-        check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map");
+        check(reaches(*q, "invoices", {c.url(4)}), "invoices routed to 4");
         const int64_t reads_before = c.route_reads.load();
 
         c.nodes.at(4)->set_responder([](const httplib::Request&, httplib::Response& res) {
@@ -869,22 +905,33 @@ void test_wrong_group_periodic_and_failover() {
         c.set_map("v2", 0, {{"billing", 1}}, {{"invoices", "billing"}},
                   {{0, 1, {1, 2}}, {1, 3, {3, 4}}});
         check(wait_for([&] { return router_of(*q)->map()->version == "v2"; }), "v2 loaded periodically");
+        check(reaches(*q, "invoices", {c.url(3)}), "invoices routed to 3");
         c.clear_hits();
         push_invoices(*q);
         check(c.who_took().first == 3, "periodic refresh routed to new leader 3");
     }
 
-    // 5c. Broker without routing call (404) falls back to round-robin across configured URLs.
+    // 5c. Broker without routing call (404): the configured URLs, as with affinity.
     {
         FakeCluster c{1, 2};
         NamespaceRoutingConfig nr;
         nr.refresh_millis = 60000;
         auto q = make_ns_client({c.url(1), c.url(2)}, nr);
         check(wait_for([&] { return c.route_reads.load() > 0; }), "attempted route read");
+        ClientConfig affinity;
+        affinity.load_balancing = LoadBalancing::Affinity;
+        Queen by_affinity({c.url(1), c.url(2)}, affinity);
         c.clear_hits();
-        for (int i = 0; i < 4; ++i) push_invoices(*q);
-        check(c.took(1).size() == 2 && c.took(2).size() == 2,
-              "without routing map, round-robins across configured URLs");
+        std::set<uint64_t> used;
+        for (int i = 0; i < 20; ++i) {
+            const std::string queue = "invoices-" + std::to_string(i);
+            q->queue(queue).batch(1).wait(false).pop();
+            const uint64_t who = c.who_took().first;
+            by_affinity.queue(queue).batch(1).wait(false).pop();
+            check(who == c.who_took().first, queue + " goes where affinity sends it");
+            used.insert(who);
+        }
+        check(used == std::set<uint64_t>{1, 2}, "both configured URLs are used");
     }
 
     // 5d. Routed node fails (503) -> retries on configured seed, skips leader while suspect,
@@ -906,7 +953,7 @@ void test_wrong_group_periodic_and_failover() {
         nr.refresh_millis = 60000;
         nr.suspect_millis = 250;
         auto q = make_ns_client({c.url(1)}, nr);
-        check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map loaded");
+        check(reaches(*q, "invoices", {c.url(4)}), "invoices routed to 4");
 
         c.clear_hits();
         auto res = q->queue("invoices").partition("p").push(json{{"n", 1}});
@@ -925,6 +972,7 @@ void test_wrong_group_periodic_and_failover() {
                             "application/json");
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        check(reaches(*q, "invoices", {c.url(4)}), "invoices routed to 4");
         c.clear_hits();
         q->queue("invoices").partition("p").push(json{{"n", 3}});
         check(c.who_took().first == 4, "returned to leader 4 after suspect backoff expired");
@@ -943,10 +991,10 @@ void test_wrong_group_periodic_and_failover() {
         nr.refresh_millis = 60000;
         nr.suspect_millis = 1;
         auto q = make_ns_client({c.url(1)}, nr);
-        check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map loaded");
 
         auto assert_no_retry = [&](const std::string& label, std::function<void()> call) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            check(reaches(*q, "invoices", {c.url(4)}), label + ": routed to 4");
             c.clear_hits();
             bool got_503 = false;
             try {
@@ -985,7 +1033,7 @@ void test_members_followers_and_known_urls_only() {
         nr.sticky = false;
         nr.refresh_millis = 60000;
         auto q = make_ns_client({c.url(1)}, nr);
-        check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map");
+        check(reaches(*q, "invoices", {c.url(3), c.url(4), c.url(5)}), "routed");
         c.clear_hits();
         for (int i = 0; i < 9; ++i) push_invoices(*q);
         check(c.took(3).size() == 3 && c.took(4).size() == 3 && c.took(5).size() == 3,
@@ -1001,7 +1049,7 @@ void test_members_followers_and_known_urls_only() {
         nr.sticky = false;
         nr.refresh_millis = 60000;
         auto q = make_ns_client({c.url(1)}, nr);
-        check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map");
+        check(reaches(*q, "invoices", {c.url(3), c.url(5)}), "routed");
         c.clear_hits();
         for (int i = 0; i < 6; ++i) push_invoices(*q);
         check(c.took(3).size() == 3 && c.took(5).size() == 3 && c.took(4).empty(),
@@ -1017,7 +1065,7 @@ void test_members_followers_and_known_urls_only() {
         nr.seed = 1;  // index 1 -> node 4 (members[1])
         nr.refresh_millis = 60000;
         auto q = make_ns_client({c.url(1)}, nr);
-        check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map");
+        check(reaches(*q, "invoices", {c.url(4)}), "routed");
         c.clear_hits();
         for (int i = 0; i < 6; ++i) push_invoices(*q);
         check(c.took(4).size() == 6 && c.took(3).empty() && c.took(5).empty(),
@@ -1031,7 +1079,7 @@ void test_members_followers_and_known_urls_only() {
         nr.known_urls_only = true;
         nr.refresh_millis = 60000;
         auto q = make_ns_client({c.url(1), c.url(3)}, nr);
-        check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map");
+        check(reaches(*q, "orders", {c.url(1)}), "routed");
         c.clear_hits();
         push_invoices(*q);
         check(c.took(4).empty(), "unknown leader 4 was not routed to");
@@ -1042,7 +1090,183 @@ void test_members_followers_and_known_urls_only() {
 }
 
 // ============================================================================
-// 7. Admin namespace methods + clean shutdown
+// 7. As the default strategy: nodes this client cannot reach, clusters without
+//    sub-clusters
+// ============================================================================
+
+// A map whose one group, the default, has its nodes at these addresses; the first one leads.
+std::string map_naming(const std::string& version, const std::vector<std::string>& addresses) {
+    json nodes = json::array();
+    for (const auto& address : addresses) {
+        nodes.push_back({{"id", nodes.size() + 1}, {"address", address}, {"voter", true}});
+    }
+    json route = {{"group", 0}, {"leader", 1}, {"nodes", nodes}};
+    json doc = {{"version", version},
+                {"namespaces", json::array()},
+                {"queues", json::array()},
+                {"groups", {{"default", 0}}},
+                {"routes", json::array({route})}};
+    return doc.dump();
+}
+
+// It accepts connections and never answers: a request there waits for its timeout.
+struct SilentAddress {
+    int fd;
+    int port;
+    SilentAddress() : fd(::socket(AF_INET, SOCK_STREAM, 0)) {
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(at);
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&at), sizeof(at)) != 0 || ::listen(fd, 64) != 0 ||
+            ::getsockname(fd, reinterpret_cast<sockaddr*>(&at), &len) != 0) {
+            throw std::runtime_error("cannot listen");
+        }
+        port = ntohs(at.sin_port);
+    }
+    ~SilentAddress() { ::close(fd); }
+    std::string addr() const { return "127.0.0.1:" + std::to_string(port); }
+    bool was_tried() const {
+        ::fcntl(fd, F_SETFL, O_NONBLOCK);
+        const int connection = ::accept(fd, nullptr, nullptr);
+        if (connection >= 0) ::close(connection);
+        return connection >= 0;
+    }
+};
+
+NamespaceRoutingConfig quick() {
+    NamespaceRoutingConfig nr;
+    nr.suspect_millis = 10;
+    return nr;
+}
+
+void test_silent_addresses_never_delay_a_request() {
+    FakeCluster c{1};
+    SilentAddress silent[2];
+    c.routes_body = map_naming("v1", {silent[0].addr(), silent[1].addr()});
+    auto q = make_ns_client({c.url(1)}, quick());
+    check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map loaded");
+    c.clear_hits();
+    for (int i = 0; i < 20; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        push_invoices(*q);
+        const auto took = std::chrono::steady_clock::now() - start;
+        check(took < std::chrono::seconds(1), "push " + std::to_string(i) + " waited");
+        if (took >= std::chrono::seconds(1)) break;  // one is enough to know
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    check(c.took(1).size() == 20, "the configured node took them all");
+    check(silent[0].was_tried() || silent[1].was_tried(),
+          "the addresses were tried, in the background");
+}
+
+void test_another_cluster_gets_no_request() {
+    FakeCluster mine{1};
+    FakeCluster other{9};
+    mine.routes_body = map_naming("mine", {other.addr(9)});
+    other.routes_body = map_naming("other", {other.addr(9)});
+    auto q = make_ns_client({mine.url(1)}, quick());
+    check(wait_for([&] { return router_of(*q)->map() != nullptr; }), "map loaded");
+    mine.clear_hits();
+    for (int i = 0; i < 10; ++i) {
+        push_invoices(*q);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(other.route_reads.load() > 0, "it was asked for its map");
+    check(other.took(9).empty(), "and got no request");
+    check(mine.took(1).size() == 10, "the configured node took them all");
+}
+
+void test_a_failed_node_is_asked_before_it_gets_a_request() {
+    FakeCluster c{1};
+    std::atomic<bool> dead{false};
+    std::atomic<int> asked{0};
+    // Dead, it answers 503 to every request, the reads of the map too.
+    FakeNode node(2, [&](const httplib::Request&, httplib::Response& res) {
+        ++asked;
+        std::lock_guard<std::mutex> lock(c.mutex);
+        res.status = dead ? 503 : 200;
+        res.set_content(dead ? std::string("{}") : c.routes_body, "application/json");
+    });
+    node.set_responder([&](const httplib::Request&, httplib::Response& res) {
+        res.status = dead ? 503 : 200;
+        res.set_content("{}", "application/json");
+    });
+    c.routes_body = map_naming("v1", {node.addr()});
+    NamespaceRoutingConfig nr = quick();
+    nr.min_refresh_gap_millis = 60000;
+    auto q = make_ns_client({c.url(1)}, nr);
+    check(reaches(*q, "invoices", {node.url()}), "invoices routed to the node");
+    c.clear_hits();
+    node.take_hits();
+    asked = 0;
+    dead = true;
+    for (int i = 0; i < 10; ++i) {
+        push_invoices(*q);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    const size_t requests = node.take_hits().size();
+    check(requests == 1, "only the request that found it dead, got " + std::to_string(requests));
+    check(asked > 0 && asked < 10,
+          "and the router's questions, less and less often: " + std::to_string(asked));
+    check(c.took(1).size() == 10, "the configured node took them all");
+}
+
+void test_the_default_waits_for_a_sub_cluster() {
+    FakeCluster c{1, 2};
+    c.routes_body = map_naming("v1", {c.addr(2)});
+    Queen q(c.url(1));
+    check(router_of(q) != nullptr, "the default strategy is namespace");
+    if (!router_of(q)) return;
+    for (int i = 0; i < 3; ++i) push_invoices(q);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    check(c.route_reads.load() == 0, "no read of the map");
+    check(c.took(1).size() == 3, "node 1 took the pushes");
+
+    c.set_headers_responder(1, "x-queen-sub-cluster", "0", "x-queen-sub-cluster-leader", "1");
+    push_invoices(q);
+    check(reaches(q, "invoices", {c.url(2)}), "invoices routed to 2");
+    c.clear_hits();
+    push_invoices(q);
+    check(c.who_took().first == 2, "the next push went to node 2");
+}
+
+void test_a_single_configured_node_keeps_its_attempts() {
+    FakeCluster c{1, 2};
+    // {strategy, the node the map routes to (0: none)}
+    const std::vector<std::pair<std::string, uint64_t>> cases = {
+        {"", 0}, {"affinity", 0}, {"", 1}, {"", 2}};
+    for (const auto& one : cases) {
+        const std::string what = one.first + " routed to " + std::to_string(one.second);
+        ClientConfig cfg;
+        cfg.load_balancing_strategy = one.first;
+        cfg.retry_delay_millis = 5;
+        Queen q({c.url(1)}, cfg);
+        if (one.second != 0) {
+            if (!router_of(q)) {
+                check(false, what + ": no router");
+                continue;
+            }
+            c.routes_body = map_naming("v1", {c.addr(one.second)});
+            router_of(q)->start();
+            check(reaches(q, "invoices", {c.url(one.second)}), what);
+        }
+        auto calls = std::make_shared<std::atomic<int>>(0);
+        c.nodes.at(1)->set_responder([calls](const httplib::Request&, httplib::Response& res) {
+            res.status = ++*calls < 3 ? 503 : 200;
+            res.set_content("{}", "application/json");
+        });
+        c.nodes.at(2)->set_responder([](const httplib::Request&, httplib::Response& res) {
+            res.status = 503;
+            res.set_content("{}", "application/json");
+        });
+        push_invoices(q);
+        check(*calls == 3, what + ": " + std::to_string(*calls) + " attempts, want 3");
+    }
+}
+
+// ============================================================================
+// 8. Admin namespace methods + clean shutdown
 // ============================================================================
 
 void test_admin_namespace_methods_and_shutdown() {
@@ -1122,6 +1346,16 @@ int main() {
              test_wrong_group_periodic_and_failover);
     run_test("members, followers round-robin, sticky members, known_urls_only",
              test_members_followers_and_known_urls_only);
+    run_test("a request never waits for an address that does not answer",
+             test_silent_addresses_never_delay_a_request);
+    run_test("another cluster at an address of the map gets no request",
+             test_another_cluster_gets_no_request);
+    run_test("a node that failed is asked before it gets a request",
+             test_a_failed_node_is_asked_before_it_gets_a_request);
+    run_test("the default sends nothing of its own until an answer names a sub-cluster",
+             test_the_default_waits_for_a_sub_cluster);
+    run_test("a single configured node gets the attempts it always had",
+             test_a_single_configured_node_keeps_its_attempts);
     run_test("Admin namespace methods and clean router shutdown",
              test_admin_namespace_methods_and_shutdown);
 

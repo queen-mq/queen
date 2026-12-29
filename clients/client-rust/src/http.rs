@@ -97,6 +97,8 @@ enum Target<'a> {
         group: usize,
         seed_idx: Option<usize>,
     },
+    /// A node the router asks for its map: nothing to learn from its headers.
+    Asked(&'a str),
 }
 
 pub(crate) struct HttpClient {
@@ -179,15 +181,47 @@ impl HttpClient {
                     client.get_bytes(ROUTES_PATH, &Opts::default()).await
                 })
             });
-            let nr_cfg = http.config.namespace_routing.clone().unwrap_or_default();
+            let mut nr_cfg = http.config.namespace_routing.clone().unwrap_or_default();
+            // With a Host override only the configured nodes can be reached.
+            nr_cfg.known_urls_only |= http.config.host_header.is_some();
             let fallback_suspect_ms = http.config.health_retry_after.as_millis() as u64;
             let router =
                 NamespaceRouter::new(http.lb.urls(), nr_cfg, fallback_suspect_ms, Some(fetch));
-            http.lb.set_namespace_router(Arc::clone(&router));
-            router.start();
+            let weak = Arc::downgrade(&http);
+            router.set_probe(Arc::new(move |base| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    let Some(client) = weak.upgrade() else {
+                        return Err(Error::Invalid("client closed".into()));
+                    };
+                    client.routes_of(&base).await
+                })
+            }));
+            // It starts by itself, at the first answer that names a sub-cluster.
+            http.lb.set_namespace_router(router);
         }
 
         Ok(http)
+    }
+
+    /// Read the routing map from the node at `base_url`, once: the router's
+    /// question whether this client reaches it.
+    async fn routes_of(&self, base_url: &str) -> Result<Vec<u8>> {
+        let token = match &self.config.token_source {
+            Some(s) => Some(s.get(None).await?),
+            None => None,
+        };
+        let body = self
+            .attempt_once(
+                reqwest::Method::GET,
+                &Target::Asked(base_url),
+                ROUTES_PATH,
+                None,
+                &Opts::default(),
+                token.as_deref(),
+            )
+            .await?;
+        Ok(body.unwrap_or_default())
     }
 
     /// Stop background tasks held by the transport (e.g. the namespace router).
@@ -263,7 +297,9 @@ impl HttpClient {
                     format!("{base_url}{path}")
                 }
             }
-            Target::Routed { base_url, .. } => format!("{base_url}{path}"),
+            Target::Routed { base_url, .. } | Target::Asked(base_url) => {
+                format!("{base_url}{path}")
+            }
         }
     }
 
@@ -274,7 +310,7 @@ impl HttpClient {
                 seed_idx: Some(idx),
                 ..
             } => self.client_for(idx),
-            Target::Routed { seed_idx: None, .. } => &self.clients[0],
+            Target::Routed { seed_idx: None, .. } | Target::Asked(_) => &self.clients[0],
         }
     }
 
@@ -354,8 +390,10 @@ impl HttpClient {
 
             // Routed first attempt failed with a 5xx or transport fault: fall
             // back to configured backends (any broker node can forward).
-            let has_other_seed = self.config.failover && (n > 1 || (n == 1 && seed_idx.is_none()));
-            if has_other_seed {
+            // With one configured node there is no other to go to: it gets the
+            // attempts and the waits a client of one node has always made.
+            let only_seed_is_fresh = self.config.failover && n == 1 && seed_idx.is_none();
+            if self.config.failover && n > 1 {
                 for _ in 0..n {
                     let backend = self.lb.pick(opts.affinity_key.as_deref());
                     if attempted.contains(&backend) {
@@ -389,11 +427,16 @@ impl HttpClient {
                         }
                     }
                 }
-            } else if self.config.retry_attempts > 1 {
+            } else if only_seed_is_fresh || self.config.retry_attempts > 1 {
+                let (start, first) = if only_seed_is_fresh {
+                    (0, None)
+                } else {
+                    (1, last.take())
+                };
                 let backend = self.lb.pick(opts.affinity_key.as_deref());
                 let target = Target::Backend(backend);
                 match self
-                    .attempt_with_retry_from(method, &target, path, body, opts, 1, last.take())
+                    .attempt_with_retry_from(method, &target, path, body, opts, start, first)
                     .await
                 {
                     Ok(v) => {
@@ -686,6 +729,8 @@ impl HttpClient {
         } = *target
         {
             self.lb.observe_route(base_url, group, resp.headers());
+        } else {
+            self.lb.wake_router(resp.headers());
         }
         let status = resp.status();
 

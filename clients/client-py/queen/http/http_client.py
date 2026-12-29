@@ -32,6 +32,10 @@ from .push_binary import (
 _Body = Optional[Union[Dict[str, Any], bytes]]
 
 
+# How long a node has to answer the router's question whether it is reachable.
+_PROBE_TIMEOUT_MILLIS = 5000
+
+
 class HttpClient:
     """HTTP client with retry, load balancing, and failover support"""
 
@@ -143,11 +147,12 @@ class HttpClient:
             router = NamespaceRouter(
                 urls=self._load_balancer.get_all_urls(),
                 fetch=self._fetch_routes,
+                probe=self._fetch_routes_from,
                 config=nr_cfg,
                 suspect_millis=suspect_ms,
             )
+            # It starts by itself, at the first answer that names a sub-cluster.
             self._load_balancer.set_namespace_router(router)
-            router.start()
 
         logger.log(
             "HttpClient.constructor",
@@ -166,6 +171,14 @@ class HttpClient:
     async def _fetch_routes(self) -> Any:
         """Read the broker's routing map from any configured node (no route hint)."""
         return await self._request_with_failover("GET", ROUTES_PATH, None, None, None, None)
+
+    async def _fetch_routes_from(self, base_url: str) -> Any:
+        """Read the routing map from the node at ``base_url``, once: the
+        router's question whether this client reaches it."""
+        token = await self._token_source.get()
+        return await self._execute_request(
+            base_url + ROUTES_PATH, "GET", None, _PROBE_TIMEOUT_MILLIS, token, quiet=True
+        )
 
     def _retry429_policy_for(self, retry_kind: Optional[str]) -> Tuple[Optional[int], int, int]:
         """Resolve the effective 429 retry policy for a request kind.
@@ -425,8 +438,10 @@ class HttpClient:
         request_timeout_millis: Optional[int],
         token: Optional[str] = None,
         observe: Optional[Callable[[Mapping[str, str]], None]] = None,
+        quiet: bool = False,
     ) -> Any:
         """Execute single HTTP request, with `token` as its bearer credential"""
+        log_failure = logger.log if quiet else logger.error
         effective_timeout = request_timeout_millis or self._timeout_millis
         logger.log(
             "HttpClient.request",
@@ -459,6 +474,8 @@ class HttpClient:
             response = await self._client.request(**kwargs)
             if observe is not None:
                 observe(response.headers)
+            elif self._load_balancer is not None:
+                self._load_balancer.wake_router(response.headers)
 
             logger.log("HttpClient.response", {"method": method, "url": url, "status": response.status_code})
 
@@ -482,7 +499,7 @@ class HttpClient:
                 except Exception:
                     pass
 
-                logger.error(
+                log_failure(
                     "HttpClient.request",
                     {"method": method, "url": url, "status": response.status_code, "error": error_msg, "code": code},
                 )
@@ -543,13 +560,13 @@ class HttpClient:
             return response.json()
 
         except httpx.TimeoutException as e:
-            logger.error(
+            log_failure(
                 "HttpClient.request",
                 {"method": method, "url": url, "error": "timeout", "timeout": effective_timeout},
             )
             raise
         except Exception as e:
-            logger.error("HttpClient.request", {"method": method, "url": url, "error": str(e)})
+            log_failure("HttpClient.request", {"method": method, "url": url, "error": str(e)})
             raise
 
     def _handle_routed_error(self, base_url: str, error: Exception) -> None:
@@ -581,7 +598,6 @@ class HttpClient:
         is_routed = False
         observe: Optional[Callable[[Mapping[str, str]], None]] = None
         if self._load_balancer is not None and route is not None:
-            self._load_balancer.ensure_router_started()
             routed = self._load_balancer.route_url(route)
             if routed is not None:
                 base_url, group = routed
@@ -620,16 +636,30 @@ class HttpClient:
         *,
         affinity_key: Optional[str] = None,
         route: Optional[RouteHint] = None,
+        first_error: Optional[Exception] = None,
     ) -> Any:
-        """Execute request with retry logic"""
-        last_error: Optional[Exception] = None
+        """Execute request with retry logic. ``first_error``: the first attempt
+        was made already, and failed with it."""
+        last_error: Optional[Exception] = first_error
 
-        for attempt in range(self._retry_attempts):
+        for attempt in range(0 if first_error is None else 1, self._retry_attempts):
+            if attempt > 0:
+                delay = (self._retry_delay_millis / 1000.0) * (2 ** (attempt - 1))
+                logger.warn(
+                    "HttpClient.retry",
+                    {
+                        "method": method,
+                        "path": path,
+                        "attempt": attempt,
+                        "delay": delay,
+                        "error": str(last_error),
+                    },
+                )
+                await asyncio.sleep(delay)
             base_url = ""
             is_routed = False
             observe: Optional[Callable[[Mapping[str, str]], None]] = None
             if attempt == 0 and self._load_balancer is not None and route is not None:
-                self._load_balancer.ensure_router_started()
                 routed = self._load_balancer.route_url(route)
                 if routed is not None:
                     base_url, group = routed
@@ -657,21 +687,6 @@ class HttpClient:
                     status = error.response.status_code
                     if 400 <= status < 500:
                         raise error
-
-                # Wait before retry (except on last attempt)
-                if attempt < self._retry_attempts - 1:
-                    delay = (self._retry_delay_millis / 1000.0) * (2**attempt)
-                    logger.warn(
-                        "HttpClient.retry",
-                        {
-                            "method": method,
-                            "path": path,
-                            "attempt": attempt + 1,
-                            "delay": delay,
-                            "error": str(error),
-                        },
-                    )
-                    await asyncio.sleep(delay)
 
         logger.error(
             "HttpClient.retry",
@@ -723,7 +738,6 @@ class HttpClient:
         # goes to the node chosen by NamespaceRouter. Retries (if it fails
         # with 5xx or a transport error) fall through to configured URLs.
         if route is not None:
-            self._load_balancer.ensure_router_started()
             routed = self._load_balancer.route_url(route)
             if routed is not None:
                 base_url, group = routed
@@ -762,6 +776,19 @@ class HttpClient:
                         status = error.response.status_code
                         if 400 <= status < 500:
                             raise error
+
+        if len(urls) == 1:
+            # One configured node, so no other to go to: it gets the attempts
+            # and the waits a client of one node has always made.
+            return await self._request_with_retry(
+                method,
+                path,
+                body,
+                request_timeout_millis,
+                retry_kind,
+                affinity_key=affinity_key,
+                first_error=last_error if urls[0] in attempted_urls else None,
+            )
 
         for _ in range(len(urls)):
             # Pass affinity key to load balancer for consistent routing

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -196,8 +197,31 @@ func namespaceClient(t *testing.T, urls []string, nr *NamespaceRoutingConfig) *Q
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { q.httpClient.Close() })
+	// The router sleeps until an answer names a sub-cluster, which most of
+	// these nodes' answers do not. Tests of the waking do not use this helper.
+	routerOf(q).Start()
 	return q
 }
+
+// reaches waits until every one of urls has answered q's router and gets
+// requests with hint h.
+func reaches(t *testing.T, q *Queen, h RouteHint, urls ...string) {
+	t.Helper()
+	seen := map[string]bool{}
+	waitFor(t, fmt.Sprintf("%+v routed to %v", h, urls), func() bool {
+		if u, _, ok := routerOf(q).Route(h); ok {
+			seen[u] = true
+		}
+		for _, u := range urls {
+			if !seen[u] {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+var invoices, orders = RouteHint{Queue: "invoices"}, RouteHint{Queue: "orders"}
 
 // waitFor polls cond for up to 3 s.
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -305,7 +329,8 @@ func TestNamespaceStrategySendsEachRequestToItsGroupsLeader(t *testing.T) {
 	// Explicit leader-only mode: the client knows one node only, a follower of
 	// the default group.
 	q := namespaceClient(t, []string{c.url(2)}, &NamespaceRoutingConfig{RefreshMillis: 60000, LeaderOnly: true})
-	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	reaches(t, q, invoices, c.url(4))
+	reaches(t, q, orders, c.url(1))
 	ctx := context.Background()
 	group1 := fmt.Sprint(uint64(1)<<40 + 5)
 
@@ -400,9 +425,17 @@ func pushInvoices(q *Queen) {
 
 func TestNamespaceStrategyFollowsAFailoverTheHeadersName(t *testing.T) {
 	c := newFakeCluster(t, 1, 2, 3, 4)
-	c.billingMap("v1")
+	// Node 3 led before, so it has answered this client already.
+	c.setMap("v0", 0, map[string]int{"billing": 1}, map[string]string{"invoices": "billing"},
+		fakeGroup{group: 0, leader: 1, members: []uint64{1, 2}},
+		fakeGroup{group: 1, leader: 3, members: []uint64{3, 4}})
 	q := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, MinRefreshGapMillis: 1})
-	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	reaches(t, q, invoices, c.url(3))
+	c.billingMap("v1")
+	if err := routerOf(q).Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reaches(t, q, invoices, c.url(4))
 	reads := c.reads.Load()
 
 	// Node 4 says group 1 is led by node 3 now: the next request goes there,
@@ -442,7 +475,7 @@ func TestNamespaceStrategyRereadsTheMapWhenAnotherGroupServed(t *testing.T) {
 	c := newFakeCluster(t, 1, 2, 3, 4)
 	c.billingMap("v1")
 	q := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, MinRefreshGapMillis: 1})
-	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	reaches(t, q, invoices, c.url(4))
 	reads := c.reads.Load()
 
 	// The queue left billing (deleted and configured anew elsewhere): node 4
@@ -466,7 +499,7 @@ func TestNamespaceStrategyRereadsTheMapWhenTheNodeNamesNoLeader(t *testing.T) {
 	c := newFakeCluster(t, 1, 2, 3, 4)
 	c.billingMap("v1")
 	q := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, MinRefreshGapMillis: 1})
-	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	reaches(t, q, invoices, c.url(4))
 	reads := c.reads.Load()
 	// Node 4 serves group 1 but knows no leader (an election): read again.
 	c.answers(4, 1, "")
@@ -478,7 +511,7 @@ func TestNamespaceStrategyRereadsTheMapOnAWrongGroupRefusal(t *testing.T) {
 	c := newFakeCluster(t, 1, 2, 3, 4)
 	c.billingMap("v1")
 	q := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, MinRefreshGapMillis: 1})
-	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	reaches(t, q, invoices, c.url(4))
 	reads := c.reads.Load()
 	n := c.nodes[4]
 	n.mu.Lock()
@@ -502,6 +535,7 @@ func TestNamespaceStrategyRereadsTheMapEveryFewSeconds(t *testing.T) {
 		fakeGroup{group: 0, leader: 1, members: []uint64{1, 2}},
 		fakeGroup{group: 1, leader: 3, members: []uint64{3, 4}})
 	waitFor(t, "the new version", func() bool { return routerOf(q).Map().Version == "v2" })
+	reaches(t, q, invoices, c.url(3))
 	c.clear()
 	pushInvoices(q)
 	if who, hits := c.whoTook(); who != 3 {
@@ -510,8 +544,9 @@ func TestNamespaceStrategyRereadsTheMapEveryFewSeconds(t *testing.T) {
 }
 
 func TestNamespaceStrategyFallsBackToAnyNode(t *testing.T) {
-	// No routing call (a broker of one group, or older): round-robin over
-	// the configured nodes.
+	// No routing call (a broker of one group, or older): requests without a
+	// key go round over the configured nodes, one with a key to its own node,
+	// both as with "affinity".
 	c := newFakeCluster(t, 1, 2)
 	q := namespaceClient(t, []string{c.url(1), c.url(2)}, &NamespaceRoutingConfig{RefreshMillis: 60000})
 	waitFor(t, "a read of the map", func() bool { return c.reads.Load() > 0 })
@@ -521,6 +556,21 @@ func TestNamespaceStrategyFallsBackToAnyNode(t *testing.T) {
 	if a, b := len(c.took(1)), len(c.took(2)); a != 2 || b != 2 {
 		t.Fatalf("without a map: %d and %d requests, want 2 and 2", a, b)
 	}
+	urls := []string{c.url(1), c.url(2)}
+	ns := NewLoadBalancer(urls, StrategyNamespace, 128, 5000, true)
+	affinity := NewLoadBalancer(urls, StrategyAffinity, 128, 5000, true)
+	used := map[string]bool{}
+	for i := 0; i < 50; i++ {
+		key := fmt.Sprintf("q%d:*:g", i)
+		got, want := ns.GetURL(key), affinity.GetURL(key)
+		if got != want || got != ns.GetURL(key) {
+			t.Fatalf("key %s goes to %s, with affinity to %s", key, got, want)
+		}
+		used[got] = true
+	}
+	if len(used) != 2 {
+		t.Fatalf("50 keys went to %v, want both nodes", used)
+	}
 
 	// The leader of billing's group stops answering: the request is sent
 	// again to a configured node and succeeds; the next ones skip the
@@ -528,7 +578,7 @@ func TestNamespaceStrategyFallsBackToAnyNode(t *testing.T) {
 	c = newFakeCluster(t, 1, 2, 3, 4)
 	c.billingMap("v1")
 	q = namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, SuspectMillis: 300})
-	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	reaches(t, q, invoices, c.url(4))
 	down := c.nodes[4]
 	down.mu.Lock()
 	down.answer = func(w http.ResponseWriter, r *http.Request) {
@@ -561,6 +611,7 @@ func TestNamespaceStrategyFallsBackToAnyNode(t *testing.T) {
 	down.answer = nil
 	down.mu.Unlock()
 	time.Sleep(350 * time.Millisecond)
+	reaches(t, q, invoices, c.url(4))
 	c.clear()
 	pushInvoices(q)
 	if who, _ := c.whoTook(); who != 4 {
@@ -572,7 +623,7 @@ func TestNamespaceStrategySpreadsOverMembersWhenAsked(t *testing.T) {
 	c := newFakeCluster(t, 1, 2, 3, 4)
 	c.billingMap("v1")
 	q := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, Members: true})
-	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	reaches(t, q, invoices, c.url(3), c.url(4))
 	c.clear()
 	for i := 0; i < 6; i++ {
 		pushInvoices(q)
@@ -594,7 +645,7 @@ func TestNamespaceStrategySpreadsOverFollowersAndSticksWhenAsked(t *testing.T) {
 	c := newFakeCluster(t, 1, 2, 3, 4)
 	c.billingMap("v1")
 	q := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, Members: true, Followers: true})
-	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	reaches(t, q, invoices, c.url(3))
 	c.clear()
 	for i := 0; i < 6; i++ {
 		pushInvoices(q)
@@ -603,7 +654,7 @@ func TestNamespaceStrategySpreadsOverFollowersAndSticksWhenAsked(t *testing.T) {
 		t.Fatalf("followers only: node 3 %d, node 4 (the leader) %d, want 6 and 0", three, four)
 	}
 	s := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, Members: true, Sticky: true})
-	waitFor(t, "the map", func() bool { return routerOf(s).Map() != nil })
+	waitFor(t, "a node of group 1", func() bool { _, _, ok := routerOf(s).Route(invoices); return ok })
 	c.clear()
 	for i := 0; i < 6; i++ {
 		pushInvoices(s)
@@ -662,7 +713,7 @@ func TestNamespaceStrategyDefaultsToStickyFollowersAndReadsSubClusterHeaders(t *
 	)
 	// Nil NamespaceRouting defaults to sticky followers.
 	q := namespaceClient(t, []string{c.url(1)}, nil)
-	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	waitFor(t, "a follower of group 1", func() bool { _, _, ok := routerOf(q).Route(invoices); return ok })
 	c.clear()
 	for i := 0; i < 6; i++ {
 		pushInvoices(q)
@@ -682,6 +733,7 @@ func TestNamespaceStrategyDefaultsToStickyFollowersAndReadsSubClusterHeaders(t *
 		picked, other = 5, 3
 	}
 	routerOf(q).Failed(c.url(picked))
+	reaches(t, q, invoices, c.url(other))
 	c.clear()
 	pushInvoices(q)
 	if who, hits := c.whoTook(); who != other {
@@ -690,8 +742,21 @@ func TestNamespaceStrategyDefaultsToStickyFollowersAndReadsSubClusterHeaders(t *
 
 	// Sub-cluster headers (x-queen-sub-cluster / x-queen-sub-cluster-leader)
 	// are observed the same as x-queen-group / x-queen-group-leader.
+	// Node 3 led before, so it has answered this client already.
+	mapLedBy := func(version string, leader uint64) {
+		c.setMap(version, 0, map[string]int{"billing": 1}, map[string]string{"invoices": "billing"},
+			fakeGroup{group: 0, leader: 1, members: []uint64{1, 2}},
+			fakeGroup{group: 1, leader: leader, members: []uint64{3, 4, 5}},
+		)
+	}
+	mapLedBy("v2", 3)
 	q2 := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, MinRefreshGapMillis: 1, LeaderOnly: true})
-	waitFor(t, "q2 map", func() bool { return routerOf(q2).Map() != nil })
+	reaches(t, q2, invoices, c.url(3))
+	mapLedBy("v3", 4)
+	if err := routerOf(q2).Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reaches(t, q2, invoices, c.url(4))
 	n4 := c.nodes[4]
 	n4.mu.Lock()
 	n4.answer = func(w http.ResponseWriter, r *http.Request) {
@@ -746,5 +811,156 @@ func TestAdminSetNamespaceAliases(t *testing.T) {
 	if len(hits) != 1 || hits[0].Method != "PUT" || hits[0].Path != "/api/v1/namespaces/billing/aliases" ||
 		string(hits[0].Body) != `{"kv":["rates"],"locks":["invoice-run"]}` {
 		t.Fatalf("requests: %+v", hits)
+	}
+}
+
+// ---- as the default strategy: nodes this client cannot reach, clusters
+// without sub-clusters
+
+// silentAddress accepts connections and never answers: a request to it waits
+// for its timeout. The count is of the connections it got.
+func silentAddress(t *testing.T) (string, *atomic.Int64) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	var got atomic.Int64
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			got.Add(1)
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}()
+	return l.Addr().String(), &got
+}
+
+// mapNaming makes the cluster's map name these addresses as the default
+// group's nodes, the first one leading.
+func (c *fakeCluster) mapNaming(version string, addresses ...string) {
+	var nodes []string
+	for i, a := range addresses {
+		nodes = append(nodes, fmt.Sprintf(`{"id":%d,"address":%q,"voter":true}`, i+1, a))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.routes = fmt.Sprintf(`{"version":%q,"namespaces":[],"queues":[],"groups":{"default":0},"routes":[{"group":0,"leader":1,"nodes":[%s]}]}`,
+		version, strings.Join(nodes, ","))
+}
+
+func TestARequestNeverWaitsForAnAddressThatDoesNotAnswer(t *testing.T) {
+	c := newFakeCluster(t, 1)
+	a, gotA := silentAddress(t)
+	b, gotB := silentAddress(t)
+	c.mapNaming("v1", a, b)
+	q := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{Members: true, Followers: true, Sticky: true, SuspectMillis: 20})
+	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	c.clear()
+	for i := 0; i < 20; i++ {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := q.Queue("invoices").Push(map[string]interface{}{"n": i}).Execute(ctx)
+		cancel()
+		if took := time.Since(start); err != nil || took > time.Second {
+			t.Fatalf("push %d took %v: %v", i, took, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(c.took(1)); got != 20 {
+		t.Fatalf("the configured node took %d of 20", got)
+	}
+	if gotA.Load()+gotB.Load() == 0 {
+		t.Fatal("the addresses were never tried")
+	}
+}
+
+func TestAnotherClusterAtAnAddressOfTheMapGetsNoRequest(t *testing.T) {
+	mine, other := newFakeCluster(t, 1), newFakeCluster(t, 9)
+	mine.mapNaming("mine", other.addr(9))
+	other.mapNaming("other", other.addr(9))
+	q := namespaceClient(t, []string{mine.url(1)}, &NamespaceRoutingConfig{LeaderOnly: true, SuspectMillis: 10})
+	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	mine.clear()
+	for i := 0; i < 10; i++ {
+		pushInvoices(q)
+		time.Sleep(10 * time.Millisecond)
+	}
+	if other.reads.Load() == 0 {
+		t.Fatal("it was never asked for its map")
+	}
+	if got := other.took(9); len(got) != 0 {
+		t.Fatalf("the other cluster got %v", got)
+	}
+	if got := len(mine.took(1)); got != 10 {
+		t.Fatalf("the configured node took %d of 10", got)
+	}
+}
+
+func TestANodeThatFailedIsAskedBeforeItGetsARequest(t *testing.T) {
+	c := newFakeCluster(t, 1, 2)
+	c.mapNaming("v1", c.addr(2))
+	q := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{LeaderOnly: true, SuspectMillis: 10, MinRefreshGapMillis: 60000})
+	reaches(t, q, invoices, c.url(2))
+	// From here node 2 answers nothing, the map neither.
+	var hung atomic.Int64
+	c.nodes[2].srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != RoutesPath {
+			c.nodes[2].mu.Lock()
+			c.nodes[2].hits = append(c.nodes[2].hits, r.URL.Path)
+			c.nodes[2].mu.Unlock()
+		} else {
+			hung.Add(1)
+		}
+		conn, _, _ := w.(http.Hijacker).Hijack()
+		_ = conn.Close()
+	})
+	c.clear()
+	for i := 0; i < 10; i++ {
+		pushInvoices(q)
+		time.Sleep(15 * time.Millisecond)
+	}
+	// One request found it dead (net/http may send it twice on a kept
+	// connection); after that, only the router asks.
+	if got := c.took(2); len(got) == 0 || len(got) > 2 {
+		t.Fatalf("the dead node got %v, want the one request that found it dead", got)
+	}
+	if got := len(c.took(1)); got != 10 {
+		t.Fatalf("the configured node took %d of 10", got)
+	}
+	if hung.Load() == 0 {
+		t.Fatal("the dead node was never asked again")
+	}
+}
+
+func TestTheDefaultSendsNothingOfItsOwnUntilAnAnswerNamesASubCluster(t *testing.T) {
+	c := newFakeCluster(t, 1, 2)
+	c.mapNaming("v1", c.addr(2))
+	q, err := New(ClientConfig{URL: c.url(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { q.httpClient.Close() })
+	if routerOf(q) == nil {
+		t.Fatal("the default strategy has no router")
+	}
+	for i := 0; i < 3; i++ {
+		pushInvoices(q)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := c.reads.Load(); got != 0 {
+		t.Fatalf("%d reads of the map, want none", got)
+	}
+	c.answers(1, 0, "1")
+	pushInvoices(q)
+	reaches(t, q, invoices, c.url(2))
+	c.clear()
+	pushInvoices(q)
+	if who, hits := c.whoTook(); who != 2 {
+		t.Fatalf("after the map: node %d (%v), want 2", who, hits)
 	}
 }

@@ -47,7 +47,8 @@ class LoadBalancer:
         # Virtual nodes for affinity strategy
         self._virtual_nodes: Optional[List[Dict[str, Any]]] = None
 
-        if strategy == "affinity":
+        # "namespace" needs the ring too, for what its router cannot place.
+        if strategy in ("affinity", "namespace"):
             self._build_virtual_node_ring()
 
     def _build_virtual_node_ring(self) -> None:
@@ -127,7 +128,7 @@ class LoadBalancer:
             # All backends unhealthy, try any backend as fallback
             return self._urls[self._current_index % len(self._urls)]
 
-        if self._strategy == "affinity":
+        if self._strategy in ("affinity", "namespace"):
             # Virtual node consistent hashing
             return self._get_affinity_url(key, healthy_urls)
 
@@ -273,10 +274,10 @@ class LoadBalancer:
         """Return the attached NamespaceRouter, or None under other strategies."""
         return self._namespace_router
 
-    def ensure_router_started(self) -> None:
-        """Start the NamespaceRouter background refresh loop if attached."""
+    def wake_router(self, headers: Optional[Mapping[str, str]]) -> None:
+        """Look at the headers of an answer no router placed: they may wake it."""
         if self._namespace_router is not None:
-            self._namespace_router.ensure_started()
+            self._namespace_router.wake(headers)
 
     def route_url(self, hint: "RouteHint") -> Optional[Tuple[str, int]]:
         """Choose ``(base_url, group)`` for ``hint`` under strategy 'namespace',

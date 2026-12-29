@@ -35,6 +35,7 @@ package queen
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -266,7 +267,14 @@ type NamespaceRouterOptions struct {
 	URLs []string
 	// Fetch reads the routing call (GET /api/v1/namespaces) from any node.
 	Fetch func(ctx context.Context) ([]byte, error)
-	// Refresh: the map is read again at least this often (default 5 s).
+	// Probe reads the routing call from the node at base itself, once. The
+	// map names each node by the address the cluster uses inside, which a
+	// client outside its network may not reach: such an address is asked in
+	// the background, and gets requests once it has answered. Without Probe
+	// it gets them at once.
+	Probe func(ctx context.Context, base string) ([]byte, error)
+	// Refresh: the map is read again at least this often (default 60 s; the
+	// answers say when it went stale before).
 	Refresh time.Duration
 	// MinGap: at most one read this often when answers ask for one (default
 	// 500 ms).
@@ -309,6 +317,21 @@ type routeState struct {
 	followers map[int][]string
 }
 
+// A map read that failed is tried again this soon; an address that never
+// answers is asked again at least this often; a node has this long to answer.
+const (
+	readAgain    = 5 * time.Second
+	maxAskAgain  = time.Minute
+	probeTimeout = 5 * time.Second
+)
+
+// suspect is a node that is not used before until (unix nanos); misses is how
+// often in a row it did not answer the router.
+type suspect struct {
+	until  int64
+	misses int
+}
+
 // NamespaceRouter routes requests by namespace: the client side of the
 // broker's routing map. Safe for concurrent use; the hot path takes no lock.
 type NamespaceRouter struct {
@@ -316,21 +339,26 @@ type NamespaceRouter struct {
 	seeds    map[string]string // host:port → configured URL
 	scheme   string
 	state    atomic.Pointer[routeState]
-	suspects sync.Map // base URL → *atomic.Int64 (unix nanos until)
+	seedURLs map[string]bool
+	suspects sync.Map // base URL → suspect
+	reached  sync.Map // base URL of a node the map named, once it answered
+	asking   sync.Map // base URL being asked
 	rr       atomic.Uint64
 	seed     uint64
 	kick     chan struct{}
 	stop     context.CancelFunc
 	ctx      context.Context
 	start    sync.Once
+	started  atomic.Bool
 	reads    atomic.Int64 // completed reads of the map (tests, logs)
 }
 
-// NewNamespaceRouter makes a router; Start begins its reads of the map.
+// NewNamespaceRouter makes a router; Start begins its reads of the map, and
+// so does the first answer that names a sub-cluster (Wake).
 // Until a map is read, every request goes to any node.
 func NewNamespaceRouter(o NamespaceRouterOptions) *NamespaceRouter {
 	if o.Refresh <= 0 {
-		o.Refresh = 5 * time.Second
+		o.Refresh = time.Minute
 	}
 	if o.MinGap <= 0 {
 		o.MinGap = 500 * time.Millisecond
@@ -339,11 +367,12 @@ func NewNamespaceRouter(o NamespaceRouterOptions) *NamespaceRouter {
 		o.SuspectFor = 5 * time.Second
 	}
 	r := &NamespaceRouter{
-		opts:   o,
-		seeds:  make(map[string]string, len(o.URLs)),
-		scheme: "http",
-		seed:   o.Seed,
-		kick:   make(chan struct{}, 1),
+		opts:     o,
+		seeds:    make(map[string]string, len(o.URLs)),
+		seedURLs: make(map[string]bool, len(o.URLs)),
+		scheme:   "http",
+		seed:     o.Seed,
+		kick:     make(chan struct{}, 1),
 	}
 	if r.seed == 0 {
 		r.seed = uint64(time.Now().UnixNano())
@@ -358,6 +387,7 @@ func NewNamespaceRouter(o NamespaceRouterOptions) *NamespaceRouter {
 		}
 		if _, seen := r.seeds[u.Host]; !seen {
 			r.seeds[u.Host] = strings.TrimRight(raw, "/")
+			r.seedURLs[r.seeds[u.Host]] = true
 		}
 	}
 	r.ctx, r.stop = context.WithCancel(context.Background())
@@ -367,7 +397,22 @@ func NewNamespaceRouter(o NamespaceRouterOptions) *NamespaceRouter {
 // Start reads the map now and then again every Refresh, and whenever an
 // answer asks for it (at most every MinGap), until Close.
 func (r *NamespaceRouter) Start() {
-	r.start.Do(func() { go r.loop() })
+	r.start.Do(func() {
+		r.started.Store(true)
+		go r.loop()
+	})
+}
+
+// Wake looks at the headers of any answer: the first one that names a
+// sub-cluster starts the router. A cluster without sub-clusters, or a proxy,
+// never sends one, and the client then sends no request of its own.
+func (r *NamespaceRouter) Wake(h http.Header) {
+	if r.started.Load() || r.ctx.Err() != nil {
+		return
+	}
+	if h.Get(SubClusterHeader) != "" || h.Get(GroupHeader) != "" {
+		r.Start()
+	}
 }
 
 // Close stops the reads.
@@ -404,6 +449,21 @@ func (r *NamespaceRouter) Refresh(ctx context.Context) error {
 	st := r.derive(m)
 	old := r.state.Swap(st)
 	r.reads.Add(1)
+	// A node that left the cluster: another one may get its address.
+	named := make(map[string]bool)
+	for _, urls := range st.members {
+		for _, u := range urls {
+			named[u] = true
+		}
+	}
+	for _, known := range []*sync.Map{&r.reached, &r.suspects} {
+		known.Range(func(u, _ any) bool {
+			if !named[u.(string)] {
+				known.Delete(u)
+			}
+			return true
+		})
+	}
 	if old == nil || old.m.Version != m.Version {
 		logDebug("NamespaceRouter.map", map[string]interface{}{
 			"version": m.Version,
@@ -457,59 +517,126 @@ func (r *NamespaceRouter) urlOf(address string) string {
 }
 
 // Route is the base URL a request with hint h goes to, and its group; false
-// when the router cannot place it (no map, no leader known, a node that
-// failed recently): the request then goes to any node.
+// when the router cannot place it (no map, no leader known, no node this
+// client can use now): the request then goes to a configured URL.
 func (r *NamespaceRouter) Route(h RouteHint) (string, int, bool) {
 	st := r.state.Load()
 	if st == nil {
 		return "", 0, false
 	}
 	g := st.m.GroupOf(h)
-	var base string
+	var pools [2][]string
+	var leader [1]string
 	if r.opts.Members {
-		pick := func(pool []string) string {
-			if len(pool) == 0 {
-				return ""
-			}
-			i := r.seed
-			if !r.opts.Sticky {
-				i = r.rr.Add(1)
-			}
-			n := uint64(len(pool))
-			for off := uint64(0); off < n; off++ {
-				cand := pool[(i+off)%n]
-				if cand != "" && !r.suspected(cand) {
-					return cand
-				}
-			}
-			return ""
-		}
 		if r.opts.Followers {
-			base = pick(st.followers[g])
+			pools[0] = st.followers[g]
 		}
-		if base == "" {
-			base = pick(st.members[g])
-		}
-		if base == "" {
-			return "", g, false
-		}
-		return base, g, true
-	} else {
-		id, ok := st.leader[g]
-		if !ok {
-			return "", g, false
-		}
-		base = st.nodeURL[g][id]
+		pools[1] = st.members[g]
+	} else if id, ok := st.leader[g]; ok && st.nodeURL[g][id] != "" {
+		leader[0] = st.nodeURL[g][id]
+		pools[0] = leader[:]
 	}
-	if base == "" || r.suspected(base) {
-		return "", g, false
+	base := r.pick(pools)
+	return base, g, base != ""
+}
+
+// pick is the first node of pools, in their order, that this client can use
+// now ("" for none). One it would have preferred but has never reached is
+// asked meanwhile.
+func (r *NamespaceRouter) pick(pools [2][]string) string {
+	i := r.seed
+	if !r.opts.Sticky {
+		i = r.rr.Add(1)
 	}
-	return base, g, true
+	picked, unreached := "", ""
+	for _, pool := range pools {
+		n := uint64(len(pool))
+		for off := uint64(0); off < n && picked == ""; off++ {
+			cand := pool[(i+off)%n]
+			switch {
+			case r.suspected(cand):
+			case r.isReached(cand):
+				picked = cand
+			case unreached == "":
+				unreached = cand
+			}
+		}
+	}
+	if unreached != "" {
+		r.ask(unreached)
+	}
+	return picked
 }
 
 func (r *NamespaceRouter) suspected(base string) bool {
 	v, ok := r.suspects.Load(base)
-	return ok && time.Now().UnixNano() < v.(*atomic.Int64).Load()
+	return ok && time.Now().UnixNano() < v.(suspect).until
+}
+
+// isReached: a configured URL is the user's word; an address of the map has
+// to answer first.
+func (r *NamespaceRouter) isReached(base string) bool {
+	if r.opts.Probe == nil || r.seedURLs[base] {
+		return true
+	}
+	_, ok := r.reached.Load(base)
+	return ok
+}
+
+// ask reads the map from base itself, in the background. It is one of this
+// cluster's nodes when its map is the same as ours: at a private address
+// something else can answer, another cluster too.
+func (r *NamespaceRouter) ask(base string) {
+	if _, busy := r.asking.LoadOrStore(base, true); busy {
+		return
+	}
+	go func() {
+		defer r.asking.Delete(base)
+		err := r.sameCluster(base)
+		if err == nil {
+			r.suspects.Delete(base)
+			r.reached.Store(base, true)
+			return
+		}
+		misses := 1
+		if v, ok := r.suspects.Load(base); ok {
+			misses += v.(suspect).misses
+		}
+		wait := maxAskAgain
+		if misses <= 16 {
+			wait = min(wait, r.opts.SuspectFor<<(misses-1))
+		}
+		r.suspects.Store(base, suspect{until: time.Now().Add(wait).UnixNano(), misses: misses})
+		if r.ctx.Err() == nil {
+			logDebug("NamespaceRouter.unreachable", map[string]interface{}{
+				"url": base, "error": err.Error(), "askAgain": wait.String(),
+			})
+		}
+	}()
+}
+
+func (r *NamespaceRouter) sameCluster(base string) error {
+	ctx, cancel := context.WithTimeout(r.ctx, probeTimeout)
+	defer cancel()
+	body, err := r.opts.Probe(ctx, base)
+	if err != nil {
+		return err
+	}
+	m, err := ParseRouteMap(body)
+	if err != nil {
+		return err
+	}
+	if m.Version == r.Map().Version {
+		return nil
+	}
+	// Ours may only be older.
+	if err := r.Refresh(ctx); err != nil {
+		return err
+	}
+	if m.Version != r.Map().Version {
+		return errors.New("it has another routing map")
+	}
+	return nil
 }
 
 // Observe reads the headers of an answer to a request routed to base for
@@ -597,11 +724,11 @@ func (r *NamespaceRouter) follow(g int, id uint64) {
 }
 
 // Failed: a request routed to base failed (no answer, or a 5xx). Base is not
-// routed to for SuspectFor, and the map is read again.
+// routed to for SuspectFor, and the map is read again. A node the map named
+// has to answer in the background before it is used again.
 func (r *NamespaceRouter) Failed(base string) {
-	until := time.Now().Add(r.opts.SuspectFor).UnixNano()
-	v, _ := r.suspects.LoadOrStore(base, new(atomic.Int64))
-	v.(*atomic.Int64).Store(until)
+	r.suspects.Store(base, suspect{until: time.Now().Add(r.opts.SuspectFor).UnixNano()})
+	r.reached.Delete(base)
 	r.refreshSoon()
 }
 
@@ -676,22 +803,30 @@ func transactionRoute(ops []Operation, leases []string, kv []KVOp, timers []Time
 }
 
 func (r *NamespaceRouter) loop() {
+	var last time.Time
+	next := time.NewTimer(r.opts.Refresh)
+	defer next.Stop()
 	read := func() {
 		ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 		defer cancel()
+		again := r.opts.Refresh
 		if err := r.Refresh(ctx); err != nil && r.ctx.Err() == nil {
 			logDebug("NamespaceRouter.refresh", map[string]interface{}{"error": err.Error()})
+			// Refused (a 4xx): no sooner than usual. Anything else may pass.
+			var refused *HTTPError
+			if !errors.As(err, &refused) || refused.StatusCode < 400 || refused.StatusCode >= 500 {
+				again = min(again, readAgain)
+			}
 		}
+		last = time.Now()
+		next.Reset(again)
 	}
 	read()
-	last := time.Now()
-	tick := time.NewTicker(r.opts.Refresh)
-	defer tick.Stop()
 	for {
 		select {
 		case <-r.ctx.Done():
 			return
-		case <-tick.C:
+		case <-next.C:
 		case <-r.kick:
 			if wait := r.opts.MinGap - time.Since(last); wait > 0 {
 				select {
@@ -702,6 +837,5 @@ func (r *NamespaceRouter) loop() {
 			}
 		}
 		read()
-		last = time.Now()
 	}
 }

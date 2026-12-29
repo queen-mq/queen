@@ -33,8 +33,9 @@ export class LoadBalancer {
       lastFailure: null
     }]))
     
-    // Build virtual node ring for affinity strategy
-    if (strategy === 'affinity') {
+    // Build virtual node ring for affinity strategy. 'namespace' needs it too,
+    // for the requests its router cannot place.
+    if (strategy === 'affinity' || strategy === 'namespace') {
       this.#buildVirtualNodeRing()
     }
   }
@@ -118,7 +119,7 @@ export class LoadBalancer {
       return this.#urls[this.#currentIndex % this.#urls.length]
     }
 
-    if (this.#strategy === 'affinity') {
+    if (this.#strategy === 'affinity' || this.#strategy === 'namespace') {
       // Virtual node consistent hashing
       return this.#getAffinityUrl(key, healthyUrls)
     }
@@ -278,6 +279,11 @@ export class LoadBalancer {
   routeUrl(hint) {
     if (!this.#namespaceRouter || !hint) return null
     return this.#namespaceRouter.route(hint)
+  }
+
+  /** Look at the headers of an answer no router placed: they may wake it. */
+  wakeRouter(headers) {
+    this.#namespaceRouter?.wake(headers)
   }
 
   /** Observe routing headers on a routed response. */

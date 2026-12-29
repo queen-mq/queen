@@ -248,6 +248,7 @@ export class Queen {
       const router = new NamespaceRouter({
         urls,
         fetch: (signal) => httpClient.get(ROUTES_PATH, 10000, null, null, signal),
+        probe: (url, signal) => httpClient.readRoutesFrom(url, signal),
         refreshMillis: nr.refreshMillis,
         minRefreshGapMillis: nr.minRefreshGapMillis,
         suspectMillis,
@@ -258,8 +259,8 @@ export class Queen {
         knownUrlsOnly: nr.knownUrlsOnly,
         leaderOnly: nr.leaderOnly
       })
+      // It starts by itself, at the first answer that names a sub-cluster.
       loadBalancer.setNamespaceRouter(router)
-      router.start()
     }
     return httpClient
   }

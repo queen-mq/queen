@@ -38,6 +38,7 @@ from queen import (
     namespace_of_kv,
     parse_route_map,
 )
+from queen.http.load_balancer import LoadBalancer
 from queen.http.namespace_router import (
     GROUP_HEADER,
     GROUP_LEADER_HEADER,
@@ -62,6 +63,8 @@ class FakeNode:
         self.lock = threading.Lock()
         self.hits: List[Tuple[str, str, Optional[Any]]] = []
         self.answer: Optional[Callable[[BaseHTTPRequestHandler, bytes], None]] = None
+        # Dead: it drops every request, the reads of the map too (they are in hits then).
+        self.dead = False
 
         node = self
 
@@ -76,6 +79,12 @@ class FakeNode:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw = self.rfile.read(length) if length > 0 else b""
                 path = urlsplit(self.path).path
+
+                if node.dead:
+                    with node.lock:
+                        node.hits.append((self.command, path, None))
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
 
                 if self.command == "GET" and path == ROUTES_PATH:
                     cluster.record_route_read()
@@ -391,6 +400,23 @@ def router_of(q: Queen) -> NamespaceRouter:
     return lb.namespace_router
 
 
+async def reaches(q: Queen, queue: str, *urls: str) -> str:
+    """Start ``q``'s router (it sleeps until an answer names a sub-cluster, which
+    most of these nodes' answers do not) and wait until every one of ``urls``
+    has answered it and gets the requests of ``queue``; without ``urls``, any node."""
+    router_of(q).start()
+    seen: List[str] = []
+
+    def done() -> bool:
+        routed = router_of(q).route(RouteHint(queue=queue))
+        if routed is not None:
+            seen.append(routed[0])
+        return bool(seen) and set(urls) <= set(seen)
+
+    await wait_for(done, what=f"{queue} routed to {urls or 'a node'}, saw {set(seen)}")
+    return seen[-1]
+
+
 # ---------------------------------------------------------------------------
 # Pure unit tests: broker rules, lease-first precedence, 4096 groups, parsing
 # ---------------------------------------------------------------------------
@@ -542,7 +568,7 @@ def test_config_defaults_are_sticky_followers_and_leader_only_forces_members_fal
     assert cfg.followers is True
     assert cfg.sticky is True
     assert cfg.leader_only is False
-    assert cfg.refresh_millis == 5000
+    assert cfg.refresh_millis == 60000
     assert cfg.min_refresh_gap_millis == 500
 
     leader_cfg = NamespaceRoutingConfig(leader_only=True)
@@ -642,12 +668,13 @@ async def test_default_namespace_strategy_uses_sticky_followers_and_falls_back_t
     q = Queen(
         url=c.url(1),
         load_balancing_strategy="namespace",
-        health_retry_after_millis=200,
+        health_retry_after_millis=600,
         retry_attempts=2,
         retry_delay_millis=1,
     )
     try:
-        await wait_for(lambda: router_of(q).map is not None, what="routing map")
+        await reaches(q, "invoices")
+        await reaches(q, "orders")
         c.clear()
 
         for _ in range(8):
@@ -671,6 +698,7 @@ async def test_default_namespace_strategy_uses_sticky_followers_and_falls_back_t
         c.clear()
         await q.queue("invoices").partition("p").push({"n": 2})
         assert len(c.took(1)) == 1, "failed routed push must fail over to configured node 1"
+        await reaches(q, "invoices", c.url(other_follower))
         c.clear()
         await q.queue("invoices").partition("p").push({"n": 3})
         assert c.who_took()[0] == other_follower, "next request should route to remaining healthy follower"
@@ -681,6 +709,7 @@ async def test_default_namespace_strategy_uses_sticky_followers_and_falls_back_t
         c.clear()
         await q.queue("invoices").partition("p").push({"n": 4})
         assert len(c.took(1)) == 1
+        await reaches(q, "invoices", c.url(4))
         c.clear()
         await q.queue("invoices").partition("p").push({"n": 5})
         assert c.who_took()[0] == 4, "all followers suspected -> should fall back to group 1's leader (member)"
@@ -694,11 +723,12 @@ async def test_default_namespace_strategy_uses_sticky_followers_and_falls_back_t
         await q.queue("invoices").partition("p").push({"n": 7})
         assert c.who_took()[0] == 1, "all members suspected -> should fall back to configured node 1"
 
-        # Restore nodes and wait for suspect_millis (200ms) to expire -> returns to sticky follower!
+        # Restore nodes and wait for suspect_millis (600ms) to expire -> returns to sticky follower!
         c.set_answer(who, None)
         c.set_answer(other_follower, None)
         c.set_answer(4, None)
-        await asyncio.sleep(0.26)
+        await asyncio.sleep(0.66)
+        await reaches(q, "invoices", c.url(who))
         c.clear()
         await q.queue("invoices").partition("p").push({"n": 8})
         assert c.who_took()[0] == who
@@ -720,7 +750,8 @@ async def test_leader_only_routes_all_sdk_call_sites_to_group_leader():
         retry_delay_millis=1,
     )
     try:
-        await wait_for(lambda: router_of(q).map is not None, what="routing map")
+        await reaches(q, "invoices", c.url(4))
+        await reaches(q, "orders", c.url(1))
         g1_pid = str((1 << 40) + 5)
 
         async def do_buffered_push() -> None:
@@ -852,7 +883,7 @@ async def test_members_followers_sticky_seed_and_known_urls_only_modes():
         namespace_routing={"refresh_millis": 60000, "members": True, "followers": False, "sticky": False},
     )
     try:
-        await wait_for(lambda: router_of(q_mem).map is not None)
+        await reaches(q_mem, "invoices", c.url(3), c.url(4), c.url(6))
         c.clear()
         for _ in range(9):
             await q_mem.queue("invoices").partition("p").push({"n": 1})
@@ -868,7 +899,7 @@ async def test_members_followers_sticky_seed_and_known_urls_only_modes():
         namespace_routing={"refresh_millis": 60000, "members": True, "followers": True, "sticky": False},
     )
     try:
-        await wait_for(lambda: router_of(q_fol).map is not None)
+        await reaches(q_fol, "invoices", c.url(3), c.url(6))
         c.clear()
         for _ in range(6):
             await q_fol.queue("invoices").partition("p").push({"n": 1})
@@ -888,7 +919,8 @@ async def test_members_followers_sticky_seed_and_known_urls_only_modes():
         namespace_routing={"refresh_millis": 60000, "members": True, "followers": True, "sticky": True, "seed": 1},
     )
     try:
-        await wait_for(lambda: router_of(q_s0).map is not None and router_of(q_s1).map is not None)
+        await reaches(q_s0, "invoices", c.url(3))
+        await reaches(q_s1, "invoices", c.url(6))
         c.clear()
         await q_s0.queue("invoices").push({"n": 1})
         assert c.who_took()[0] == 3
@@ -905,7 +937,7 @@ async def test_members_followers_sticky_seed_and_known_urls_only_modes():
         namespace_routing={"refresh_millis": 60000, "leader_only": True, "known_urls_only": True},
     )
     try:
-        await wait_for(lambda: router_of(q_known).map is not None)
+        await reaches(q_known, "orders", c.url(1))
         c.clear()
         # Group 1's leader (node 4) is NOT in configured URLs -> falls back, never hits 4.
         await q_known.queue("invoices").push({"n": 1})
@@ -922,14 +954,18 @@ async def test_members_followers_sticky_seed_and_known_urls_only_modes():
 @pytest.mark.asyncio
 async def test_header_observation_failover_group_mismatch_missing_leader_and_wrong_group():
     c = FakeCluster(1, 2, 3, 4)
-    c.billing_map("v1")
+    # Node 3 led before, so it has answered this client already.
+    c.set_map("v0", 0, {"billing": 1}, {"invoices": "billing"}, [(0, 1, [1, 2]), (1, 3, [3, 4])])
     q = Queen(
         url=c.url(1),
         load_balancing_strategy="namespace",
         namespace_routing={"leader_only": True, "refresh_millis": 60000, "min_refresh_gap_millis": 1},
     )
     try:
-        await wait_for(lambda: router_of(q).map is not None)
+        await reaches(q, "invoices", c.url(3))
+        c.billing_map("v1")
+        await router_of(q).refresh()
+        await reaches(q, "invoices", c.url(4))
         reads = c.reads
 
         # 1. Failover header (x-queen-sub-cluster / x-queen-sub-cluster-leader) immediately follows node 3 + refreshes.
@@ -998,9 +1034,10 @@ async def test_periodic_refresh_and_fallback_on_older_broker():
         namespace_routing={"leader_only": True, "refresh_millis": 30},
     )
     try:
-        await wait_for(lambda: router_of(q).map is not None)
+        await reaches(q, "invoices", c.url(4))
         c.set_map("v2", 0, {"billing": 1}, {"invoices": "billing"}, [(0, 1, [1, 2]), (1, 3, [3, 4])])
         await wait_for(lambda: router_of(q).map.version == "v2", what="periodic v2 refresh")
+        await reaches(q, "invoices", c.url(3))
         c.clear()
         await q.queue("invoices").push({"n": 1})
         assert c.who_took()[0] == 3
@@ -1008,7 +1045,7 @@ async def test_periodic_refresh_and_fallback_on_older_broker():
         await q.close()
         c.close()
 
-    # Older broker (404 on GET /api/v1/namespaces): falls back to round-robin over configured URLs.
+    # Older broker (404 on GET /api/v1/namespaces): the configured URLs, as with "affinity".
     old = FakeCluster(1, 2)
     q_old = Queen(
         urls=[old.url(1), old.url(2)],
@@ -1016,12 +1053,21 @@ async def test_periodic_refresh_and_fallback_on_older_broker():
         namespace_routing={"refresh_millis": 60000},
     )
     try:
+        router_of(q_old).start()
         await wait_for(lambda: old.reads > 0, what="initial route attempt on old broker")
         assert router_of(q_old).map is None
         old.clear()
-        for _ in range(4):
-            await q_old.queue("invoices").push({"n": 1})
-        assert (len(old.took(1)), len(old.took(2))) == (2, 2)
+        by_namespace = LoadBalancer([old.url(1), old.url(2)], "namespace")
+        by_affinity = LoadBalancer([old.url(1), old.url(2)], "affinity")
+        used = set()
+        for i in range(50):
+            used.add(by_namespace.get_next_url(f"q{i}:*:g"))
+            assert by_namespace.get_next_url(f"q{i}:*:g") == by_affinity.get_next_url(f"q{i}:*:g")
+        assert len(used) == 2, "the keys spread over both nodes"
+        # The client itself: every pop of one queue goes to the node its key names.
+        for _ in range(6):
+            await q_old.queue("invoices").batch(1).wait(False).pop()
+        assert sorted([len(old.took(1)), len(old.took(2))]) == [0, 6]
     finally:
         await q_old.close()
         old.close()
@@ -1042,7 +1088,9 @@ async def test_no_failover_retry_for_non_idempotent_kv_and_lock_ops():
         enable_failover=True,
     )
     try:
-        await wait_for(lambda: router_of(q).map is not None)
+        async def on_node_4() -> None:
+            await asyncio.sleep(0.01)
+            await reaches(q, "invoices", c.url(4))
 
         # Non-idempotent KV ops: MUST NOT fail over to node 1 on 503.
         for call in (
@@ -1051,7 +1099,7 @@ async def test_no_failover_retry_for_non_idempotent_kv_and_lock_ops():
             lambda: q.kv.delete("billing", "k"),
             lambda: q.kv.put("billing", "k", 1, forever=True, expect=1),
         ):
-            await asyncio.sleep(0.01)
+            await on_node_4()
             c.clear()
             with pytest.raises(Exception):
                 await call()
@@ -1064,7 +1112,7 @@ async def test_no_failover_retry_for_non_idempotent_kv_and_lock_ops():
             lambda: q.locks.renew("inv", token=5, ttl_seconds=10, namespace="billing"),
             lambda: q.locks.acquire("inv", ttl_seconds=10, namespace="billing"),
         ):
-            await asyncio.sleep(0.01)
+            await on_node_4()
             c.clear()
             with pytest.raises(Exception):
                 await call()
@@ -1078,7 +1126,7 @@ async def test_no_failover_retry_for_non_idempotent_kv_and_lock_ops():
             lambda: q.locks.get_in("billing", "inv"),
             lambda: q.locks.acquire("inv", ttl_seconds=10, owner="w1", namespace="billing"),
         ):
-            await asyncio.sleep(0.01)
+            await on_node_4()
             c.clear()
             await call()
             assert len(c.took(4)) == 1
@@ -1136,4 +1184,161 @@ async def test_admin_namespace_methods_wire_contract():
         ]
     finally:
         await q.close()
+        c.close()
+
+
+# ---------------------------------------------------------------------------
+# As the default strategy: nodes this client cannot reach, clusters without
+# sub-clusters
+# ---------------------------------------------------------------------------
+
+
+def map_naming(version: str, *addresses: str) -> str:
+    """A map whose one group, the default, has its nodes at these addresses; the first one leads."""
+    nodes = [{"id": i + 1, "address": a, "voter": True} for i, a in enumerate(addresses)]
+    return json.dumps(
+        {
+            "version": version,
+            "namespaces": [],
+            "queues": [],
+            "groups": {"default": 0},
+            "routes": [{"group": 0, "leader": 1, "nodes": nodes}],
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_request_never_waits_for_an_address_that_does_not_answer():
+    c = FakeCluster(1)
+    # They accept connections and never answer: a request there waits for its timeout.
+    silent = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]
+    c._routes = map_naming("v1", *(f"127.0.0.1:{s.getsockname()[1]}" for s in silent))
+    q = Queen(url=c.url(1), load_balancing_strategy="namespace", namespace_routing={"suspect_millis": 20})
+    try:
+        router_of(q).start()
+        await wait_for(lambda: router_of(q).map is not None)
+        c.clear()
+        for i in range(20):
+            start = time.monotonic()
+            await asyncio.wait_for(q.queue("invoices").push({"n": i}), timeout=2)
+            assert time.monotonic() - start < 1, f"push {i} waited"
+            await asyncio.sleep(0.005)
+        assert len(c.took(1)) == 20, "the configured node took them all"
+        for s in silent:
+            s.setblocking(False)
+        tried = 0
+        for s in silent:
+            try:
+                s.accept()[0].close()
+                tried += 1
+            except BlockingIOError:
+                pass
+        assert tried > 0, "the addresses were tried, in the background"
+    finally:
+        await q.close()
+        c.close()
+        for s in silent:
+            s.close()
+
+
+@pytest.mark.asyncio
+async def test_another_cluster_at_an_address_of_the_map_gets_no_request():
+    mine, other = FakeCluster(1), FakeCluster(9)
+    mine._routes = map_naming("mine", other.addr(9))
+    other._routes = map_naming("other", other.addr(9))
+    q = Queen(url=mine.url(1), load_balancing_strategy="namespace", namespace_routing={"suspect_millis": 10})
+    try:
+        router_of(q).start()
+        await wait_for(lambda: router_of(q).map is not None)
+        for i in range(10):
+            await q.queue("invoices").push({"n": i})
+            await asyncio.sleep(0.01)
+        assert other.reads > 0, "it was asked for its map"
+        assert other.took(9) == [], "and got no request"
+        assert len(mine.took(1)) == 10
+    finally:
+        await q.close()
+        mine.close()
+        other.close()
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_failed_is_asked_before_it_gets_a_request():
+    c = FakeCluster(1, 2)
+    c._routes = map_naming("v1", c.addr(2))
+    q = Queen(
+        url=c.url(1),
+        load_balancing_strategy="namespace",
+        namespace_routing={"suspect_millis": 10, "min_refresh_gap_millis": 60000},
+        retry_delay_millis=1,
+    )
+    try:
+        await reaches(q, "invoices", c.url(2))
+        c.clear()
+        c.nodes[2].dead = True
+        for i in range(10):
+            await q.queue("invoices").push({"n": i})
+            await asyncio.sleep(0.015)
+        paths = [path for _, path, _ in c.took(2)]
+        assert paths.count("/api/v1/push") == 1, "only the request that found it dead"
+        assert 0 < paths.count(ROUTES_PATH) < 10, "and the router's questions, less and less often"
+        assert len(c.took(1)) == 10
+    finally:
+        await q.close()
+        c.close()
+
+
+@pytest.mark.asyncio
+async def test_the_default_sends_nothing_of_its_own_until_an_answer_names_a_sub_cluster():
+    c = FakeCluster(1, 2)
+    c._routes = map_naming("v1", c.addr(2))
+    q = Queen(url=c.url(1))
+    try:
+        for i in range(3):
+            await q.queue("invoices").push({"n": i})
+        await asyncio.sleep(0.05)
+        assert c.reads == 0, "no read of the map"
+        assert len(c.took(1)) == 3
+
+        c.answer_headers(1, group=0, leader="1")
+        await q.queue("invoices").push({"n": 4})
+        await wait_for(lambda: router_of(q).route(RouteHint(queue="invoices")) == (c.url(2), 0), what="node 2")
+        c.clear()
+        await q.queue("invoices").push({"n": 5})
+        assert c.who_took()[0] == 2
+    finally:
+        await q.close()
+        c.close()
+
+
+@pytest.mark.asyncio
+async def test_a_single_configured_node_gets_the_attempts_it_always_had():
+    c = FakeCluster(1)
+    calls = 0
+
+    def third_time_lucky(h: BaseHTTPRequestHandler, _raw: bytes) -> None:
+        nonlocal calls
+        calls += 1
+        body = b'{"error":"no leader"}' if calls < 3 else b'[{"status":"queued","transactionId":"t"}]'
+        h.send_response(503 if calls < 3 else 200)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(body)))
+        h.end_headers()
+        h.wfile.write(body)
+
+    try:
+        # The last one: the node is also the one the map routes to.
+        for config, routed in (({}, False), ({"load_balancing_strategy": "affinity"}, False), ({}, True)):
+            q = Queen(url=c.url(1), retry_delay_millis=5, **config)
+            try:
+                if routed:
+                    c._routes = map_naming("v1", c.addr(1))
+                    await reaches(q, "invoices", c.url(1))
+                calls = 0
+                c.set_answer(1, third_time_lucky)
+                await q.queue("invoices").push({"n": 1})
+                assert calls == 3, f"{config}, routed={routed}"
+            finally:
+                await q.close()
+    finally:
         c.close()

@@ -45,7 +45,7 @@ export interface GroupRoute {
 
 /** Configuration of the `namespace` load-balancing strategy (`QueenConfig.namespaceRouting`). */
 export interface NamespaceRoutingOptions {
-  /** Periodic map refresh interval in milliseconds (default 5000). */
+  /** Periodic map refresh interval in milliseconds (default 60000). */
   refreshMillis?: number | undefined
   /** Minimum gap between reactive refreshes triggered by headers or errors (default 500). */
   minRefreshGapMillis?: number | undefined
@@ -71,6 +71,11 @@ export interface NamespaceRouterOptions extends NamespaceRoutingOptions {
   urls?: string[] | undefined
   /** Fetches `GET /api/v1/namespaces` from any node. */
   fetch?: ((signal?: AbortSignal) => Promise<unknown>) | undefined
+  /**
+   * Fetches `GET /api/v1/namespaces` from the node at `url`. A node the map
+   * named is used only after it has answered this once; without `probe`, at once.
+   */
+  probe?: ((url: string, signal?: AbortSignal) => Promise<unknown>) | undefined
 }
 
 /** Extract the group number from a lease ID tag (`g<g>.<tail>`), or `null` when untagged/invalid. */
@@ -112,6 +117,8 @@ export declare class NamespaceRouter {
   get reads(): number
   /** Start background refreshes of the routing map. */
   start(): void
+  /** Look at the headers of any answer: the first one that names a sub-cluster starts the router. */
+  wake(headers: Headers | Record<string, string | undefined> | null | undefined): void
   /** Stop background refreshes and abort any in-flight refresh. */
   close(): void
   /** Fetch and apply the routing map now. */

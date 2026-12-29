@@ -119,7 +119,10 @@ class Queen:
             timeout_millis: Request timeout in milliseconds
             retry_attempts: Number of retry attempts
             retry_delay_millis: Initial retry delay (exponential backoff)
-            load_balancing_strategy: 'affinity', 'round-robin', or 'session'
+            load_balancing_strategy: 'namespace' (default), 'affinity',
+                'round-robin', or 'session'. 'namespace' sends each request to
+                a node of the sub-cluster that holds its namespace; a cluster
+                without sub-clusters gets them exactly as with 'affinity'
             affinity_hash_ring: Virtual nodes per server for affinity
             enable_failover: Enable automatic failover
             health_retry_after_millis: Retry unhealthy backends after N ms

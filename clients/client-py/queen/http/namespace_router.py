@@ -38,7 +38,7 @@ import json
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urlsplit
 
 from ..utils import logger
@@ -332,7 +332,7 @@ class NamespaceRoutingConfig:
     group's leader.
     """
 
-    refresh_millis: int = 5000
+    refresh_millis: int = 60000
     min_refresh_gap_millis: int = 500
     suspect_millis: Optional[int] = None
     members: bool = True
@@ -386,6 +386,12 @@ class _RouteState:
     followers: Dict[int, List[str]]
 
 
+# A map read that failed is tried again this soon.
+_READ_AGAIN_SECONDS = 5.0
+# An address that never answers is asked again at least this often.
+_MAX_ASK_AGAIN_SECONDS = 60.0
+
+
 def _get_header(headers: Optional[Mapping[str, str]], *names: str) -> str:
     if not headers:
         return ""
@@ -406,9 +412,15 @@ def _get_header(headers: Optional[Mapping[str, str]], *names: str) -> str:
 class NamespaceRouter:
     """Routes requests by namespace using the broker's routing map.
 
-    Background refresh starts on :meth:`start` (when an asyncio loop is
-    running) or lazily on the first routed request, and is cancelled cleanly
-    by :meth:`close`.
+    The router sleeps until an answer names the sub-cluster that served it
+    (:meth:`wake`). A cluster without sub-clusters, or a proxy, never does: the
+    client then sends no request of its own. :meth:`start` starts it by hand,
+    :meth:`close` stops it.
+
+    The map names each node by the address the cluster uses inside, which a
+    client outside its network may not reach. No request ever waits for such an
+    address: with ``probe`` it is asked in the background, and used once it has
+    answered. Until then requests go to the configured URLs.
     """
 
     def __init__(
@@ -417,6 +429,7 @@ class NamespaceRouter:
         fetch: Optional[Callable[[], Awaitable[Any]]],
         config: Optional[Union[NamespaceRoutingConfig, Mapping[str, Any]]] = None,
         *,
+        probe: Optional[Callable[[str], Awaitable[Any]]] = None,
         refresh_millis: Optional[int] = None,
         min_refresh_gap_millis: Optional[int] = None,
         suspect_millis: Optional[int] = None,
@@ -450,7 +463,9 @@ class NamespaceRouter:
             cfg.members = False
 
         self._fetch = fetch
-        self._refresh_millis = cfg.refresh_millis if cfg.refresh_millis > 0 else 5000
+        # Reads the map from the node at one URL, once.
+        self._probe = probe
+        self._refresh_millis = cfg.refresh_millis if cfg.refresh_millis > 0 else 60000
         self._min_refresh_gap_millis = (
             cfg.min_refresh_gap_millis if cfg.min_refresh_gap_millis > 0 else 500
         )
@@ -476,9 +491,14 @@ class NamespaceRouter:
                 self._scheme = parsed.scheme
             if host not in self._seeds:
                 self._seeds[host] = cleaned
+        self._seed_urls = set(self._seeds.values())
 
         self._state: Optional[_RouteState] = None
-        self._suspects: Dict[str, float] = {}
+        # url -> (not used before, how often in a row it did not answer)
+        self._suspects: Dict[str, Tuple[float, int]] = {}
+        # The nodes the map named that have answered this client, and those being asked
+        self._reached: Set[str] = set()
+        self._asking: Dict[str, "asyncio.Task[None]"] = {}
         self._reads = 0
         self._task: Optional["asyncio.Task[None]"] = None
         self._kick: Optional[asyncio.Event] = None
@@ -488,19 +508,21 @@ class NamespaceRouter:
 
     def start(self) -> None:
         """Start the background refresh loop if an event loop is running."""
-        if self._closed or self._task is not None:
+        if self._closed or (self._task is not None and not self._task.done()):
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            # Constructed outside a running event loop; will start lazily on
-            # the first async request via ensure_started().
             return
         self._task = loop.create_task(self._loop())
 
-    def ensure_started(self) -> None:
-        """Start the background refresh task if not already running."""
-        self.start()
+    def wake(self, headers: Optional[Mapping[str, str]]) -> None:
+        """Look at the headers of any answer: the first one that names a
+        sub-cluster starts the router."""
+        if self._closed or (self._task is not None and not self._task.done()):
+            return
+        if _get_header(headers, SUB_CLUSTER_HEADER, GROUP_HEADER):
+            self.start()
 
     async def close(self) -> None:
         """Stop the background refresh loop and cancel its task cleanly."""
@@ -508,12 +530,13 @@ class NamespaceRouter:
         if self._stop_event is not None:
             self._stop_event.set()
         task, self._task = self._task, None
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        for running in [task, *self._asking.values()]:
+            if running is not None and not running.done():
+                running.cancel()
+                try:
+                    await running
+                except asyncio.CancelledError:
+                    pass
 
     @property
     def map(self) -> Optional[RouteMap]:
@@ -535,6 +558,10 @@ class NamespaceRouter:
         st = self._derive(m)
         old = self._state
         self._state = st
+        # A node that left the cluster: another one may get its address.
+        named = {u for urls in st.members.values() for u in urls}
+        self._reached &= named
+        self._suspects = {u: v for u, v in self._suspects.items() if u in named}
         self._reads += 1
         if old is None or old.m.version != m.version:
             logger.log(
@@ -592,51 +619,85 @@ class NamespaceRouter:
         )
 
     def _is_suspected(self, base: str) -> bool:
-        until = self._suspects.get(base)
-        return until is not None and time.monotonic() < until
+        suspect = self._suspects.get(base)
+        return suspect is not None and time.monotonic() < suspect[0]
 
-    def _pick(self, candidates: List[str], start: int) -> Optional[str]:
-        n = len(candidates)
-        if n == 0:
-            return None
-        for offset in range(n):
-            cand = candidates[(start + offset) % n]
-            if cand and not self._is_suspected(cand):
-                return cand
-        return None
+    def _is_reached(self, base: str) -> bool:
+        """A configured URL is the user's word; an address of the map has to answer first."""
+        return self._probe is None or base in self._seed_urls or base in self._reached
+
+    def _pick(self, pools: List[List[str]]) -> Optional[str]:
+        """The first node of ``pools``, in their order, that this client can use
+        now. One it would have preferred but has never reached is asked meanwhile."""
+        if self._sticky:
+            start = self._seed
+        else:
+            self._rr += 1
+            start = self._rr
+        unreached: Optional[str] = None
+        picked: Optional[str] = None
+        for pool in pools:
+            for offset in range(len(pool)):
+                cand = pool[(start + offset) % len(pool)]
+                if self._is_suspected(cand):
+                    continue
+                if self._is_reached(cand):
+                    picked = cand
+                    break
+                unreached = unreached or cand
+            if picked is not None:
+                break
+        if unreached is not None:
+            self._ask(unreached)
+        return picked
+
+    def _ask(self, base: str) -> None:
+        if self._closed or base in self._asking:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self._ask_node(base))
+        except RuntimeError:
+            return
+        self._asking[base] = task
+        task.add_done_callback(lambda _t: self._asking.pop(base, None))
+
+    async def _ask_node(self, base: str) -> None:
+        """Read the map from ``base`` itself. It is one of this cluster's nodes
+        when its map is the same as ours: at a private address something else
+        can answer, another cluster too."""
+        assert self._probe is not None
+        try:
+            version = parse_route_map(await self._probe(base)).version
+            if self._state is None or version != self._state.m.version:
+                # Ours may only be older.
+                if version != (await self.refresh()).version:
+                    raise ValueError("it has another routing map")
+            self._suspects.pop(base, None)
+            self._reached.add(base)
+        except Exception as err:  # noqa: BLE001
+            misses = self._suspects.get(base, (0.0, 0))[1] + 1
+            wait = min(self._suspect_millis / 1000.0 * 2 ** min(misses - 1, 16), _MAX_ASK_AGAIN_SECONDS)
+            self._suspects[base] = (time.monotonic() + wait, misses)
+            logger.log("NamespaceRouter.unreachable", {"url": base, "error": str(err), "ask_again_s": wait})
 
     def route(self, hint: RouteHint) -> Optional[Tuple[str, int]]:
-        """Choose ``(base_url, group)`` for ``hint``, or ``None`` to fall back to any node."""
+        """Choose ``(base_url, group)`` for ``hint``, or ``None`` to fall back to a configured URL."""
         st = self._state
         if st is None:
             return None
         g = st.m.group_of(hint)
+        pools: List[List[str]] = []
         if self._members:
-            if self._sticky:
-                start = self._seed
-            else:
-                self._rr += 1
-                start = self._rr
             if self._followers:
-                fs = st.followers.get(g)
-                if fs:
-                    chosen = self._pick(fs, start)
-                    if chosen is not None:
-                        return (chosen, g)
-            ms = st.members.get(g)
-            if ms:
-                chosen = self._pick(ms, start)
-                if chosen is not None:
-                    return (chosen, g)
-            return None
-
-        leader_id = st.leader.get(g)
-        if leader_id is None:
-            return None
-        base = st.node_url.get(g, {}).get(leader_id, "")
-        if not base or self._is_suspected(base):
-            return None
-        return (base, g)
+                pools.append(st.followers.get(g, []))
+            pools.append(st.members.get(g, []))
+        else:
+            leader_id = st.leader.get(g)
+            leader = st.node_url.get(g, {}).get(leader_id, "") if leader_id is not None else ""
+            if leader:
+                pools.append([leader])
+        base = self._pick(pools)
+        return (base, g) if base is not None else None
 
     def observe(self, base: str, group: int, headers: Optional[Mapping[str, str]]) -> None:
         """Observe routing headers from a response to a routed request.
@@ -703,8 +764,11 @@ class NamespaceRouter:
         )
 
     def failed(self, base: str) -> None:
-        """Mark ``base`` suspected for ``suspect_millis`` and schedule a map refresh."""
-        self._suspects[base] = time.monotonic() + (self._suspect_millis / 1000.0)
+        """Mark ``base`` suspected for ``suspect_millis`` and schedule a map
+        refresh. A node the map named has to answer in the background before it
+        is used again."""
+        self._suspects[base] = (time.monotonic() + (self._suspect_millis / 1000.0), 0)
+        self._reached.discard(base)
         self.refresh_soon()
 
     def wrong_group(self) -> None:
@@ -718,7 +782,9 @@ class NamespaceRouter:
         else:
             self._pending_kick = True
 
-    async def _safe_refresh(self) -> None:
+    async def _safe_refresh(self) -> float:
+        """Read the map; returns the seconds until it is read again."""
+        refresh_s = self._refresh_millis / 1000.0
         try:
             await asyncio.wait_for(self.refresh(), timeout=10.0)
         except asyncio.CancelledError:
@@ -726,6 +792,11 @@ class NamespaceRouter:
         except Exception as err:  # noqa: BLE001
             if not self._closed:
                 logger.log("NamespaceRouter.refresh", {"error": str(err)})
+            # Refused (a 4xx): no sooner than usual. Anything else may pass.
+            status = getattr(getattr(err, "response", None), "status_code", 0)
+            if not 400 <= status < 500:
+                return min(refresh_s, _READ_AGAIN_SECONDS)
+        return refresh_s
 
     async def _loop(self) -> None:
         self._kick = asyncio.Event()
@@ -737,9 +808,8 @@ class NamespaceRouter:
             self._stop_event.set()
             return
 
-        await self._safe_refresh()
+        again_s = await self._safe_refresh()
         last = time.monotonic()
-        refresh_s = self._refresh_millis / 1000.0
         min_gap_s = self._min_refresh_gap_millis / 1000.0
 
         while not self._closed:
@@ -748,7 +818,7 @@ class NamespaceRouter:
             try:
                 done, pending = await asyncio.wait(
                     {kick_task, stop_task},
-                    timeout=refresh_s,
+                    timeout=again_s,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 for p in pending:
@@ -775,7 +845,7 @@ class NamespaceRouter:
                 if self._closed:
                     return
 
-            await self._safe_refresh()
+            again_s = await self._safe_refresh()
             last = time.monotonic()
 
 

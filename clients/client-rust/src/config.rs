@@ -205,7 +205,7 @@ impl Default for Config {
             timeout: Duration::from_secs(30),
             retry_attempts: 3,
             retry_delay: Duration::from_secs(1),
-            strategy: Strategy::Affinity,
+            strategy: Strategy::Namespace,
             namespace_routing: None,
             // The JS LoadBalancer's own fallback is 150, but its client always
             // passes 128 from CLIENT_DEFAULTS, so 128 is the effective default
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(c.timeout, Duration::from_secs(30));
         assert_eq!(c.retry_attempts, 3);
         assert_eq!(c.retry_delay, Duration::from_secs(1));
-        assert_eq!(c.strategy, Strategy::Affinity);
+        assert_eq!(c.strategy, Strategy::Namespace);
         assert_eq!(c.affinity_hash_ring, 128);
         assert!(c.failover);
         assert_eq!(c.health_retry_after, Duration::from_secs(5));

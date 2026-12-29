@@ -85,13 +85,19 @@ final class CurlTransport
      * @return array{status: int, body: string, retryAfter: string, headers: array<string, string>}
      * @throws TransportException when no HTTP answer arrived
      */
-    public function request(string $method, string $url, array $headers, ?string $body, int $timeoutMillis): array
-    {
+    public function request(
+        string $method,
+        string $url,
+        array $headers,
+        ?string $body,
+        int $timeoutMillis,
+        int $connectTimeoutMillis = self::CONNECT_TIMEOUT_MILLIS,
+    ): array {
         $handle = $this->handle();
         $retryAfter = [];
         $routingHeaders = [];
         curl_reset($handle);
-        curl_setopt_array($handle, $this->options($method, $url, $headers, $body, $timeoutMillis, self::CONNECT_TIMEOUT_MILLIS, $retryAfter, $routingHeaders));
+        curl_setopt_array($handle, $this->options($method, $url, $headers, $body, $timeoutMillis, $connectTimeoutMillis, $retryAfter, $routingHeaders));
         $responseBody = curl_exec($handle);
         if (!is_string($responseBody)) {
             throw TransportException::fromCurl(curl_errno($handle), curl_error($handle), $url);

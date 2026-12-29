@@ -2,6 +2,8 @@
 
 namespace Queen\Http;
 
+use Queen\Exceptions\HttpException;
+
 /**
  * Client-side router for the 'namespace' load-balancing strategy.
  *
@@ -16,15 +18,29 @@ namespace Queen\Http;
  * so followers keep preparing commands for their group's leader instead of
  * saturating the leader's CPU. Set `leaderOnly: true` (or `members: false`)
  * to route directly to each group's leader.
+ *
+ * The map names each node by the address the cluster uses inside, which a
+ * client outside its network may not reach. Such a node is asked for its map
+ * first ($probe) and used once it has answered; until then requests go to the
+ * configured URLs. The request under way waits for that question, so $probe
+ * has to give up quickly; a request asks one node at most, and a node that does
+ * not answer is asked again less and less often.
  */
 final class NamespaceRouter
 {
-    public const DEFAULT_REFRESH_MILLIS = 5000;
+    /** The answers say when the map went stale before that. */
+    public const DEFAULT_REFRESH_MILLIS = 60000;
     public const DEFAULT_MIN_REFRESH_GAP_MILLIS = 500;
     public const DEFAULT_SUSPECT_MILLIS = 5000;
+    /** A map read that failed is tried again this soon. */
+    private const READ_AGAIN_MILLIS = 5000;
+    /** A node that never answers is asked again at least this often. */
+    private const MAX_ASK_AGAIN_MILLIS = 60000;
 
     /** @var callable(): string */
     private $fetch;
+    /** @var (callable(string): string)|null The map as the node at one base URL gives it. */
+    private $probe;
     /** @var callable(): float Monotonic clock in milliseconds. */
     private $clock;
 
@@ -51,11 +67,18 @@ final class NamespaceRouter
     /** @var array<int, list<string>> group -> reachable follower base URLs (members excluding leader) */
     private array $followers = [];
 
-    /** @var array<string, float> base URL -> monotonic ms until which it is suspected */
+    /**
+     * @var array<string, array{until: float, misses: int}> base URL -> monotonic
+     *      ms until which it is not used, and how often in a row it did not
+     *      answer when asked
+     */
     private array $suspects = [];
+    /** @var array<string, true> map addresses that answered this client */
+    private array $reached = [];
     private int $rr = 0;
 
     private ?float $lastAttemptMs = null;
+    private bool $readAgainSoon = false;
     private bool $refreshPending = false;
     private bool $refreshing = false;
     private int $reads = 0;
@@ -75,10 +98,14 @@ final class NamespaceRouter
      *   leaderOnly?: bool,
      *   clock?: callable(): float,
      * } $options
+     * @param (callable(string): string)|null $probe Reads the map from the node
+     *        at one base URL, once. Without it, a node the map names is used
+     *        without having answered first.
      */
-    public function __construct(array $urls, callable $fetch, array $options = [])
+    public function __construct(array $urls, callable $fetch, array $options = [], ?callable $probe = null)
     {
         $this->fetch = $fetch;
+        $this->probe = $probe;
         $this->clock = $options['clock'] ?? static fn (): float => hrtime(true) / 1_000_000.0;
 
         $this->refreshMillis = isset($options['refreshMillis']) && $options['refreshMillis'] > 0
@@ -142,12 +169,17 @@ final class NamespaceRouter
     {
         $this->refreshing = true;
         $this->refreshPending = false;
+        $this->readAgainSoon = false;
         try {
             $body = ($this->fetch)();
             $map = RouteMap::parse($body);
             $this->derive($map);
             $this->reads++;
             return $map;
+        } catch (\Throwable $error) {
+            // Refused (a 4xx): no sooner than usual. Anything else may pass.
+            $this->readAgainSoon = !$error instanceof HttpException || $error->statusCode >= 500;
+            throw $error;
         } finally {
             $this->lastAttemptMs = $this->nowMs();
             $this->refreshing = false;
@@ -156,9 +188,9 @@ final class NamespaceRouter
 
     /**
      * Choose the base URL and group for a request with hint $hint, or null
-     * when no node can be chosen (no map yet, no leader/member known, or every
-     * candidate is currently suspected), in which case the request falls back
-     * to any configured seed node.
+     * when no node can be chosen (no map yet, no leader/member known, or none
+     * this client can use now), in which case the request falls back to any
+     * configured seed node.
      *
      * @return array{url: string, group: int}|null
      */
@@ -172,36 +204,17 @@ final class NamespaceRouter
         $g = $this->map->groupOf($hint);
 
         if ($this->membersMode) {
-            $members = $this->members[$g] ?? [];
-            if ($members === []) {
-                return null;
+            $pools = [$this->members[$g] ?? []];
+            if ($this->followersMode) {
+                array_unshift($pools, $this->followers[$g] ?? []);
             }
-            $start = $this->sticky ? $this->seed : $this->rr++;
-            $followers = $this->followers[$g] ?? [];
-            if ($this->followersMode && $followers !== []) {
-                $picked = $this->pickNonSuspected($followers, $start);
-                if ($picked !== null) {
-                    return ['url' => $picked, 'group' => $g];
-                }
-            }
-            $picked = $this->pickNonSuspected($members, $start);
-            if ($picked !== null) {
-                return ['url' => $picked, 'group' => $g];
-            }
-
-            return null;
+        } else {
+            $leader = isset($this->leader[$g]) ? $this->groupNodeUrl[$g][$this->leader[$g]] ?? '' : '';
+            $pools = [$leader !== '' ? [$leader] : []];
         }
+        $picked = $this->pick($pools);
 
-        if (!isset($this->leader[$g])) {
-            return null;
-        }
-        $leaderId = $this->leader[$g];
-        $base = $this->groupNodeUrl[$g][$leaderId] ?? '';
-        if ($base === '' || $this->isSuspected($base)) {
-            return null;
-        }
-
-        return ['url' => $base, 'group' => $g];
+        return $picked !== null ? ['url' => $picked, 'group' => $g] : null;
     }
 
     /**
@@ -255,14 +268,16 @@ final class NamespaceRouter
 
     /**
      * A request routed to $base failed (transport error or 5xx): suspect $base
-     * for suspectMillis and ask for a fresh map.
+     * for suspectMillis and ask for a fresh map. A node the map named has to
+     * answer again before it is used.
      */
     public function failed(string $base): void
     {
         $normalized = rtrim($base, '/');
         if ($this->suspectMillis > 0) {
-            $this->suspects[$normalized] = $this->nowMs() + $this->suspectMillis;
+            $this->suspects[$normalized] = ['until' => $this->nowMs() + $this->suspectMillis, 'misses' => 0];
         }
+        unset($this->reached[$normalized]);
         $this->refreshSoon();
     }
 
@@ -277,16 +292,9 @@ final class NamespaceRouter
 
     public function isSuspected(string $base): bool
     {
-        $normalized = rtrim($base, '/');
-        if (!isset($this->suspects[$normalized])) {
-            return false;
-        }
-        if ($this->nowMs() < $this->suspects[$normalized]) {
-            return true;
-        }
-        unset($this->suspects[$normalized]);
+        $suspect = $this->suspects[rtrim($base, '/')] ?? null;
 
-        return false;
+        return $suspect !== null && $this->nowMs() < $suspect['until'];
     }
 
     private function maybeRefresh(): void
@@ -296,8 +304,9 @@ final class NamespaceRouter
         }
 
         $now = $this->nowMs();
+        $period = $this->readAgainSoon ? min($this->refreshMillis, self::READ_AGAIN_MILLIS) : $this->refreshMillis;
         $due = $this->lastAttemptMs === null
-            || ($now - $this->lastAttemptMs) >= $this->refreshMillis
+            || ($now - $this->lastAttemptMs) >= $period
             || ($this->refreshPending && ($now - $this->lastAttemptMs) >= $this->minRefreshGapMillis);
 
         if (!$due) {
@@ -349,6 +358,11 @@ final class NamespaceRouter
         $this->leader = $leader;
         $this->members = $members;
         $this->followers = $followers;
+
+        // A node that left the cluster: another one may get its address.
+        $named = array_flip(array_merge(...array_values($members)));
+        $this->reached = array_intersect_key($this->reached, $named);
+        $this->suspects = array_intersect_key($this->suspects, $named);
     }
 
     private function follow(int $group, int $leaderId): void
@@ -384,23 +398,70 @@ final class NamespaceRouter
     }
 
     /**
-     * @param list<string> $candidates
+     * The first node of $pools, in their order, that this client can use now.
+     * One that has never answered this client is asked first.
+     *
+     * @param list<list<string>> $pools
      */
-    private function pickNonSuspected(array $candidates, int $start): ?string
+    private function pick(array $pools): ?string
     {
-        $count = count($candidates);
-        if ($count === 0) {
-            return null;
-        }
-        $offset = (($start % $count) + $count) % $count;
-        for ($i = 0; $i < $count; $i++) {
-            $candidate = $candidates[($offset + $i) % $count];
-            if (!$this->isSuspected($candidate)) {
-                return $candidate;
+        $start = $this->sticky ? $this->seed : $this->rr++;
+        $asked = false;
+        foreach ($pools as $pool) {
+            $count = count($pool);
+            for ($i = 0; $i < $count; $i++) {
+                $candidate = $pool[((($start % $count) + $count) % $count + $i) % $count];
+                if ($this->isSuspected($candidate)) {
+                    continue;
+                }
+                if ($this->isReached($candidate)) {
+                    return $candidate;
+                }
+                if (!$asked) {
+                    $asked = true;
+                    if ($this->ask($candidate)) {
+                        return $candidate;
+                    }
+                }
             }
         }
 
         return null;
+    }
+
+    /** A configured URL is the user's word; an address of the map has to answer first. */
+    private function isReached(string $base): bool
+    {
+        return $this->probe === null
+            || isset($this->reached[$base])
+            || in_array($base, $this->seeds, true);
+    }
+
+    /**
+     * Whether $base answers, with the same map as ours: at a private address
+     * something else can answer, another cluster too.
+     */
+    private function ask(string $base): bool
+    {
+        try {
+            $theirs = RouteMap::parse(($this->probe)($base))->version;
+            if ($theirs !== $this->map?->version) {
+                $this->refresh(); // ours may only be older
+            }
+            if ($theirs !== $this->map?->version) {
+                throw new \RuntimeException('it has another routing map');
+            }
+        } catch (\Throwable) {
+            $misses = ($this->suspects[$base]['misses'] ?? 0) + 1;
+            $wait = min($this->suspectMillis * 2 ** min($misses - 1, 16), self::MAX_ASK_AGAIN_MILLIS);
+            $this->suspects[$base] = ['until' => $this->nowMs() + $wait, 'misses' => $misses];
+
+            return false;
+        }
+        unset($this->suspects[$base]);
+        $this->reached[$base] = true;
+
+        return true;
     }
 
     /**

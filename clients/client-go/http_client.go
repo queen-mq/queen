@@ -118,6 +118,7 @@ func NewHttpClient(config ClientConfig) (*HttpClient, error) {
 		router := NewNamespaceRouter(NamespaceRouterOptions{
 			URLs:          validatedURLs,
 			Fetch:         hc.fetchRoutes,
+			Probe:         hc.fetchRoutesFrom,
 			Refresh:       time.Duration(nr.RefreshMillis) * time.Millisecond,
 			MinGap:        time.Duration(nr.MinRefreshGapMillis) * time.Millisecond,
 			SuspectFor:    time.Duration(suspect) * time.Millisecond,
@@ -127,8 +128,8 @@ func NewHttpClient(config ClientConfig) (*HttpClient, error) {
 			Seed:          nr.Seed,
 			KnownURLsOnly: nr.KnownURLsOnly,
 		})
+		// It starts by itself, at the first answer that names a sub-cluster.
 		lb.SetNamespaceRouter(router)
-		router.Start()
 	}
 	return hc, nil
 }
@@ -137,6 +138,12 @@ func NewHttpClient(config ClientConfig) (*HttpClient, error) {
 // call itself names no route.
 func (hc *HttpClient) fetchRoutes(ctx context.Context) ([]byte, error) {
 	return hc.doRequestRaw(ctx, http.MethodGet, RoutesPath, nil, 0, "", requestOptions{})
+}
+
+// fetchRoutesFrom reads the routing map from the node at base, once: the
+// router's question whether this client reaches it.
+func (hc *HttpClient) fetchRoutesFrom(ctx context.Context, base string) ([]byte, error) {
+	return hc.attemptOnceRaw(ctx, http.MethodGet, base+RoutesPath, nil, int(probeTimeout.Milliseconds()))
 }
 
 // RequestOption configures per-request behavior, currently just which 429
@@ -325,7 +332,7 @@ func (hc *HttpClient) doRequestRaw(ctx context.Context, method, path string, bod
 		// Get URL from load balancer. Under StrategyNamespace the first
 		// attempt of a request that names its route goes to the leader of its
 		// namespace's group; whatever it cannot place, and every retry, goes
-		// to any node.
+		// to a configured URL.
 		baseURL, group, routed := "", 0, false
 		if attempt == 0 && ro.route != nil {
 			baseURL, group, routed = hc.loadBalancer.RouteURL(*ro.route)
@@ -345,8 +352,9 @@ func (hc *HttpClient) doRequestRaw(ctx context.Context, method, path string, bod
 			"attempt": attempt,
 		})
 
-		// A routed answer's headers say whether the map went stale.
-		var observe func(http.Header)
+		// A routed answer's headers say whether the map went stale, any
+		// other's whether there is a map to read.
+		observe := hc.loadBalancer.WakeRouter
 		if routed {
 			observe = func(h http.Header) { hc.loadBalancer.ObserveRoute(baseURL, group, h) }
 		}

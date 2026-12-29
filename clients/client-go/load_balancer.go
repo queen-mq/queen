@@ -20,13 +20,15 @@ const (
 	StrategySession LoadBalancerStrategy = "session"
 	// StrategyAffinity uses consistent hashing with virtual nodes.
 	StrategyAffinity LoadBalancerStrategy = "affinity"
-	// StrategyNamespace sends each request that names what the broker routes
-	// it by (a queue, a partition or lease id, a KV namespace: RouteHint) to
-	// the leader of its namespace's raft group, from the broker's routing map
-	// (GET /api/v1/namespaces, namespace_router.go), read again when its
-	// answers say it went stale and every few seconds. Everything else, and
-	// any request it cannot place or whose node failed, goes round-robin, as
-	// StrategyRoundRobin.
+	// StrategyNamespace, the default, sends each request that names what the
+	// broker routes it by (a queue, a partition or lease id, a KV namespace:
+	// RouteHint) to a node of its namespace's sub-cluster, by default one
+	// follower the client keeps to. The nodes come from the broker's routing
+	// map (GET /api/v1/namespaces, namespace_router.go), read once an answer
+	// names a sub-cluster and again when an answer says it went stale.
+	// Everything else, and any request it cannot place or whose node failed,
+	// goes as with StrategyAffinity; so does every request to a cluster
+	// without sub-clusters.
 	StrategyNamespace LoadBalancerStrategy = "namespace"
 )
 
@@ -78,8 +80,9 @@ func NewLoadBalancer(urls []string, strategy LoadBalancerStrategy, affinityHashR
 		lb.healthStatus[url] = &serverHealth{healthy: true}
 	}
 
-	// Build virtual node ring for affinity strategy
-	if strategy == StrategyAffinity {
+	// Build virtual node ring for affinity strategy; StrategyNamespace needs
+	// it too, for what its router cannot place.
+	if strategy == StrategyAffinity || strategy == StrategyNamespace {
 		lb.buildVirtualNodeRing()
 	}
 
@@ -130,13 +133,10 @@ func (lb *LoadBalancer) GetURL(affinityKey string) string {
 	defer lb.mu.Unlock()
 
 	switch lb.strategy {
-	case StrategyAffinity:
+	case StrategyAffinity, StrategyNamespace:
 		return lb.getAffinityURL(affinityKey)
 	case StrategySession:
 		return lb.getSessionURL(affinityKey)
-	case StrategyNamespace:
-		// What RouteURL could not place: any node.
-		return lb.getRoundRobinURL()
 	case StrategyRoundRobin:
 		fallthrough
 	default:
@@ -157,16 +157,23 @@ func (lb *LoadBalancer) NamespaceRouter() *NamespaceRouter {
 }
 
 // RouteURL is the URL of the node a request with hint h goes to under
-// StrategyNamespace: the leader of its namespace's group. False when there
-// is no router, no map yet, no leader known, or a routed request failed on
-// that node within the router's SuspectFor: the request then takes GetURL
-// (any node).
+// StrategyNamespace: one of its namespace's group. False when there is no
+// router, no map yet, or no node of the group this client can use now: the
+// request then takes GetURL (a configured URL).
 func (lb *LoadBalancer) RouteURL(h RouteHint) (string, int, bool) {
 	r := lb.router.Load()
 	if r == nil {
 		return "", 0, false
 	}
 	return r.Route(h)
+}
+
+// WakeRouter looks at the headers of an answer no router placed: the first
+// one that names a sub-cluster starts the router (NamespaceRouter.Wake).
+func (lb *LoadBalancer) WakeRouter(h http.Header) {
+	if r := lb.router.Load(); r != nil {
+		r.Wake(h)
+	}
 }
 
 // ObserveRoute reads the routing headers of the answer to a request RouteURL

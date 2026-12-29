@@ -281,7 +281,9 @@ describe('FeedRunner & FeedView — full namespace isolation (queen-feed.<ns> + 
       handleSignals: false
     })
     cleanups.push(() => queen.close())
-    await until(() => queen.namespaceRouter.map !== null, 3000, 'route map')
+    // These nodes name no sub-cluster in their answers, so the router is started by hand.
+    queen.namespaceRouter.start()
+    await until(() => queen.namespaceRouter.route({ namespace: 'billing' })?.url === urls[3], 3000, 'follower 3 reached')
 
     const runner = await Stream.fromFeed(queen, { queues: ['invoices'], namespace: 'billing', from: 'earliest' })
       .map((m) => ({ n: m.data.n * 2 }))

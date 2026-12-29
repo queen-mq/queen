@@ -19,17 +19,16 @@
 //! (no map, a node that does not answer, a request a group refused) falls back
 //! to any configured node.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
 
 use crate::error::{Error, Result};
 
@@ -54,13 +53,19 @@ pub const PID_GROUP_SHIFT: u32 = 40;
 pub const MAX_GROUPS: usize = 4096;
 
 /// Default periodic map refresh interval (milliseconds).
-const DEFAULT_REFRESH_MS: u64 = 5_000;
+const DEFAULT_REFRESH_MS: u64 = 60_000;
 /// Default minimum gap between answer-triggered refreshes (milliseconds).
 const DEFAULT_MIN_REFRESH_GAP_MS: u64 = 500;
 /// Default duration a failed routed node stays suspected (milliseconds).
 const DEFAULT_SUSPECT_MS: u64 = 5_000;
 /// Per-refresh timeout for background map reads.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+/// A map read that failed is tried again this soon.
+const READ_AGAIN: Duration = Duration::from_secs(5);
+/// How long a node has to answer the router's question whether it is reachable.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// An address that never answers is asked again at least this often.
+const MAX_ASK_AGAIN: Duration = Duration::from_secs(60);
 
 /// What a request names that the broker routes it by.
 ///
@@ -380,7 +385,8 @@ pub fn namespace_of_kv(kv_ns: &str) -> &str {
 /// group's leader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamespaceRoutingConfig {
-    /// Periodic map refresh interval in milliseconds (default: 5000).
+    /// Periodic map refresh interval in milliseconds (default: 60000; the
+    /// answers say when the map went stale before).
     pub refresh_ms: u64,
     /// Minimum gap between answer-triggered refreshes in milliseconds (default: 500).
     pub min_refresh_gap_ms: u64,
@@ -477,6 +483,18 @@ impl NamespaceRoutingConfig {
 pub type FetchFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>> + Send + Sync>;
 
+/// Async callback that fetches the raw JSON bytes of `GET /api/v1/namespaces`
+/// from the node at one base URL, once.
+pub type ProbeFn =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>> + Send + Sync>;
+
+/// A node that is not used before `until`; `misses` is how often in a row it
+/// did not answer the router.
+struct Suspect {
+    until: Instant,
+    misses: u32,
+}
+
 #[derive(Clone)]
 struct RouteState {
     map: RouteMap,
@@ -493,18 +511,33 @@ struct RouteState {
 
 /// Client-side namespace router driven by `GET /api/v1/namespaces`.
 ///
+/// It sleeps until an answer names the sub-cluster that served it
+/// ([`Self::wake`]). A cluster without sub-clusters, or a proxy, never does:
+/// the client then sends no request of its own.
+///
+/// The map names each node by the address the cluster uses inside, which a
+/// client outside its network may not reach. No request ever waits for such an
+/// address: it is asked in the background ([`Self::set_probe`]), and used once
+/// it has answered. Until then requests go to the configured URLs.
+///
 /// Safe for concurrent use across tasks. The hot path ([`Self::route`]) takes
-/// only a brief shared `RwLock` read.
+/// only brief shared `RwLock` reads.
 pub struct NamespaceRouter {
+    me: Weak<Self>,
     config: NamespaceRoutingConfig,
     refresh_interval: Duration,
     min_gap: Duration,
     suspect_for: Duration,
     seeds: HashMap<String, String>,
+    seed_urls: HashSet<String>,
     scheme: String,
     fetch: Option<FetchFn>,
+    probe: OnceLock<ProbeFn>,
     state: RwLock<Option<Arc<RouteState>>>,
-    suspects: RwLock<HashMap<String, Instant>>,
+    suspects: RwLock<HashMap<String, Suspect>>,
+    /// The nodes the map named that have answered this client, and those being asked.
+    reached: RwLock<HashSet<String>>,
+    asking: Mutex<HashSet<String>>,
     rr: AtomicU64,
     seed: u64,
     reads: AtomicU64,
@@ -527,8 +560,9 @@ impl std::fmt::Debug for NamespaceRouter {
 }
 
 impl NamespaceRouter {
-    /// Construct a router. Call [`Self::start`] to begin background refreshes.
-    /// Until the first map is read, [`Self::route`] returns `None` and requests
+    /// Construct a router. Background refreshes begin at the first answer that
+    /// names a sub-cluster ([`Self::wake`]), or with [`Self::start`]. Until the
+    /// first map is read, [`Self::route`] returns `None` and requests
     /// fall back to any configured node.
     pub fn new(
         urls: &[String],
@@ -580,16 +614,21 @@ impl NamespaceRouter {
         let (kick_tx, kick_rx) = mpsc::channel(1);
         let (stop_tx, _) = watch::channel(false);
 
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             config,
             refresh_interval: Duration::from_millis(refresh_ms),
             min_gap: Duration::from_millis(min_gap_ms),
             suspect_for: Duration::from_millis(suspect_ms),
+            seed_urls: seeds.values().cloned().collect(),
             seeds,
             scheme,
             fetch,
+            probe: OnceLock::new(),
             state: RwLock::new(None),
             suspects: RwLock::new(HashMap::new()),
+            reached: RwLock::new(HashSet::new()),
+            asking: Mutex::new(HashSet::new()),
             rr: AtomicU64::new(0),
             seed,
             reads: AtomicU64::new(0),
@@ -633,10 +672,21 @@ impl NamespaceRouter {
         }
     }
 
-    /// Cheap hot-path hook: starts the background loop on the first async
-    /// request if the client was constructed outside a Tokio runtime.
-    pub(crate) fn ensure_started(self: &Arc<Self>) {
-        if !self.started.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire) {
+    /// How to ask one node for its map. Without it, a node the map names is
+    /// used without having answered first. Only the first call counts.
+    pub fn set_probe(&self, probe: ProbeFn) {
+        let _ = self.probe.set(probe);
+    }
+
+    /// Look at the headers of any answer: the first one that names a
+    /// sub-cluster starts the router.
+    pub fn wake(self: &Arc<Self>, headers: &reqwest::header::HeaderMap) {
+        if self.started.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if header_str(headers, SUB_CLUSTER_HEADER).is_some()
+            || header_str(headers, GROUP_HEADER).is_some()
+        {
             self.start();
         }
     }
@@ -687,6 +737,14 @@ impl NamespaceRouter {
             *guard = Some(Arc::clone(&st));
             changed
         };
+        // A node that left the cluster: another one may get its address.
+        let named: HashSet<&String> = st.members.values().flatten().collect();
+        let mut reached = self.reached.write().unwrap_or_else(|e| e.into_inner());
+        reached.retain(|u| named.contains(u));
+        drop(reached);
+        let mut suspects = self.suspects.write().unwrap_or_else(|e| e.into_inner());
+        suspects.retain(|u, _| named.contains(u));
+        drop(suspects);
         self.reads.fetch_add(1, Ordering::Relaxed);
         if changed {
             tracing::debug!(
@@ -761,7 +819,7 @@ impl NamespaceRouter {
     }
 
     /// Pick `(base_url, group)` for a request with hint `h`, or `None` when the
-    /// router cannot place it (no map yet, no reachable non-suspected node).
+    /// router cannot place it (no map yet, no node this client can use now).
     pub fn route(&self, h: &RouteHint) -> Option<(String, usize)> {
         let st = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -769,57 +827,146 @@ impl NamespaceRouter {
         };
         let g = st.map.group_of(h);
 
-        if self.config.members {
-            let start = if self.config.sticky {
-                self.seed
+        let base = if self.config.members {
+            let followers = if self.config.followers {
+                st.followers.get(&g)
             } else {
-                self.rr.fetch_add(1, Ordering::Relaxed)
+                None
             };
-
-            if self.config.followers {
-                if let Some(fs) = st.followers.get(&g).filter(|v| !v.is_empty()) {
-                    if let Some(u) = self.pick_from(fs, start) {
-                        return Some((u, g));
-                    }
-                }
-            }
-            if let Some(ms) = st.members.get(&g).filter(|v| !v.is_empty()) {
-                if let Some(u) = self.pick_from(ms, start) {
-                    return Some((u, g));
-                }
-            }
-            None
+            let members = st.members.get(&g);
+            self.pick(followers.into_iter().chain(members).map(Vec::as_slice))
         } else {
-            let id = *st.leader.get(&g)?;
-            let base = st.node_url.get(&(g, id))?;
-            if base.is_empty() || self.is_suspected(base) {
-                return None;
-            }
-            Some((base.clone(), g))
-        }
+            let leader = st.leader.get(&g).and_then(|id| st.node_url.get(&(g, *id)));
+            self.pick(
+                leader
+                    .filter(|u| !u.is_empty())
+                    .into_iter()
+                    .map(std::slice::from_ref),
+            )
+        };
+        base.map(|u| (u, g))
     }
 
-    fn pick_from(&self, candidates: &[String], start: u64) -> Option<String> {
-        let len = candidates.len();
-        if len == 0 {
-            return None;
-        }
-        let first = (start % len as u64) as usize;
-        for off in 0..len {
-            let cand = &candidates[(first + off) % len];
-            if !cand.is_empty() && !self.is_suspected(cand) {
-                return Some(cand.clone());
+    /// The first node of `pools`, in their order, that this client can use now.
+    /// One it would have preferred but has never reached is asked meanwhile.
+    fn pick<'a>(&self, pools: impl Iterator<Item = &'a [String]>) -> Option<String> {
+        let start = if self.config.sticky {
+            self.seed
+        } else {
+            self.rr.fetch_add(1, Ordering::Relaxed)
+        };
+        let mut unreached: Option<&String> = None;
+        let mut picked: Option<&String> = None;
+        'pools: for pool in pools {
+            let first = (start % pool.len().max(1) as u64) as usize;
+            for off in 0..pool.len() {
+                let cand = &pool[(first + off) % pool.len()];
+                if self.is_suspected(cand) {
+                    continue;
+                }
+                if self.is_reached(cand) {
+                    picked = Some(cand);
+                    break 'pools;
+                }
+                unreached.get_or_insert(cand);
             }
         }
-        None
+        if let Some(cand) = unreached {
+            self.ask(cand);
+        }
+        picked.cloned()
     }
 
     fn is_suspected(&self, base: &str) -> bool {
         let guard = self.suspects.read().unwrap_or_else(|e| e.into_inner());
-        if guard.is_empty() {
-            return false;
+        guard.get(base).is_some_and(|s| Instant::now() < s.until)
+    }
+
+    /// A configured URL is the user's word; an address of the map has to
+    /// answer first.
+    fn is_reached(&self, base: &str) -> bool {
+        self.probe.get().is_none()
+            || self.seed_urls.contains(base)
+            || self
+                .reached
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(base)
+    }
+
+    /// Read the map from `base` itself, in the background.
+    fn ask(&self, base: &str) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.closed.load(Ordering::Acquire) {
+            return;
         }
-        guard.get(base).is_some_and(|&until| Instant::now() < until)
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        let base = base.to_string();
+        let mut asking = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+        if !asking.insert(base.clone()) {
+            return;
+        }
+        drop(asking);
+        let mut stop = self.stop_tx.subscribe();
+        handle.spawn(async move {
+            let answer = tokio::select! {
+                _ = stop.wait_for(|&s| s) => return,
+                r = tokio::time::timeout(PROBE_TIMEOUT, me.same_cluster(&base)) => {
+                    r.unwrap_or_else(|_| Err(Error::Network("no answer in time".into())))
+                }
+            };
+            me.asked(&base, answer);
+        });
+    }
+
+    /// `base` is one of this cluster's nodes when its map is the same as ours:
+    /// at a private address something else can answer, another cluster too.
+    async fn same_cluster(&self, base: &str) -> Result<()> {
+        let Some(probe) = self.probe.get() else {
+            return Ok(());
+        };
+        let theirs = parse_route_map(&(probe)(base.to_string()).await?)?.version;
+        if self.version().as_ref() != Some(&theirs) {
+            // Ours may only be older.
+            self.refresh().await?;
+        }
+        if self.version().as_ref() != Some(&theirs) {
+            return Err(Error::Invalid("it has another routing map".into()));
+        }
+        Ok(())
+    }
+
+    fn version(&self) -> Option<String> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|st| st.map.version.clone())
+    }
+
+    fn asked(&self, base: &str, answer: Result<()>) {
+        let mut suspects = self.suspects.write().unwrap_or_else(|e| e.into_inner());
+        match answer {
+            Ok(()) => {
+                suspects.remove(base);
+                let mut reached = self.reached.write().unwrap_or_else(|e| e.into_inner());
+                reached.insert(base.to_string());
+            }
+            Err(e) => {
+                let misses = suspects.get(base).map_or(0, |s| s.misses).saturating_add(1);
+                let wait = self
+                    .suspect_for
+                    .saturating_mul(1 << (misses - 1).min(16))
+                    .min(MAX_ASK_AGAIN);
+                let until = Instant::now() + wait;
+                suspects.insert(base.to_string(), Suspect { until, misses });
+                tracing::debug!(url = %base, error = %e, ask_again = ?wait, "NamespaceRouter.unreachable");
+            }
+        }
+        drop(suspects);
+        let mut asking = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+        asking.remove(base);
     }
 
     /// Inspect response headers from a request routed to `base` for `group`.
@@ -901,15 +1048,19 @@ impl NamespaceRouter {
     }
 
     /// A request routed to `base` failed with a 5xx or transport error: mark
-    /// `base` suspected for `suspect_for` and schedule a map refresh.
+    /// `base` suspected for `suspect_for` and schedule a map refresh. A node
+    /// the map named has to answer in the background before it is used again.
     pub fn failed(&self, base: &str) {
-        let now = Instant::now();
-        let until = now + self.suspect_for;
-        {
-            let mut guard = self.suspects.write().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, &mut exp| exp > now);
-            guard.insert(base.to_string(), until);
-        }
+        let suspect = Suspect {
+            until: Instant::now() + self.suspect_for,
+            misses: 0,
+        };
+        let mut suspects = self.suspects.write().unwrap_or_else(|e| e.into_inner());
+        suspects.insert(base.to_string(), suspect);
+        drop(suspects);
+        let mut reached = self.reached.write().unwrap_or_else(|e| e.into_inner());
+        reached.remove(base);
+        drop(reached);
         self.refresh_soon();
     }
 
@@ -938,21 +1089,16 @@ async fn refresh_loop(
     let Some(first) = weak.upgrade() else {
         return;
     };
-    let refresh_interval = first.refresh_interval;
     let min_gap = first.min_gap;
     drop(first);
 
-    run_one_refresh(&weak, &mut stop_rx).await;
+    let mut again = run_one_refresh(&weak, &mut stop_rx).await;
     let mut last = Instant::now();
-    let mut tick = tokio::time::interval(refresh_interval);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // Consume the immediate first tick so the next fires after `refresh_interval`.
-    tick.tick().await;
 
     loop {
         let was_kicked = tokio::select! {
             _ = stop_rx.wait_for(|&s| s) => return,
-            _ = tick.tick() => false,
+            _ = tokio::time::sleep(again.saturating_sub(last.elapsed())) => false,
             kicked = kick_rx.recv() => {
                 if kicked.is_none() {
                     return;
@@ -973,29 +1119,36 @@ async fn refresh_loop(
         if weak.strong_count() == 0 {
             return;
         }
-        run_one_refresh(&weak, &mut stop_rx).await;
+        again = run_one_refresh(&weak, &mut stop_rx).await;
         last = Instant::now();
     }
 }
 
-async fn run_one_refresh(weak: &Weak<NamespaceRouter>, stop_rx: &mut watch::Receiver<bool>) {
+/// Read the map; returns how long until it is read again.
+async fn run_one_refresh(
+    weak: &Weak<NamespaceRouter>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Duration {
     let Some(router) = weak.upgrade() else {
-        return;
+        return Duration::ZERO;
     };
+    let usual = router.refresh_interval;
     let res = tokio::select! {
-        _ = stop_rx.wait_for(|&s| s) => return,
-        r = tokio::time::timeout(REFRESH_TIMEOUT, router.refresh()) => r,
+        _ = stop_rx.wait_for(|&s| s) => return usual,
+        r = tokio::time::timeout(REFRESH_TIMEOUT, router.refresh()) => {
+            r.unwrap_or_else(|_| Err(Error::Network("the read of the map timed out".into())))
+        }
+    };
+    let Err(e) = res else {
+        return usual;
     };
     if !router.closed.load(Ordering::Acquire) {
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::debug!(error = %e, "NamespaceRouter.refresh");
-            }
-            Err(_) => {
-                tracing::debug!("NamespaceRouter.refresh timed out");
-            }
-        }
+        tracing::debug!(error = %e, "NamespaceRouter.refresh");
+    }
+    // Refused (a 4xx): no sooner than usual. Anything else may pass.
+    match e.status() {
+        Some(400..=499) => usual,
+        _ => usual.min(READ_AGAIN),
     }
 }
 
@@ -1241,7 +1394,7 @@ mod tests {
     fn default_config_is_sticky_followers_and_skips_suspected_nodes() {
         let cfg = NamespaceRoutingConfig::default();
         assert!(cfg.members && cfg.followers && cfg.sticky);
-        assert_eq!(cfg.refresh_ms, 5000);
+        assert_eq!(cfg.refresh_ms, 60_000);
         assert_eq!(cfg.min_refresh_gap_ms, 500);
         assert_eq!(cfg.suspect_ms, None);
         assert!(!cfg.known_urls_only);
@@ -1525,6 +1678,10 @@ mod tests {
         }
 
         fn billing_map(&self, version: &str) {
+            self.billing_led_by(version, 4);
+        }
+
+        fn billing_led_by(&self, version: &str, leader: u64) {
             self.set_map(
                 version,
                 0,
@@ -1538,7 +1695,7 @@ mod tests {
                     },
                     FakeGroup {
                         group: 1,
-                        leader: Some(4),
+                        leader: Some(leader),
                         members: vec![3, 4],
                     },
                 ],
@@ -1775,7 +1932,23 @@ mod tests {
         if let Some(nr) = nr {
             cfg = cfg.namespace_routing(nr);
         }
-        Queen::connect(cfg).unwrap()
+        let q = Queen::connect(cfg).unwrap();
+        // It sleeps until an answer names a sub-cluster, which most of these
+        // nodes' answers do not.
+        q.namespace_router().unwrap().start();
+        q
+    }
+
+    /// Wait until every one of `urls` has answered `q` and gets the requests of
+    /// `queue`.
+    async fn reaches(q: &Queen, queue: &str, urls: &[String]) {
+        let router = q.namespace_router().unwrap();
+        let mut seen = HashSet::new();
+        wait_for(&format!("{queue} routed to {urls:?}"), || {
+            seen.extend(router.route(&RouteHint::queue(queue)).map(|(u, _)| u));
+            urls.iter().all(|u| seen.contains(u))
+        })
+        .await;
     }
 
     fn sample_msg(pid: &str, lease: &str) -> Message {
@@ -1820,7 +1993,8 @@ mod tests {
         // Omitted namespace_routing defaults to sticky followers!
         let q = ns_client(vec![c.url(1)], None);
         let router = q.namespace_router().expect("namespace router");
-        wait_for("initial map", || router.map().is_some()).await;
+        let invoices = RouteHint::queue("invoices");
+        wait_for("a node for invoices", || router.route(&invoices).is_some()).await;
         c.clear_hits();
 
         for _ in 0..6 {
@@ -1840,6 +2014,7 @@ mod tests {
 
         let (picked, peer) = if n3 == 6 { (3, 5) } else { (5, 3) };
         router.failed(&c.url(picked));
+        reaches(&q, "invoices", &[c.url(peer)]).await;
         c.clear_hits();
         q.queue("invoices").push(json!({"n": 2})).await.unwrap();
         let (who, hits) = c.who_took();
@@ -1850,6 +2025,7 @@ mod tests {
 
         // Suspect peer follower too -> falls back to group 1's remaining member (leader 4).
         router.failed(&c.url(peer));
+        reaches(&q, "invoices", &[c.url(4)]).await;
         c.clear_hits();
         q.queue("invoices").push(json!({"n": 3})).await.unwrap();
         let (who, hits) = c.who_took();
@@ -1875,8 +2051,8 @@ mod tests {
                     .refresh_ms(60_000),
             ),
         );
-        let router = q.namespace_router().unwrap();
-        wait_for("initial map", || router.map().is_some()).await;
+        reaches(&q, "invoices", &[c.url(4)]).await;
+        reaches(&q, "orders", &[c.url(1)]).await;
         let pid_g1 = ((1u64 << 40) + 5).to_string();
 
         // 1. Direct push (placed queue -> 4, unplaced -> 1, name-prefix only -> 1)
@@ -2210,7 +2386,7 @@ mod tests {
                     .sticky(false),
             ),
         );
-        wait_for("map", || q_all.namespace_router().unwrap().map().is_some()).await;
+        reaches(&q_all, "invoices", &[c.url(3), c.url(4), c.url(5)]).await;
         c.clear_hits();
         for _ in 0..6 {
             q_all.queue("invoices").push(json!({"n": 1})).await.unwrap();
@@ -2232,7 +2408,7 @@ mod tests {
                     .sticky(false),
             ),
         );
-        wait_for("map", || q_f.namespace_router().unwrap().map().is_some()).await;
+        reaches(&q_f, "invoices", &[c.url(3), c.url(5)]).await;
         c.clear_hits();
         for _ in 0..6 {
             q_f.queue("invoices").push(json!({"n": 1})).await.unwrap();
@@ -2255,7 +2431,7 @@ mod tests {
                     .known_urls_only(true),
             ),
         );
-        wait_for("map", || q_k.namespace_router().unwrap().map().is_some()).await;
+        reaches(&q_k, "orders", &[c.url(1)]).await;
         c.clear_hits();
         q_k.queue("invoices").push(json!({"n": 1})).await.unwrap();
         assert!(
@@ -2272,7 +2448,8 @@ mod tests {
     async fn header_observation_follows_leaders_handles_group_mismatch_and_skips_redundant_refreshes(
     ) {
         let c = FakeCluster::start(&[1, 2, 3, 4]).await;
-        c.billing_map("v1");
+        // Node 3 led before, so it has answered this client already.
+        c.billing_led_by("v0", 3);
 
         let q = ns_client(
             vec![c.url(1)],
@@ -2284,7 +2461,10 @@ mod tests {
             ),
         );
         let router = q.namespace_router().unwrap();
-        wait_for("map", || router.map().is_some()).await;
+        reaches(&q, "invoices", &[c.url(3)]).await;
+        c.billing_map("v1");
+        router.refresh().await.unwrap();
+        reaches(&q, "invoices", &[c.url(4)]).await;
 
         // 1. x-queen-group-leader names node 3 -> immediate follow + refresh
         let before = c.reads();
@@ -2382,7 +2562,7 @@ mod tests {
             ),
         );
         let router = q.namespace_router().unwrap();
-        wait_for("map", || router.map().is_some()).await;
+        reaches(&q, "invoices", &[c.url(4)]).await;
         let before = c.reads();
 
         c.set_handler(4, |_| {
@@ -2408,7 +2588,7 @@ mod tests {
 
     #[tokio::test]
     async fn failover_suspect_backoff_recovery_periodic_refresh_and_old_broker_fallback() {
-        // 1. Old broker (404 on /api/v1/namespaces) -> round-robin over seeds
+        // 1. Old broker (404 on /api/v1/namespaces) -> the seeds, as with affinity
         let old = FakeCluster::start(&[1, 2]).await;
         let q_old = ns_client(
             vec![old.url(1), old.url(2)],
@@ -2416,11 +2596,26 @@ mod tests {
         );
         wait_for("404 probe", || old.reads() > 0).await;
         old.clear_hits();
-        for _ in 0..4 {
-            q_old.queue("invoices").push(json!({"n": 1})).await.unwrap();
+        let affinity = Config::urls([old.url(1), old.url(2)]).strategy(Strategy::Affinity);
+        let q_affinity = Queen::connect(affinity).unwrap();
+        let mut used = HashSet::new();
+        for i in 0..20 {
+            let queue = format!("invoices-{i}");
+            q_old.queue(&queue).push(json!({"n": 1})).await.unwrap();
+            let who = old.who_took().0;
+            q_affinity
+                .queue(&queue)
+                .push(json!({"n": 1}))
+                .await
+                .unwrap();
+            assert_eq!(
+                who,
+                old.who_took().0,
+                "{queue} goes where affinity sends it"
+            );
+            used.insert(who);
         }
-        assert_eq!(old.took(1).len(), 2);
-        assert_eq!(old.took(2).len(), 2);
+        assert_eq!(used, HashSet::from([1, 2]));
         q_old.close().await.unwrap();
 
         // 2. Dropped connection on routed leader -> immediate failover to seed node 1,
@@ -2436,8 +2631,7 @@ mod tests {
                     .suspect_ms(200),
             ),
         );
-        let router = q.namespace_router().unwrap();
-        wait_for("map", || router.map().is_some()).await;
+        reaches(&q, "invoices", &[c.url(4)]).await;
 
         c.set_handler(4, |_| MockAction::Close);
         c.clear_hits();
@@ -2452,6 +2646,7 @@ mod tests {
         // Recover node 4 and wait out suspect_ms.
         c.clear_handler(4);
         tokio::time::sleep(Duration::from_millis(240)).await;
+        reaches(&q, "invoices", &[c.url(4)]).await;
         c.clear_hits();
         q.queue("invoices").push(json!({"n": 3})).await.unwrap();
         assert_eq!(c.who_took().0, 4, "returns to leader 4 after suspect_ms");
@@ -2483,6 +2678,7 @@ mod tests {
             ],
         );
         wait_for("v2", || r_p.map().is_some_and(|m| m.version == "v2")).await;
+        reaches(&q_p, "invoices", &[c.url(3)]).await;
         c.clear_hits();
         q_p.queue("invoices").push(json!({"n": 1})).await.unwrap();
         assert_eq!(c.who_took().0, 3);
@@ -2587,6 +2783,189 @@ mod tests {
             assert!(make_two().locks().send(op).await.is_err(), "{what}");
             assert_eq!(c.took(1).len(), 1, "{what} hit node 1 once");
             assert_eq!(c.took(2).len(), 0, "{what} must not fail over");
+        }
+    }
+
+    // As the default strategy: nodes this client cannot reach, clusters
+    // without sub-clusters.
+
+    /// A map whose one group, the default, has its nodes at these addresses;
+    /// the first one leads.
+    fn map_naming(version: &str, addresses: &[String]) -> String {
+        let nodes: Vec<Value> = addresses
+            .iter()
+            .enumerate()
+            .map(|(i, a)| json!({"id": i + 1, "address": a, "voter": true}))
+            .collect();
+        json!({
+            "version": version,
+            "namespaces": [],
+            "queues": [],
+            "groups": {"default": 0},
+            "routes": [{"group": 0, "leader": 1, "nodes": nodes}],
+        })
+        .to_string()
+    }
+
+    fn quick() -> NamespaceRoutingConfig {
+        NamespaceRoutingConfig::new().suspect_ms(10)
+    }
+
+    #[tokio::test]
+    async fn a_request_never_waits_for_an_address_that_does_not_answer() {
+        let c = FakeCluster::start(&[1]).await;
+        // They accept connections and never answer: a request there waits for
+        // its timeout.
+        let silent: Vec<std::net::TcpListener> = (0..2)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addresses: Vec<String> = silent
+            .iter()
+            .map(|l| l.local_addr().unwrap().to_string())
+            .collect();
+        *c.routes_body.lock().unwrap() = Some(map_naming("v1", &addresses));
+
+        let q = ns_client(vec![c.url(1)], Some(quick()));
+        let router = q.namespace_router().unwrap();
+        wait_for("map", || router.map().is_some()).await;
+        c.clear_hits();
+        for i in 0..20 {
+            let start = Instant::now();
+            let queue = q.queue("invoices");
+            tokio::time::timeout(Duration::from_secs(2), queue.push(json!({"n": i})))
+                .await
+                .unwrap_or_else(|_| panic!("push {i} waited for a silent address"))
+                .unwrap();
+            assert!(start.elapsed() < Duration::from_secs(1), "push {i} waited");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(c.took(1).len(), 20, "the configured node took them all");
+        let tried = silent.iter().any(|l| {
+            l.set_nonblocking(true).unwrap();
+            l.accept().is_ok()
+        });
+        assert!(tried, "the addresses were tried, in the background");
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_cluster_at_an_address_of_the_map_gets_no_request() {
+        let mine = FakeCluster::start(&[1]).await;
+        let other = FakeCluster::start(&[9]).await;
+        *mine.routes_body.lock().unwrap() = Some(map_naming("mine", &[other.addr(9)]));
+        *other.routes_body.lock().unwrap() = Some(map_naming("other", &[other.addr(9)]));
+
+        let q = ns_client(vec![mine.url(1)], Some(quick()));
+        let router = q.namespace_router().unwrap();
+        wait_for("map", || router.map().is_some()).await;
+        for i in 0..10 {
+            q.queue("invoices").push(json!({"n": i})).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(other.reads() > 0, "it was asked for its map");
+        assert!(other.took(9).is_empty(), "and got no request");
+        assert_eq!(mine.took(1).len(), 10);
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_node_that_failed_is_asked_before_it_gets_a_request() {
+        let c = FakeCluster::start(&[1]).await;
+        // Dead, it drops every request, the reads of the map too.
+        let dead = Arc::new(AtomicBool::new(false));
+        let (is_dead, routes) = (Arc::clone(&dead), Arc::clone(&c.routes_body));
+        let node = MockServer::start(move |hit| {
+            if is_dead.load(Ordering::SeqCst) {
+                return MockAction::Close;
+            }
+            if hit.route() == ROUTES_PATH {
+                return MockAction::ok(routes.lock().unwrap().clone().unwrap());
+            }
+            default_broker_reply(hit)
+        })
+        .await;
+        *c.routes_body.lock().unwrap() = Some(map_naming("v1", &[node.addr()]));
+
+        let q = ns_client(vec![c.url(1)], Some(quick().min_refresh_gap_ms(60_000)));
+        reaches(&q, "invoices", &[node.url()]).await;
+        c.clear_hits();
+        node.clear();
+        dead.store(true, Ordering::SeqCst);
+        for i in 0..10 {
+            q.queue("invoices").push(json!({"n": i})).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let hits = node.hits();
+        let asked = hits.iter().filter(|h| h.route() == ROUTES_PATH).count();
+        assert_eq!(
+            hits.len() - asked,
+            1,
+            "only the request that found it dead: {hits:?}"
+        );
+        assert!(
+            asked > 0 && asked < 10,
+            "and the router's questions, less and less often: {asked}"
+        );
+        assert_eq!(c.took(1).len(), 10);
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_default_sends_nothing_of_its_own_until_an_answer_names_a_sub_cluster() {
+        let c = FakeCluster::start(&[1, 2]).await;
+        *c.routes_body.lock().unwrap() = Some(map_naming("v1", &[c.addr(2)]));
+        let q = Queen::connect_to(c.url(1)).unwrap();
+        for i in 0..3 {
+            q.queue("invoices").push(json!({"n": i})).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(c.reads(), 0, "no read of the map");
+        assert_eq!(c.took(1).len(), 3);
+
+        c.set_sub_cluster_headers(1, 0, Some("1"));
+        q.queue("invoices").push(json!({"n": 4})).await.unwrap();
+        reaches(&q, "invoices", &[c.url(2)]).await;
+        c.clear_hits();
+        q.queue("invoices").push(json!({"n": 5})).await.unwrap();
+        assert_eq!(c.who_took().0, 2);
+        q.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_single_configured_node_gets_the_attempts_it_always_had() {
+        let c = FakeCluster::start(&[1, 2]).await;
+        // (strategy, the node the map routes to)
+        for (strategy, routed) in [
+            (Strategy::Namespace, None),
+            (Strategy::Affinity, None),
+            (Strategy::Namespace, Some(1)),
+            (Strategy::Namespace, Some(2)),
+        ] {
+            c.clear_handler(1);
+            c.clear_handler(2);
+            let q = Queen::connect(
+                Config::new(c.url(1))
+                    .strategy(strategy)
+                    .retry_delay(Duration::from_millis(5)),
+            )
+            .unwrap();
+            if let Some(id) = routed {
+                *c.routes_body.lock().unwrap() = Some(map_naming("v1", &[c.addr(id)]));
+                q.namespace_router().unwrap().start();
+                reaches(&q, "invoices", &[c.url(id)]).await;
+            }
+            let calls = AtomicU64::new(0);
+            c.set_handler(1, move |hit| {
+                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    return MockAction::json(503, r#"{"error":"no leader"}"#);
+                }
+                default_broker_reply(hit)
+            });
+            c.set_handler(2, |_| MockAction::json(503, r#"{"error":"no leader"}"#));
+            c.clear_hits();
+            q.queue("invoices").push(json!({"n": 1})).await.unwrap();
+            assert_eq!(c.took(1).len(), 3, "{strategy}, routed to {routed:?}");
+            q.close().await.unwrap();
         }
     }
 

@@ -61,7 +61,11 @@ export interface Retry429Options {
 
 import type { NamespaceRoutingOptions } from './http/NamespaceRouter.js'
 
-/** How a multi-server client spreads requests. */
+/**
+ * How a client spreads its requests. The default, `namespace`, sends each one
+ * to a node of the sub-cluster that holds its namespace; a cluster without
+ * sub-clusters gets them exactly as with `affinity`.
+ */
 export type LoadBalancingStrategy = 'affinity' | 'round-robin' | 'session' | 'namespace'
 
 /**

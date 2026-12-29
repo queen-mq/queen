@@ -88,10 +88,11 @@ type ClientConfig struct {
 	// RetryDelayMillis is the initial retry delay in milliseconds (exponential backoff)
 	RetryDelayMillis int
 	// LoadBalancingStrategy is the strategy for load balancing ("round-robin",
-	// "session", "affinity", "namespace"). "namespace" sends each request to
-	// the leader of its namespace's raft group, from the broker's routing map
-	// (GET /api/v1/namespaces), and anything it cannot place round-robin; see
-	// NamespaceRouting.
+	// "session", "affinity", "namespace"). The default, "namespace", sends each
+	// request to a node of the sub-cluster that holds its namespace, from the
+	// broker's routing map (GET /api/v1/namespaces), and anything it cannot
+	// place as "affinity" does. A cluster without sub-clusters gets every
+	// request as with "affinity". See NamespaceRouting.
 	LoadBalancingStrategy string
 	// AffinityHashRing is the number of virtual nodes per server for affinity strategy
 	AffinityHashRing int
@@ -164,7 +165,7 @@ type ClientConfig struct {
 // LeaderOnly: true or Members: false for leader-only routing).
 type NamespaceRoutingConfig struct {
 	// RefreshMillis: the routing map is read again at least this often
-	// (default 5000), besides whenever an answer's headers say it went stale.
+	// (default 60000), besides whenever an answer's headers say it went stale.
 	RefreshMillis int
 	// MinRefreshGapMillis: at most one such read this often (default 500).
 	MinRefreshGapMillis int

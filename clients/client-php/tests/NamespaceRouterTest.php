@@ -798,19 +798,31 @@ final class NamespaceRouterTest extends TestCase
 
     public function testFailoverWrongGroupSuspectBackoffPeriodicRefreshAndOldBrokerFallback(): void
     {
-        // A. Older broker (404 on /api/v1/namespaces): falls back to round-robin over seed nodes,
-        // and does not re-fetch /api/v1/namespaces on every single request.
+        // A. Older broker (404 on /api/v1/namespaces): the seed nodes, as with affinity,
+        // and it does not re-fetch /api/v1/namespaces on every single request.
         $oldCluster = $this->fakeCluster([1, 2]);
         $oldCluster->routesBody = ''; // 404
         $oldQueen = $this->namespaceClient($oldCluster, [$oldCluster->url(1), $oldCluster->url(2)], [
             'refreshMillis' => 60000,
         ]);
-        for ($i = 0; $i < 4; $i++) {
-            $oldQueen->queue('invoices')->push(['n' => $i])->execute();
+        $affinityQueen = new Queen([
+            'urls' => [$oldCluster->url(1), $oldCluster->url(2)],
+            'loadBalancingStrategy' => 'affinity',
+            'handler' => HandlerStack::create($oldCluster->handler()),
+        ]);
+        $used = [];
+        for ($i = 0; $i < 20; $i++) {
+            $oldQueen->queue("invoices-{$i}")->group('g')->wait(false)->pop();
+            [$who] = $oldCluster->whoTook();
+            $oldCluster->clear();
+            $affinityQueen->queue("invoices-{$i}")->group('g')->wait(false)->pop();
+            [$byAffinity] = $oldCluster->whoTook();
+            $oldCluster->clear();
+            $this->assertSame($byAffinity, $who, "invoices-{$i} goes where affinity sends it");
+            $used[$who] = true;
         }
         $this->assertSame(1, $oldCluster->routeReads, 'failed map read must not be retried on every request');
-        $this->assertSame(2, count($oldCluster->took(1)));
-        $this->assertSame(2, count($oldCluster->took(2)));
+        $this->assertCount(2, $used, 'both seed nodes are used');
 
         // B. Routed node fails (connection error) -> request fails over to configured seed node
         // and succeeds; node is suspected for suspectMillis, then recovered.
@@ -1063,6 +1075,148 @@ final class NamespaceRouterTest extends TestCase
         $this->assertSame('3', $answer['headers']['x-queen-sub-cluster-leader'] ?? null);
         $this->assertSame('1', $answer['headers']['x-queen-group'] ?? null);
         $this->assertSame('3', $answer['headers']['x-queen-group-leader'] ?? null);
+    }
+
+    // ===========================
+    // Nodes this client cannot reach
+    // ===========================
+
+    /** A map whose one group, the default, has its nodes at these addresses; the first one leads. */
+    private static function mapNaming(string $version, string ...$addresses): string
+    {
+        $nodes = [];
+        foreach ($addresses as $i => $address) {
+            $nodes[] = ['id' => $i + 1, 'address' => $address, 'voter' => true];
+        }
+
+        return json_encode([
+            'version' => $version,
+            'namespaces' => [],
+            'queues' => [],
+            'groups' => ['default' => 0],
+            'routes' => [['group' => 0, 'leader' => 1, 'nodes' => $nodes]],
+        ], JSON_THROW_ON_ERROR);
+    }
+
+    public function testANodeThatDoesNotAnswerIsAskedLessAndLessOftenAndGetsNoRequest(): void
+    {
+        $now = 0.0;
+        $asked = [];
+        $answers = false;
+        $map = self::mapNaming('v1', 'a:1', 'b:1');
+        $router = new NamespaceRouter(
+            ['http://seed:1'],
+            static fn (): string => $map,
+            ['followers' => false, 'seed' => 0, 'refreshMillis' => 10_000_000, 'clock' => static function () use (&$now): float {
+                return $now;
+            }],
+            static function (string $base) use (&$asked, &$answers, &$now, $map): string {
+                $asked[$base][] = intdiv((int) $now, 1000);
+
+                return $answers ? $map : throw new \RuntimeException('no route to host');
+            },
+        );
+
+        // One question per request at most: a client that must wait for its
+        // answer waits once.
+        $this->assertNull($router->route(new RouteHint()));
+        $this->assertSame(['http://a:1' => [0]], $asked);
+        $this->assertNull($router->route(new RouteHint()));
+        $this->assertSame(['http://a:1' => [0], 'http://b:1' => [0]], $asked);
+
+        for ($now = 0.0; $now <= 200_000; $now += 1000) {
+            $this->assertNull($router->route(new RouteHint()));
+        }
+        // 5, 10, 20, 40, then 60 seconds apart.
+        $this->assertSame([0, 5, 15, 35, 75, 135, 195], $asked['http://a:1']);
+
+        // Once it answers it is used, and asked no more.
+        $answers = true;
+        $now = 1_000_000.0;
+        $asked = [];
+        $this->assertSame(['url' => 'http://a:1', 'group' => 0], $router->route(new RouteHint()));
+        $this->assertSame(['url' => 'http://a:1', 'group' => 0], $router->route(new RouteHint()));
+        $this->assertSame(['http://a:1' => [1000]], $asked);
+
+        // One that failed a request has to answer again first.
+        $answers = false;
+        $router->failed('http://a:1');
+        $now += 5000;
+        $asked = [];
+        $this->assertNotSame('http://a:1', $router->route(new RouteHint())['url'] ?? null);
+        $this->assertSame(['http://a:1'], array_keys($asked));
+    }
+
+    public function testAnotherClusterAtAnAddressOfTheMapGetsNoRequest(): void
+    {
+        $theirs = self::mapNaming('theirs', 'a:1');
+        $router = new NamespaceRouter(
+            ['http://seed:1'],
+            static fn (): string => self::mapNaming('ours', 'a:1'),
+            ['suspectMillis' => 0],
+            static function () use (&$theirs): string {
+                return $theirs;
+            },
+        );
+        $this->assertNull($router->route(new RouteHint()));
+        $this->assertNull($router->route(new RouteHint()));
+
+        // The same map: it is one of ours.
+        $theirs = self::mapNaming('ours', 'a:1');
+        $this->assertSame('http://a:1', $router->route(new RouteHint())['url'] ?? null);
+    }
+
+    public function testASilentAddressHoldsUpOneRequestBrieflyAndNoOther(): void
+    {
+        if (!CurlTransport::isAvailable() || !function_exists('proc_open')) {
+            $this->markTestSkipped('Needs ext-curl and proc_open.');
+        }
+        // It accepts connections and never answers.
+        $silent = stream_socket_server('tcp://127.0.0.1:0');
+        $this->assertNotFalse($silent);
+        $map = self::mapNaming('v1', (string) stream_socket_get_name($silent, false));
+        $server = new KeepAliveServer();
+        $client = new HttpClient([
+            'loadBalancer' => new LoadBalancer([$server->url], 'namespace'),
+        ]);
+        $router = $client->getLoadBalancer()?->getNamespaceRouter();
+        $this->assertNotNull($router);
+        (new \ReflectionProperty($router, 'fetch'))->setValue($router, static fn (): string => $map);
+
+        $took = [];
+        for ($i = 0; $i < 5; $i++) {
+            $started = hrtime(true);
+            $client->get('/routed', route: RouteHint::forQueue('invoices'));
+            $took[] = (hrtime(true) - $started) / 1e9;
+        }
+        $this->assertLessThan(2.0, $took[0], 'the request that asked');
+        $this->assertLessThan(0.5, max(array_slice($took, 1)), 'the ones after it');
+    }
+
+    public function testASingleConfiguredNodeGetsTheAttemptsItAlwaysHad(): void
+    {
+        // [strategy, the node the map routes to]
+        foreach ([['affinity', null], ['namespace', null], ['namespace', 1], ['namespace', 2]] as [$strategy, $routed]) {
+            $what = $strategy . ' routed to ' . ($routed ?? 'none');
+            $cluster = $this->fakeCluster([1, 2]);
+            $cluster->routesBody = $routed !== null ? self::mapNaming('v1', $cluster->addr($routed)) : '';
+            $calls = 0;
+            $cluster->setAnswer(1, static function () use (&$calls): Response {
+                return ++$calls < 3
+                    ? new Response(500, ['Content-Type' => 'application/json'], '{"error":"boom"}')
+                    : new Response(200, ['Content-Type' => 'application/json'], '[{"status":"queued"}]');
+            });
+            $cluster->setAnswer(2, static fn (): Response => new Response(500, ['Content-Type' => 'application/json'], '{"error":"boom"}'));
+            $queen = new Queen([
+                'urls' => [$cluster->url(1)],
+                'loadBalancingStrategy' => $strategy,
+                'retryDelayMillis' => 0,
+                'handler' => HandlerStack::create($cluster->handler()),
+            ]);
+            $queen->queue('invoices')->push(['n' => 1])->execute();
+            $this->assertCount(3, $cluster->took(1), $what);
+            $this->assertCount($routed === 2 ? 1 : 0, $cluster->took(2), $what);
+        }
     }
 
     // ===========================

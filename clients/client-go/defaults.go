@@ -11,7 +11,7 @@ var ClientDefaults = ClientConfig{
 	TimeoutMillis:           30000,    // 30 seconds
 	RetryAttempts:           3,        // 3 retry attempts
 	RetryDelayMillis:        1000,     // 1 second initial delay (exponential backoff)
-	LoadBalancingStrategy:   "affinity", // 'round-robin', 'session', or 'affinity'
+	LoadBalancingStrategy:   "namespace", // 'round-robin', 'session', 'affinity', or 'namespace'
 	AffinityHashRing:        128,      // Number of virtual nodes per server for affinity strategy
 	EnableFailover:          true,     // Auto-failover to other servers
 	HealthRetryAfterMillis:  5000,     // Retry unhealthy backends after 5 seconds

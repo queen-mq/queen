@@ -6,7 +6,8 @@
 //! which costs a round-trip and an aborted transaction every time. Hence
 //! [`Strategy::Affinity`]: a consistent-hash ring keyed by the poll's grouping
 //! key pins each (queue, partition, group) to one replica for as long as that
-//! replica is healthy.
+//! replica is healthy. [`Strategy::Namespace`], the default, does the same
+//! until the broker says it is made of sub-clusters.
 
 use std::fmt;
 use std::str::FromStr;
@@ -23,14 +24,14 @@ pub enum Strategy {
     RoundRobin,
     /// One backend per client instance, chosen once.
     Session,
-    /// Consistent hashing on the request's affinity key. The default, and the
-    /// only one that keeps a consumer group off its own toes.
-    #[default]
+    /// Consistent hashing on the request's affinity key.
     Affinity,
-    /// Route each request directly to the raft group that holds its namespace,
-    /// driven by `GET /api/v1/namespaces` ([`NamespaceRouter`]). Falls back to
-    /// round-robin across configured nodes when no map is loaded or a target is
-    /// unavailable.
+    /// The default: route each request directly to a node of the sub-cluster
+    /// that holds its namespace, driven by `GET /api/v1/namespaces`
+    /// ([`NamespaceRouter`]). What it cannot place goes to the configured nodes
+    /// as with [`Strategy::Affinity`], and so does every request to a cluster
+    /// without sub-clusters.
+    #[default]
     Namespace,
 }
 
@@ -205,7 +206,7 @@ impl LoadBalancer {
         }
 
         match self.strategy {
-            Strategy::Affinity => match affinity_key {
+            Strategy::Affinity | Strategy::Namespace => match affinity_key {
                 Some(key) if !st.ring.is_empty() => {
                     let target = fnv1a(key);
                     // First vnode clockwise from the key's position.
@@ -240,7 +241,7 @@ impl LoadBalancer {
                 st.session = Some(i);
                 i
             }
-            Strategy::RoundRobin | Strategy::Namespace => {
+            Strategy::RoundRobin => {
                 let i = live[st.next % live.len()];
                 st.next = st.next.wrapping_add(1);
                 i
@@ -299,9 +300,14 @@ impl LoadBalancer {
 
     /// Ask the attached [`NamespaceRouter`] for `(base_url, group)` for `hint`.
     pub fn route_url(&self, hint: &RouteHint) -> Option<(String, usize)> {
-        let router = self.namespace_router()?;
-        router.ensure_started();
-        router.route(hint)
+        self.namespace_router()?.route(hint)
+    }
+
+    /// Look at the headers of an answer no router placed: they may wake it.
+    pub fn wake_router(&self, headers: &reqwest::header::HeaderMap) {
+        if let Some(router) = self.namespace_router() {
+            router.wake(headers);
+        }
     }
 
     /// Pass response headers from a routed attempt to the [`NamespaceRouter`].
@@ -503,10 +509,21 @@ mod tests {
             assert_eq!(v.to_string(), s);
         }
         assert!("bogus".parse::<Strategy>().is_err());
+    }
 
-        // Namespace strategy falls back to round-robin on pick().
-        let lb = lb(3, Strategy::Namespace);
-        let picks: Vec<usize> = (0..6).map(|_| lb.pick(Some("k"))).collect();
-        assert_eq!(picks, vec![0, 1, 2, 0, 1, 2]);
+    #[test]
+    fn what_the_namespace_strategy_cannot_place_goes_as_with_affinity() {
+        let (namespace, affinity) = (lb(3, Strategy::Namespace), lb(3, Strategy::Affinity));
+        let mut used = std::collections::HashSet::new();
+        for i in 0..50 {
+            let key = format!("queue{i}:*:g");
+            let pick = namespace.pick(Some(&key));
+            assert_eq!(pick, affinity.pick(Some(&key)));
+            assert_eq!(pick, namespace.pick(Some(&key)));
+            used.insert(pick);
+        }
+        assert_eq!(used.len(), 3);
+        let keyless: Vec<usize> = (0..6).map(|_| namespace.pick(None)).collect();
+        assert_eq!(keyless, vec![0, 1, 2, 0, 1, 2]);
     }
 }

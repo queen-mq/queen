@@ -27,6 +27,14 @@ class HttpClient
     /** A detached request is written within the connect timeout, or dropped. */
     private const DETACHED_WRITE_MILLIS = 5_000;
 
+    /**
+     * How long a node the routing map names has to answer whether this client
+     * reaches it. The request under way waits, so it is short: a node in the
+     * same network connects within a few milliseconds.
+     */
+    private const PROBE_CONNECT_MILLIS = 250;
+    private const PROBE_TIMEOUT_MILLIS = 1_000;
+
     /** 503 codes with which the broker says it did not run the request. */
     private const NOT_RUN_CODES = ['no_leader', 'standby'];
 
@@ -147,6 +155,7 @@ class HttpClient
                 $this->loadBalancer->getAllUrls(),
                 fn (): string => $this->getRaw(RouteMap::ROUTES_PATH),
                 $nrConfig,
+                $this->routesFrom(...),
             );
             $this->loadBalancer->setNamespaceRouter($router);
         }
@@ -881,6 +890,7 @@ class HttpClient
         ?string $token = null,
         ?\Closure $observe = null,
         bool $raw = false,
+        ?int $connectTimeoutMillis = null,
     ): mixed {
         if ($this->transport !== null) {
             $answer = $this->transport->request(
@@ -889,6 +899,7 @@ class HttpClient
                 $this->requestHeaders($binary ? $payload : null, $token),
                 $payload,
                 $requestTimeoutMillis ?? $this->timeoutMillis,
+                ...($connectTimeoutMillis !== null ? [$connectTimeoutMillis] : []),
             );
             if ($observe !== null) {
                 $observe($answer['headers']);
@@ -903,11 +914,30 @@ class HttpClient
             // body; the Content-Type header is already set for either.
             $options['body'] = $payload;
         }
+        if ($connectTimeoutMillis !== null) {
+            $options['connect_timeout'] = $connectTimeoutMillis / 1000;
+        }
         $response = $this->guzzle->request($method, $url, $options);
         if ($observe !== null) {
             $observe($response->getHeaders());
         }
         return $this->parseResponse($response, $url, $raw);
+    }
+
+    /**
+     * The routing map as the node at $baseUrl gives it, asked once: the
+     * router's question whether this client reaches that node.
+     */
+    private function routesFrom(string $baseUrl): string
+    {
+        return $this->executeRequest(
+            $baseUrl . RouteMap::ROUTES_PATH,
+            'GET',
+            requestTimeoutMillis: self::PROBE_TIMEOUT_MILLIS,
+            token: $this->tokens->get(),
+            raw: true,
+            connectTimeoutMillis: self::PROBE_CONNECT_MILLIS,
+        );
     }
 
     /**
@@ -1341,6 +1371,14 @@ class HttpClient
                     throw $error;
                 }
 
+                // The node the router chose failed, not a configured one: go
+                // there at once, with all the attempts.
+                if ($routed !== null && $this->enableFailover
+                    && !in_array($baseUrl, $this->loadBalancer->getAllUrls(), true)) {
+                    $route = null;
+                    continue;
+                }
+
                 // An election uses up no attempt: it is waited out within
                 // its own budget.
                 if (self::isElectionAnswer($error, $resendableCodes)) {
@@ -1379,7 +1417,9 @@ class HttpClient
             return $this->requestOnce($method, $path, $body, $requestTimeoutMillis, $affinityKey, $retryKind, $route, $raw);
         }
 
-        if ($this->loadBalancer === null || !$this->enableFailover) {
+        // With one configured node there is no other to go to: it gets the
+        // attempts and the waits a client of one node has always made.
+        if ($this->loadBalancer === null || !$this->enableFailover || count($this->loadBalancer->getAllUrls()) === 1) {
             return $this->requestWithRetry($method, $path, $body, $requestTimeoutMillis, $affinityKey, $retryKind, $asked, $route, $raw);
         }
 

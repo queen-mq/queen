@@ -31,9 +31,15 @@ class LoadBalancer
             ];
         }
 
-        if ($strategy === 'affinity') {
+        if (self::usesRing($strategy)) {
             $this->buildVirtualNodeRing();
         }
+    }
+
+    /** What the namespace router did not place goes as with affinity. */
+    private static function usesRing(string $strategy): bool
+    {
+        return $strategy === 'affinity' || $strategy === 'namespace';
     }
 
     private function buildVirtualNodeRing(?array $urls = null): void
@@ -80,7 +86,7 @@ class LoadBalancer
             return $this->urls[$this->currentIndex % count($this->urls)];
         }
 
-        if ($this->strategy === 'affinity') {
+        if (self::usesRing($this->strategy)) {
             return $this->getAffinityUrl($key, $healthyUrls);
         }
 

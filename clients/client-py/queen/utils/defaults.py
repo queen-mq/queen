@@ -12,7 +12,8 @@ CLIENT_DEFAULTS: Dict[str, Any] = {
     "timeout_millis": 30000,  # 30 seconds
     "retry_attempts": 3,  # 3 retry attempts
     "retry_delay_millis": 1000,  # 1 second initial delay (exponential backoff)
-    "load_balancing_strategy": "affinity",  # 'round-robin', 'session', 'affinity', or 'namespace'
+    # 'round-robin', 'session', 'affinity', or 'namespace' (as 'affinity' on a cluster without sub-clusters)
+    "load_balancing_strategy": "namespace",
     "namespace_routing": None,  # Optional NamespaceRoutingConfig or dict when strategy='namespace'
     "affinity_hash_ring": 128,  # Number of virtual nodes per server for affinity strategy
     "enable_failover": True,  # Auto-failover to other servers

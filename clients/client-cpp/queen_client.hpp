@@ -162,11 +162,14 @@ struct Retry429Options {
 /**
  * How a request picks its backend when the client has more than one URL.
  *
- * Affinity, the default as in the JS, Python, Go and Rust clients, hashes the
- * request's grouping key -- queue, partition and consumer group -- onto a ring,
- * so the pops of one consumer group stay on one backend while it is healthy.
- * RoundRobin spreads every request. Session picks one backend per client and
- * keeps it until it fails.
+ * Namespace, the default as in the JS, Python, Go and Rust clients, sends each
+ * request straight to a node of the sub-cluster that holds its namespace (see
+ * NamespaceRouter). What it cannot place goes as with Affinity, and so does
+ * every request to a cluster without sub-clusters.
+ * Affinity hashes the request's grouping key -- queue, partition and consumer
+ * group -- onto a ring, so the pops of one consumer group stay on one backend
+ * while it is healthy. RoundRobin spreads every request. Session picks one
+ * backend per client and keeps it until it fails.
  */
 enum class LoadBalancing {
     Affinity,
@@ -183,8 +186,9 @@ enum class LoadBalancing {
  * group's leader instead.
  */
 struct NamespaceRoutingConfig {
-    /// The routing map is read again at least this often (ms). <= 0 uses 5000.
-    int refresh_millis = 5000;
+    /// The routing map is read again at least this often (ms); the answers say
+    /// when it went stale before. <= 0 uses 60000.
+    int refresh_millis = 60000;
     /// At most one header/failure-triggered read this often (ms). <= 0 uses 500.
     int min_refresh_gap_millis = 500;
     /// How long a node a routed request failed on is skipped (ms). <= 0 falls
@@ -214,7 +218,7 @@ struct ClientConfig {
     int retry_attempts = 3;
     /// The first pause between those tries; it doubles each time.
     int retry_delay_millis = 1000;
-    LoadBalancing load_balancing = LoadBalancing::Affinity;
+    LoadBalancing load_balancing = LoadBalancing::Namespace;
     /// Optional string spelling ("affinity", "round-robin", "session",
     /// "namespace"); when non-empty, overrides `load_balancing`.
     std::string load_balancing_strategy;
@@ -3970,15 +3974,38 @@ struct RouteDecision {
 
 /**
  * Routes requests by namespace from the broker's routing map
- * (GET /api/v1/namespaces). Thread-safe; shuts down its background refresh
- * thread cleanly on close() and destruction.
+ * (GET /api/v1/namespaces). Thread-safe; shuts down its background threads
+ * cleanly on close() and destruction.
+ *
+ * It sleeps until an answer names the sub-cluster that served it (wake()). A
+ * cluster without sub-clusters, or a proxy, never does: the client then starts
+ * no thread and sends no request of its own.
+ *
+ * The map names each node by the address the cluster uses inside, which a
+ * client outside its network may not reach. No request ever waits for such an
+ * address: it is asked in the background (ProbeFn), and used once it has
+ * answered. Until then requests go to the configured URLs.
  */
 class NamespaceRouter {
 public:
     using Clock = std::chrono::steady_clock;
     using FetchFn = std::function<std::string()>;
+    /// The map as the node at one base URL gives it, asked once.
+    using ProbeFn = std::function<std::string(const std::string&)>;
 
 private:
+    /// A map read that failed is tried again this soon.
+    static constexpr std::chrono::milliseconds READ_AGAIN{5000};
+    /// An address that never answers is asked again at least this often.
+    static constexpr std::chrono::milliseconds MAX_ASK_AGAIN{60000};
+
+    /// A node that is not used before `until`; `misses` is how often in a row
+    /// it did not answer the router.
+    struct Suspect {
+        Clock::time_point until;
+        int misses = 0;
+    };
+
     struct RouteState {
         std::shared_ptr<const RouteMap> map;
         std::unordered_map<int, std::unordered_map<uint64_t, std::string>> node_url;
@@ -3989,9 +4016,11 @@ private:
 
     NamespaceRoutingConfig config_;
     FetchFn fetch_;
+    ProbeFn probe_;
     std::unordered_map<std::string, std::string> seeds_;  // host[:port] -> configured base URL
+    std::unordered_set<std::string> seed_urls_;
     std::string scheme_ = "http";
-    std::chrono::milliseconds refresh_interval_{5000};
+    std::chrono::milliseconds refresh_interval_{60000};
     std::chrono::milliseconds min_gap_{500};
     std::chrono::milliseconds suspect_for_{5000};
     uint64_t seed_ = 1;
@@ -4001,12 +4030,18 @@ private:
     mutable std::mutex state_mutex_;
     std::shared_ptr<const RouteState> state_;
 
-    mutable std::mutex suspects_mutex_;
-    std::unordered_map<std::string, Clock::time_point> suspects_;
+    mutable std::mutex nodes_mutex_;
+    std::unordered_map<std::string, Suspect> suspects_;
+    std::unordered_set<std::string> reached_;  // map addresses that answered this client
+
+    std::mutex ask_mutex_;
+    std::unordered_set<std::string> asking_;
+    std::unordered_map<std::string, std::thread> askers_;
+    bool ask_closed_ = false;
 
     mutable std::mutex loop_mutex_;
     std::condition_variable loop_cv_;
-    bool started_ = false;
+    std::atomic<bool> started_{false};
     bool stopped_ = false;
     bool kicked_ = false;
     std::thread thread_;
@@ -4080,23 +4115,94 @@ private:
         state_ = std::move(next);
     }
 
-    bool is_suspected(const std::string& base_url) const {
-        std::lock_guard<std::mutex> lock(suspects_mutex_);
+    enum class Node { Usable, Unreached, Suspected };
+
+    Node state_of(const std::string& base_url) const {
+        std::lock_guard<std::mutex> lock(nodes_mutex_);
         auto it = suspects_.find(base_url);
-        return it != suspects_.end() && Clock::now() < it->second;
+        if (it != suspects_.end() && Clock::now() < it->second.until) return Node::Suspected;
+        // A configured URL is the user's word; an address of the map has to
+        // answer first.
+        if (!probe_ || seed_urls_.count(base_url) || reached_.count(base_url)) return Node::Usable;
+        return Node::Unreached;
     }
 
-    std::optional<std::string> pick_unsuspected(const std::vector<std::string>& list,
-                                                uint64_t start) const {
-        if (list.empty()) return std::nullopt;
-        const size_t n = list.size();
-        for (size_t off = 0; off < n; ++off) {
-            const std::string& candidate = list[(start + off) % n];
-            if (!candidate.empty() && !is_suspected(candidate)) {
-                return candidate;
+    /**
+     * The first node of `pools`, in their order, that this client can use now.
+     * One it would have preferred but has never reached is asked meanwhile.
+     */
+    std::optional<std::string> pick(const std::vector<const std::vector<std::string>*>& pools) {
+        const uint64_t start = config_.sticky ? seed_ : rr_.fetch_add(1, std::memory_order_relaxed);
+        const std::string* unreached = nullptr;
+        const std::string* picked = nullptr;
+        for (const auto* pool : pools) {
+            const size_t n = pool->size();
+            for (size_t off = 0; off < n && !picked; ++off) {
+                const std::string& candidate = (*pool)[(start % n + off) % n];
+                const Node state = state_of(candidate);
+                if (state == Node::Usable) picked = &candidate;
+                if (state == Node::Unreached && !unreached) unreached = &candidate;
+            }
+            if (picked) break;
+        }
+        if (unreached) ask(*unreached);
+        if (!picked) return std::nullopt;
+        return *picked;
+    }
+
+    /** Read the map from `base_url` itself, in the background. */
+    void ask(const std::string& base_url) {
+        std::lock_guard<std::mutex> lock(ask_mutex_);
+        if (ask_closed_ || !asking_.insert(base_url).second) return;
+        std::thread& asker = askers_[base_url];
+        if (asker.joinable()) asker.join();  // the one before, which has finished
+        try {
+            asker = std::thread([this, base_url]() {
+                std::string error;
+                try {
+                    check_same_cluster(base_url);
+                } catch (const std::exception& e) {
+                    error = std::string("no: ") + e.what();
+                } catch (...) {
+                    error = "no";
+                }
+                asked(base_url, error);
+            });
+        } catch (const std::system_error&) {
+            asking_.erase(base_url);  // no thread to be had: a later request asks
+        }
+    }
+
+    /**
+     * `base_url` is one of this cluster's nodes when its map is the same as
+     * ours: at a private address something else can answer, another cluster too.
+     */
+    void check_same_cluster(const std::string& base_url) {
+        const std::string theirs = RouteMap::parse(probe_(base_url)).version;
+        auto ours = map();
+        if (!ours || ours->version != theirs) {
+            refresh();  // ours may only be older
+            ours = map();
+        }
+        if (!ours || ours->version != theirs) throw Error("it has another routing map");
+    }
+
+    void asked(const std::string& base_url, const std::string& error) {
+        {
+            std::lock_guard<std::mutex> lock(nodes_mutex_);
+            if (error.empty()) {
+                suspects_.erase(base_url);
+                reached_.insert(base_url);
+            } else {
+                Suspect& suspect = suspects_[base_url];
+                const int doublings = std::min(suspect.misses++, 16);
+                suspect.until = Clock::now() +
+                    std::min<std::chrono::milliseconds>(suspect_for_ * (1 << doublings), MAX_ASK_AGAIN);
             }
         }
-        return std::nullopt;
+        if (!error.empty()) util::log("NamespaceRouter.ask", base_url + ": " + error);
+        std::lock_guard<std::mutex> lock(ask_mutex_);
+        asking_.erase(base_url);
     }
 
     bool is_stopped() const {
@@ -4114,23 +4220,32 @@ private:
     }
 
     void loop() noexcept {
-        auto do_read = [this]() {
+        // Reads the map; returns how long until it is read again.
+        auto do_read = [this]() -> std::chrono::milliseconds {
             try {
                 refresh();
+                return refresh_interval_;
+            } catch (const HttpError& e) {
+                if (!is_stopped()) {
+                    util::log_warn("NamespaceRouter.refresh", e.what());
+                }
+                // Refused: no sooner than usual. Anything else may pass.
+                if (e.status_code() < 500) return refresh_interval_;
             } catch (const std::exception& e) {
                 if (!is_stopped()) {
                     util::log_warn("NamespaceRouter.refresh", e.what());
                 }
             } catch (...) {
             }
+            return std::min(refresh_interval_, std::chrono::milliseconds(READ_AGAIN));
         };
 
-        do_read();
+        auto again = do_read();
         auto last = Clock::now();
 
         std::unique_lock<std::mutex> lock(loop_mutex_);
         while (!stopped_) {
-            const auto next_periodic = last + refresh_interval_;
+            const auto next_periodic = last + again;
             loop_cv_.wait_until(lock, next_periodic, [this]() {
                 return stopped_ || kicked_;
             });
@@ -4150,7 +4265,7 @@ private:
             }
 
             lock.unlock();
-            do_read();
+            again = do_read();
             last = Clock::now();
             lock.lock();
         }
@@ -4205,14 +4320,15 @@ private:
     }
 
 public:
+    /** Without `probe`, a node the map names is used without having answered first. */
     NamespaceRouter(std::vector<std::string> urls, FetchFn fetch,
-                    NamespaceRoutingConfig config = NamespaceRoutingConfig())
-        : config_(config), fetch_(std::move(fetch)) {
+                    NamespaceRoutingConfig config = NamespaceRoutingConfig(), ProbeFn probe = {})
+        : config_(config), fetch_(std::move(fetch)), probe_(std::move(probe)) {
         if (config_.leader_only) {
             config_.members = false;
         }
         refresh_interval_ = std::chrono::milliseconds(
-            config_.refresh_millis > 0 ? config_.refresh_millis : 5000);
+            config_.refresh_millis > 0 ? config_.refresh_millis : 60000);
         min_gap_ = std::chrono::milliseconds(
             config_.min_refresh_gap_millis > 0 ? config_.min_refresh_gap_millis : 500);
         suspect_for_ = std::chrono::milliseconds(
@@ -4244,6 +4360,7 @@ public:
             }
             seeds_.emplace(host, trimmed);
         }
+        for (const auto& seed : seeds_) seed_urls_.insert(seed.second);
     }
 
     ~NamespaceRouter() { close(); }
@@ -4259,7 +4376,16 @@ public:
         thread_ = std::thread(&NamespaceRouter::loop, this);
     }
 
-    /** Stop the background refresh thread and wait for it to finish. */
+    /** Look at the headers of any answer: the first one that names a sub-cluster starts the router. */
+    void wake(const httplib::Headers& headers) {
+        if (started_) return;
+        if (!detail::find_header_ci(headers, SUB_CLUSTER_HEADER).empty() ||
+            !detail::find_header_ci(headers, GROUP_HEADER).empty()) {
+            start();
+        }
+    }
+
+    /** Stop the background threads and wait for them to finish. */
     void close() {
         std::thread to_join;
         {
@@ -4270,6 +4396,15 @@ public:
         loop_cv_.notify_all();
         if (to_join.joinable() && to_join.get_id() != std::this_thread::get_id()) {
             to_join.join();
+        }
+        std::unordered_map<std::string, std::thread> askers;
+        {
+            std::lock_guard<std::mutex> lock(ask_mutex_);
+            ask_closed_ = true;
+            askers.swap(askers_);
+        }
+        for (auto& asker : askers) {
+            if (asker.second.joinable()) asker.second.join();
         }
     }
 
@@ -4293,11 +4428,25 @@ public:
         const std::string body = fetch_();
         auto parsed = std::make_shared<const RouteMap>(RouteMap::parse(body));
         auto next = derive(parsed);
+        std::unordered_set<std::string> named;
+        for (const auto& group : next->members) {
+            named.insert(group.second.begin(), group.second.end());
+        }
         std::string old_version;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (state_ && state_->map) old_version = state_->map->version;
             state_ = std::move(next);
+        }
+        {
+            // A node that left the cluster: another one may get its address.
+            std::lock_guard<std::mutex> lock(nodes_mutex_);
+            for (auto it = reached_.begin(); it != reached_.end();) {
+                it = named.count(*it) ? std::next(it) : reached_.erase(it);
+            }
+            for (auto it = suspects_.begin(); it != suspects_.end();) {
+                it = named.count(it->first) ? std::next(it) : suspects_.erase(it);
+            }
         }
         reads_.fetch_add(1, std::memory_order_relaxed);
         if (old_version != parsed->version) {
@@ -4308,8 +4457,7 @@ public:
 
     /**
      * Pick the target node URL and group for `hint`, or std::nullopt when no
-     * map is loaded, no reachable candidate exists, or all candidates are
-     * currently suspected.
+     * map is loaded or this client can use none of the group's nodes now.
      */
     std::optional<RouteDecision> route(const RouteHint& hint) {
         std::shared_ptr<const RouteState> st;
@@ -4320,38 +4468,25 @@ public:
         if (!st || !st->map) return std::nullopt;
 
         const int g = st->map->group_of(hint);
-        const bool use_members = config_.members && !config_.leader_only;
-
-        if (use_members) {
-            const uint64_t start = config_.sticky
-                ? seed_
-                : rr_.fetch_add(1, std::memory_order_relaxed);
-            if (config_.followers) {
-                auto fit = st->followers.find(g);
-                if (fit != st->followers.end() && !fit->second.empty()) {
-                    if (auto chosen = pick_unsuspected(fit->second, start)) {
-                        return RouteDecision{std::move(*chosen), g};
-                    }
-                }
-            }
+        std::vector<const std::vector<std::string>*> pools;
+        std::vector<std::string> leader;
+        if (config_.members && !config_.leader_only) {
+            auto fit = st->followers.find(g);
+            if (config_.followers && fit != st->followers.end()) pools.push_back(&fit->second);
             auto mit = st->members.find(g);
-            if (mit != st->members.end()) {
-                if (auto chosen = pick_unsuspected(mit->second, start)) {
-                    return RouteDecision{std::move(*chosen), g};
-                }
+            if (mit != st->members.end()) pools.push_back(&mit->second);
+        } else {
+            auto lit = st->leader.find(g);
+            auto nit = st->node_url.find(g);
+            if (lit != st->leader.end() && nit != st->node_url.end()) {
+                auto uit = nit->second.find(lit->second);
+                if (uit != nit->second.end() && !uit->second.empty()) leader.push_back(uit->second);
             }
-            return std::nullopt;
+            pools.push_back(&leader);
         }
-
-        auto lit = st->leader.find(g);
-        if (lit == st->leader.end()) return std::nullopt;
-        auto nit = st->node_url.find(g);
-        if (nit == st->node_url.end()) return std::nullopt;
-        auto uit = nit->second.find(lit->second);
-        if (uit == nit->second.end() || uit->second.empty() || is_suspected(uit->second)) {
-            return std::nullopt;
-        }
-        return RouteDecision{uit->second, g};
+        auto chosen = pick(pools);
+        if (!chosen) return std::nullopt;
+        return RouteDecision{std::move(*chosen), g};
     }
 
     /** Observe response headers from a routed request (case-insensitive). */
@@ -4364,11 +4499,15 @@ public:
         observe_impl(base_url, group, headers);
     }
 
-    /** A routed request to `base_url` failed (5xx or transport fault). */
+    /**
+     * A routed request to `base_url` failed (5xx or transport fault). A node
+     * the map named has to answer in the background before it is used again.
+     */
     void failed(const std::string& base_url) {
         {
-            std::lock_guard<std::mutex> lock(suspects_mutex_);
-            suspects_[base_url] = Clock::now() + suspect_for_;
+            std::lock_guard<std::mutex> lock(nodes_mutex_);
+            suspects_[base_url] = Suspect{Clock::now() + suspect_for_, 0};
+            reached_.erase(base_url);
         }
         refresh_soon();
     }
@@ -4494,6 +4633,8 @@ public:
             ring_ = build_ring(live);
         }
         switch (strategy_) {
+        case LoadBalancing::Namespace:
+            // What the router did not place goes as with Affinity.
         case LoadBalancing::Affinity:
             if (!affinity_key.empty() && !ring_.empty()) {
                 const uint32_t target = util::fnv1a(affinity_key);
@@ -4516,9 +4657,6 @@ public:
             session_ = live[next_ % live.size()];
             ++next_;
             return *session_;
-        case LoadBalancing::Namespace:
-            // Anything RouteURL did not place falls back to round-robin.
-            break;
         case LoadBalancing::RoundRobin:
             break;
         }
@@ -4581,6 +4719,11 @@ public:
         auto r = namespace_router();
         if (!r) return std::nullopt;
         return r->route(hint);
+    }
+
+    /** Look at the headers of an answer no router placed: they may wake it. */
+    void wake_router(const httplib::Headers& headers) const {
+        if (auto r = namespace_router()) r->wake(headers);
     }
 
     void observe_route(const std::string& base_url, int group,
@@ -4744,6 +4887,10 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
+
+    /// How long a node has to answer the router's question whether it is
+    /// reachable. Short, because close() waits for a question under way.
+    static constexpr int PROBE_TIMEOUT_MILLIS = 2000;
 
     ClientConfig config_;
     std::shared_ptr<LoadBalancer> load_balancer_;
@@ -4953,6 +5100,8 @@ private:
                                              options.timeout_millis, token);
             if (observe) {
                 observe(response.headers);
+            } else {
+                load_balancer_->wake_router(response.headers);
             }
             if (response.status == 401 && token_source_ && !refreshed) {
                 // A token the broker no longer takes (expired, or its key
@@ -5056,8 +5205,11 @@ private:
             }
         }
 
-        if (routed_failed) {
-            if (config_.enable_failover && (!skip_backend.has_value() || n > 1)) {
+        // With one configured node there is no other to go to: it gets the
+        // attempts and the waits a client of one node has always made (below).
+        const bool only_seed_is_fresh = config_.enable_failover && n == 1 && !skip_backend;
+        if (routed_failed && !only_seed_is_fresh) {
+            if (config_.enable_failover && n > 1) {
                 std::vector<size_t> attempted;
                 if (skip_backend.has_value()) attempted.push_back(*skip_backend);
                 std::exception_ptr last = routed_err;
@@ -5153,6 +5305,15 @@ private:
         return send("GET", ROUTES_PATH, std::string(), "application/json", options).body;
     }
 
+    /** The map as the node at `base_url` gives it, asked once: does this client reach that node? */
+    std::string fetch_routes_from(const std::string& base_url) {
+        const std::string token = token_source_ ? token_source_->get() : std::string();
+        const Response response = execute_once(base_url, "GET", ROUTES_PATH, std::string(),
+                                               "application/json", PROBE_TIMEOUT_MILLIS, token);
+        if (response.status >= 400) throw_status(response);
+        return response.body;
+    }
+
     static json parse_body(const Response& response) {
         if (response.status == 204 || response.body.empty()) return nullptr;
         try {
@@ -5231,9 +5392,10 @@ private:
                 nr.suspect_millis = config_.health_retry_after_millis;
             }
             auto router = std::make_shared<NamespaceRouter>(
-                config_.urls, [this]() { return fetch_routes(); }, nr);
+                config_.urls, [this]() { return fetch_routes(); }, nr,
+                [this](const std::string& base_url) { return fetch_routes_from(base_url); });
+            // It starts by itself, at the first answer that names a sub-cluster.
             load_balancer_->set_namespace_router(router);
-            router->start();
         }
     }
 

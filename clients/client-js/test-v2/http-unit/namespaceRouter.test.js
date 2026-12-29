@@ -9,6 +9,7 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { createServer as createTcpServer } from 'node:net'
 
 import {
   Queen,
@@ -26,6 +27,7 @@ import {
   PID_GROUP_SHIFT,
   MAX_GROUPS
 } from '../../client-v2/index.js'
+import { LoadBalancer } from '../../client-v2/http/LoadBalancer.js'
 
 const cleanups = []
 afterEach(async () => {
@@ -207,7 +209,20 @@ function makeNamespaceQueen(urls, namespaceRouting, extra = {}) {
     ...extra
   })
   cleanups.push(() => queen.close())
+  // The router sleeps until an answer names a sub-cluster, which this fake
+  // cluster's answers do not. Tests of the waking itself do not use this helper.
+  queen.namespaceRouter?.start()
   return queen
+}
+
+/** Wait for the map, then until every one of `urls` has answered the router and is routed to. */
+async function reaches(q, hint, ...urls) {
+  const seen = new Set()
+  await waitFor(`${JSON.stringify(hint)} routed to ${urls}`, () => {
+    const url = q.namespaceRouter.route(hint)?.url
+    if (url) seen.add(url)
+    return urls.every((u) => seen.has(u))
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +396,7 @@ describe('NamespaceRouter — modes, defaults, and request path routing', () => 
     // Single seed URL, namespaceRouting omitted -> sticky followers!
     const q = makeNamespaceQueen([c.url(2)], undefined)
     await waitFor('map', () => q.namespaceRouter.map !== null)
+    await waitFor('a follower of group 1', () => q.namespaceRouter.route({ queue: 'invoices' }))
     c.clear()
 
     for (let i = 0; i < 6; i++) {
@@ -402,7 +418,8 @@ describe('NamespaceRouter — modes, defaults, and request path routing', () => 
     // Explicit seeds select distinct followers deterministically
     const q0 = makeNamespaceQueen([c.url(1)], { seed: 0, refreshMillis: 60000 })
     const q1 = makeNamespaceQueen([c.url(1)], { seed: 1, refreshMillis: 60000 })
-    await waitFor('maps', () => q0.namespaceRouter.map !== null && q1.namespaceRouter.map !== null)
+    await reaches(q0, { queue: 'invoices' }, c.url(3))
+    await reaches(q1, { queue: 'invoices' }, c.url(5))
     c.clear()
     await q0.queue('invoices').push([{ data: { a: 1 } }])
     assert.equal(c.whoTook().who, 3)
@@ -416,7 +433,8 @@ describe('NamespaceRouter — modes, defaults, and request path routing', () => 
 
     // Test both leaderOnly: true and members: false
     const q = makeNamespaceQueen([c.url(2)], { leaderOnly: true, refreshMillis: 60000 })
-    await waitFor('map', () => q.namespaceRouter.map !== null)
+    await reaches(q, { queue: 'invoices' }, c.url(4))
+    await reaches(q, { queue: 'orders' }, c.url(1))
     const pidGroup1 = String((1n << 40n) + 5n)
 
     const cases = [
@@ -496,7 +514,7 @@ describe('NamespaceRouter — modes, defaults, and request path routing', () => 
 
     // Verify members: false also routes to leader
     const qLeader = makeNamespaceQueen([c.url(2)], { members: false, refreshMillis: 60000 })
-    await waitFor('map', () => qLeader.namespaceRouter.map !== null)
+    await reaches(qLeader, { queue: 'invoices' }, c.url(4))
     c.clear()
     await qLeader.queue('invoices').push([{ data: { ok: true } }])
     assert.equal(c.whoTook().who, 4)
@@ -508,7 +526,7 @@ describe('NamespaceRouter — modes, defaults, and request path routing', () => 
 
     // Members round-robin (followers: false, sticky: false)
     const qMembers = makeNamespaceQueen([c.url(1)], { refreshMillis: 60000, members: true, followers: false, sticky: false })
-    await waitFor('map', () => qMembers.namespaceRouter.map !== null)
+    await reaches(qMembers, { queue: 'invoices' }, c.url(3), c.url(4), c.url(5))
     c.clear()
     for (let i = 0; i < 9; i++) {
       await qMembers.queue('invoices').push([{ data: { i } }])
@@ -521,7 +539,7 @@ describe('NamespaceRouter — modes, defaults, and request path routing', () => 
 
     // Followers round-robin (members: true, followers: true, sticky: false)
     const qFollowers = makeNamespaceQueen([c.url(1)], { refreshMillis: 60000, members: true, followers: true, sticky: false })
-    await waitFor('map', () => qFollowers.namespaceRouter.map !== null)
+    await reaches(qFollowers, { queue: 'invoices' }, c.url(3), c.url(5))
     c.clear()
     for (let i = 0; i < 6; i++) {
       await qFollowers.queue('invoices').push([{ data: { i } }])
@@ -549,9 +567,18 @@ describe('NamespaceRouter — modes, defaults, and request path routing', () => 
 describe('NamespaceRouter — failover, header observation, and wrong_group', () => {
   it('follows failover named by x-queen-sub-cluster-leader and x-queen-group-leader headers', async () => {
     const c = await createFakeCluster(1, 2, 3, 4)
-    c.billingMap('v1')
+    // Node 3 led before, so it has answered this client already.
+    c.setMap({
+      version: 'v0',
+      namespaces: { billing: 1 },
+      queues: { invoices: 'billing' },
+      groups: [{ group: 0, leader: 1, members: [1, 2] }, { group: 1, leader: 3, members: [3, 4] }]
+    })
     const q = makeNamespaceQueen([c.url(1)], { leaderOnly: true, refreshMillis: 60000, minRefreshGapMillis: 5 })
-    await waitFor('map', () => q.namespaceRouter.map !== null)
+    await reaches(q, { queue: 'invoices' }, c.url(3))
+    c.billingMap('v1')
+    await q.namespaceRouter.refresh()
+    await reaches(q, { queue: 'invoices' }, c.url(4))
     const readsBefore = c.reads
 
     // Node 4 answers using new x-queen-sub-cluster headers naming node 3 as leader
@@ -593,11 +620,12 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
 
     // In default sticky follower mode, failover header immediately shifts follower traffic off the new leader
     const qSticky = makeNamespaceQueen([c.url(1)], { refreshMillis: 60000, minRefreshGapMillis: 60000 })
-    await waitFor('sticky map', () => qSticky.namespaceRouter.map !== null)
+    await reaches(qSticky, { queue: 'invoices' }, c.url(3))
     c.answersHeaders(3, { [SUB_CLUSTER_HEADER]: '1', [SUB_CLUSTER_LEADER_HEADER]: '3' }, 200, [{ status: 'queued' }])
     c.clear()
     await qSticky.queue('invoices').push([{ data: { n: 10 } }])
     assert.equal(c.whoTook().who, 3, 'before failover, follower 3 serves')
+    await reaches(qSticky, { queue: 'invoices' }, c.url(4))
     await qSticky.queue('invoices').push([{ data: { n: 11 } }])
     assert.equal(c.whoTook().who, 4, 'after node 3 announces itself leader, follower traffic shifts to node 4')
   })
@@ -650,7 +678,7 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
     c.billingMap('v1', { followersOf1: [3, 5] })
 
     const q = makeNamespaceQueen([c.url(1)], { seed: 0, refreshMillis: 60000, suspectMillis: 200 })
-    await waitFor('map', () => q.namespaceRouter.map !== null)
+    await reaches(q, { queue: 'invoices' }, c.url(3))
 
     // Drop connections on follower 3 (seed 0's primary sticky follower)
     c.answers(3, (req) => req.socket.destroy())
@@ -662,6 +690,7 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
     assert.equal(c.took(1).length, 1, 'failover retry went to configured seed node 1')
 
     // Next push skips suspected follower 3 and routes straight to healthy follower 5!
+    await reaches(q, { queue: 'invoices' }, c.url(5))
     await q.queue('invoices').push([{ data: { n: 2 } }])
     assert.equal(c.whoTook().who, 5, 'failed over to healthy follower 5')
 
@@ -671,6 +700,7 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
     assert.equal(c.took(5).length, 1)
     assert.equal(c.took(1).length, 1)
 
+    await reaches(q, { queue: 'invoices' }, c.url(4))
     await q.queue('invoices').push([{ data: { n: 4 } }])
     assert.equal(c.whoTook().who, 4, 'all followers suspected -> falls back to leader 4')
 
@@ -678,23 +708,32 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
     c.answers(3, null)
     c.answers(5, null)
     await new Promise((r) => setTimeout(r, 240))
+    await reaches(q, { queue: 'invoices' }, c.url(3))
     c.clear()
     await q.queue('invoices').push([{ data: { n: 5 } }])
     assert.equal(c.whoTook().who, 3, 'recovered sticky follower 3 after suspect backoff')
   })
 
-  it('refreshes periodically and falls back to round-robin on older brokers without /api/v1/namespaces', async () => {
+  it('refreshes periodically and falls back to affinity on older brokers without /api/v1/namespaces', async () => {
     // Older broker (404 on /api/v1/namespaces)
     const oldCluster = await createFakeCluster(1, 2)
     const qOld = makeNamespaceQueen([oldCluster.url(1), oldCluster.url(2)], { refreshMillis: 60000 })
     await waitFor('attempted read', () => oldCluster.reads > 0)
     assert.equal(qOld.namespaceRouter.map, null)
     oldCluster.clear()
-    for (let i = 0; i < 4; i++) {
-      await qOld.queue('invoices').push([{ data: { n: i } }])
+    const lbOld = new LoadBalancer([oldCluster.url(1), oldCluster.url(2)], 'namespace', { affinityHashRing: 128 })
+    const lbAffinity = new LoadBalancer([oldCluster.url(1), oldCluster.url(2)], 'affinity', { affinityHashRing: 128 })
+    const used = new Set()
+    for (let i = 0; i < 50; i++) {
+      used.add(lbOld.getNextUrl(`q${i}:*:g`))
+      assert.equal(lbOld.getNextUrl(`q${i}:*:g`), lbAffinity.getNextUrl(`q${i}:*:g`))
     }
-    assert.equal(oldCluster.took(1).length, 2)
-    assert.equal(oldCluster.took(2).length, 2)
+    assert.equal(used.size, 2, 'the keys spread over both nodes')
+    // The client itself: every pop of one queue goes to the node its key names.
+    for (let i = 0; i < 6; i++) {
+      await qOld.queue('invoices').batch(1).wait(false).pop()
+    }
+    assert.deepEqual([oldCluster.took(1).length, oldCluster.took(2).length].sort(), [0, 6])
 
     // Periodic refresh picks up leader move without any request headers
     const c = await createFakeCluster(1, 2, 3, 4)
@@ -712,6 +751,7 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
       ]
     })
     await waitFor('v2 periodic refresh', () => q.namespaceRouter.map?.version === 'v2')
+    await reaches(q, { queue: 'invoices' }, c.url(3))
     c.clear()
     await q.queue('invoices').push([{ data: { n: 1 } }])
     assert.equal(c.whoTook().who, 3)
@@ -721,7 +761,8 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
     const c = await createFakeCluster(1, 2, 3, 4)
     c.billingMap('v1')
     const q = makeNamespaceQueen([c.url(1)], { leaderOnly: true, refreshMillis: 60000, suspectMillis: 10 })
-    await waitFor('map', () => q.namespaceRouter.map !== null)
+    const onNode4 = () => reaches(q, { queue: 'invoices' }, c.url(4))
+    await onNode4()
 
     // Node 4 returns 500
     c.answers(4, (_req, res) => {
@@ -737,6 +778,7 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
 
     // Non-idempotent lock release -> single attempt, NO failover
     await new Promise((r) => setTimeout(r, 20))
+    await onNode4()
     c.clear()
     await assert.rejects(() => q.locks.release('inv', { token: 1, namespace: 'billing' }))
     assert.equal(c.took(4).length, 1)
@@ -744,6 +786,7 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
 
     // Non-idempotent owner-less acquire -> single attempt, NO failover
     await new Promise((r) => setTimeout(r, 20))
+    await onNode4()
     c.clear()
     await assert.rejects(() => q.locks.acquire('inv', { ttl: '10s', namespace: 'billing' }))
     assert.equal(c.took(4).length, 1)
@@ -751,6 +794,7 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
 
     // Idempotent KV get -> fails over to node 1 and succeeds
     await new Promise((r) => setTimeout(r, 20))
+    await onNode4()
     c.clear()
     await q.kv.get('billing', 'k')
     assert.equal(c.took(4).length, 1)
@@ -758,6 +802,7 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
 
     // Idempotent owner-bearing acquire -> fails over to node 1 and succeeds
     await new Promise((r) => setTimeout(r, 20))
+    await onNode4()
     c.clear()
     await q.locks.acquire('inv', { ttl: '10s', owner: 'w1', namespace: 'billing' })
     assert.equal(c.took(4).length, 1)
@@ -804,5 +849,143 @@ describe('NamespaceRouter — failover, header observation, and wrong_group', ()
     assert.equal(hits[4].method, 'PUT')
     assert.equal(hits[4].path, '/api/v1/namespaces/billing/aliases')
     assert.deepEqual(hits[4].body, { kv: ['sessions'], locks: ['invoice-job'] })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 4. The default: nodes this client cannot reach, clusters without sub-clusters
+// ---------------------------------------------------------------------------
+
+/** A listener that accepts connections and never answers: a request to it waits for its timeout. */
+async function silentAddress() {
+  const sockets = new Set()
+  const server = createTcpServer((s) => { sockets.add(s); s.on('error', () => {}); s.on('close', () => sockets.delete(s)) })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  cleanups.push(() => new Promise((resolve) => {
+    for (const s of sockets) s.destroy()
+    server.close(resolve)
+  }))
+  return { address: `127.0.0.1:${server.address().port}`, get connections() { return sockets.size } }
+}
+
+/** One node, whose map puts every queue in a group of other addresses. */
+function mapNaming(version, ...addresses) {
+  return JSON.stringify({
+    version,
+    namespaces: [],
+    queues: [],
+    groups: { default: 0, tenantGroups: 1 },
+    routes: [{ group: 0, leader: 1, nodes: addresses.map((address, i) => ({ id: i + 1, address, voter: true })) }]
+  })
+}
+
+describe('NamespaceRouter — as the default strategy', () => {
+  it('never lets a request wait for an address of the map that does not answer', async () => {
+    const c = await createFakeCluster(1)
+    const silent = [await silentAddress(), await silentAddress(), await silentAddress()]
+    c.routes = mapNaming('v1', ...silent.map((s) => s.address))
+    const q = makeNamespaceQueen([c.url(1)], { suspectMillis: 20 })
+    await waitFor('map', () => q.namespaceRouter.map !== null)
+
+    for (let i = 0; i < 20; i++) {
+      const t = performance.now()
+      await q.queue('invoices').push([{ data: { i } }])
+      const took = performance.now() - t
+      assert.ok(took < 1000, `push ${i} took ${took.toFixed(0)} ms`)
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    assert.equal(c.took(1).length, 20, 'the configured node took them all')
+    assert.ok(silent.some((s) => s.connections > 0), 'the addresses were tried, in the background')
+  })
+
+  it('does not use an address where another cluster answers', async () => {
+    const mine = await createFakeCluster(1)
+    const other = await createFakeCluster(9)
+    mine.routes = mapNaming('mine', other.addr(9))
+    other.routes = mapNaming('other', other.addr(9))
+    const q = makeNamespaceQueen([mine.url(1)], { suspectMillis: 10 })
+    await waitFor('map', () => q.namespaceRouter.map !== null)
+    for (let i = 0; i < 10; i++) {
+      await q.queue('invoices').push([{ data: { i } }])
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    assert.ok(other.reads > 0, 'it was asked for its map')
+    assert.equal(other.took(9).length, 0, 'and got no request')
+    assert.equal(mine.took(1).length, 10)
+  })
+
+  it('asks a node that failed again before it sends it a request', async () => {
+    const c = await createFakeCluster(1, 2)
+    c.routes = mapNaming('v1', c.addr(2))
+    const q = makeNamespaceQueen([c.url(1)], { suspectMillis: 10, minRefreshGapMillis: 60000 })
+    await reaches(q, { queue: 'invoices' }, c.url(2))
+
+    c.answers(2, (req) => req.socket.destroy())
+    c.clear()
+    await q.queue('invoices').push([{ data: { n: 1 } }])
+    assert.equal(c.took(2).length, 1, 'the request it failed on')
+    // From here it answers nothing, the map neither.
+    let asked = 0
+    const listeners = c.nodes.get(2).server.listeners('request')
+    c.nodes.get(2).server.removeAllListeners('request')
+    c.nodes.get(2).server.on('request', (req) => { asked++; req.socket.destroy() })
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 15))
+      await q.queue('invoices').push([{ data: { n: i } }])
+    }
+    assert.ok(asked > 0 && asked < 10, `asked ${asked} times, less and less often`)
+    assert.equal(c.took(1).length, 11, 'and every request went to the configured node')
+
+    c.nodes.get(2).server.removeAllListeners('request')
+    for (const l of listeners) c.nodes.get(2).server.on('request', l)
+    c.answers(2, null)
+    await reaches(q, { queue: 'invoices' }, c.url(2))
+  })
+
+  it('is the default, and sends nothing of its own until an answer names a sub-cluster', async () => {
+    const c = await createFakeCluster(1, 2)
+    c.routes = mapNaming('v1', c.addr(2))
+    const q = new Queen({ url: c.url(1), handleSignals: false })
+    cleanups.push(() => q.close())
+    for (let i = 0; i < 3; i++) await q.queue('invoices').push([{ data: { i } }])
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(c.reads, 0, 'no read of the map')
+    assert.equal(c.took(1).length, 3)
+
+    c.answersHeaders(1, { [SUB_CLUSTER_HEADER]: '0', [SUB_CLUSTER_LEADER_HEADER]: '1' }, 200, [{ status: 'queued' }])
+    await q.queue('invoices').push([{ data: { n: 4 } }])
+    await reaches(q, { queue: 'invoices' }, c.url(2))
+    c.clear()
+    await q.queue('invoices').push([{ data: { n: 5 } }])
+    assert.equal(c.whoTook().who, 2)
+  })
+
+  it('gives a single configured node the attempts and waits it always had', async () => {
+    const c = await createFakeCluster(1)
+    for (const strategy of [undefined, 'namespace', 'affinity']) {
+      const q = new Queen({ url: c.url(1), handleSignals: false, retryDelayMillis: 5, ...(strategy ? { loadBalancingStrategy: strategy } : {}) })
+      cleanups.push(() => q.close())
+      let n = 0
+      c.answers(1, (_req, res) => {
+        n++
+        res.writeHead(n < 3 ? 503 : 200, { 'Content-Type': 'application/json' })
+        res.end(n < 3 ? '{"error":"no leader"}' : '[{"status":"queued"}]')
+      })
+      await q.queue('invoices').push([{ data: { n: 1 } }])
+      assert.equal(n, 3, `${strategy ?? 'default'}: third attempt`)
+    }
+
+    // The same when that node is the one the map routes to.
+    c.routes = mapNaming('v1', c.addr(1))
+    const q = makeNamespaceQueen([c.url(1)], {}, { retryAttempts: 3, retryDelayMillis: 5 })
+    await reaches(q, { queue: 'invoices' }, c.url(1))
+    let n = 0
+    c.answers(1, (_req, res) => {
+      n++
+      res.writeHead(n < 3 ? 503 : 200, { 'Content-Type': 'application/json' })
+      res.end(n < 3 ? '{"error":"no leader"}' : '[{"status":"queued"}]')
+    })
+    await q.queue('invoices').push([{ data: { n: 1 } }])
+    assert.equal(n, 3, 'routed: third attempt')
   })
 })

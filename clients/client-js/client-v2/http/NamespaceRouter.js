@@ -4,10 +4,19 @@
  * A cluster with several sub-clusters / raft groups keeps each namespace in one
  * group. Any node takes any request and forwards it to the owning group, so a
  * stale map only ever costs a hop and never breaks correctness. A client that
- * runs `loadBalancingStrategy: 'namespace'` reads the routing map
+ * runs `loadBalancingStrategy: 'namespace'` (the default) reads the routing map
  * (`GET /api/v1/namespaces`) and sends each request directly to a member of its
  * namespace's group — by default a sticky follower, to keep leader CPU free for
  * raft log replication and commits.
+ *
+ * Two rules make it safe as the default:
+ *  - The router sleeps until an answer names the sub-cluster that served it. A
+ *    cluster without sub-clusters, or a proxy, never does: the client then
+ *    sends no request of its own.
+ *  - The map names each node by the address the cluster uses inside, which a
+ *    client outside its network may not reach. No request ever waits for such
+ *    an address: it is asked in the background, and used once it has answered.
+ *    Until then requests go to the configured URLs.
  *
  * Routing rules mirror the broker (`server/src/namespaces.rs`):
  *  - Lease ID first (`g<g>.<lease>`, 1 <= g < 4096; untagged → default group),
@@ -43,6 +52,11 @@ export const PID_GROUP_SHIFT = 40n
 export const MAX_GROUPS = 4096
 
 const MAX_GROUPS_BIGINT = BigInt(MAX_GROUPS)
+
+/** A map read that failed is tried again this soon. */
+const READ_AGAIN_MILLIS = 5000
+/** An address that never answers is asked again at least this often. */
+const MAX_ASK_AGAIN_MILLIS = 60000
 const DEFAULT_KV_NAMESPACES = new Set([
   'queen-catalog',
   'queen-locks',
@@ -272,6 +286,7 @@ function getHeader(headers, name) {
  */
 export class NamespaceRouter {
   #fetch
+  #probe
   #refreshMillis
   #minRefreshGapMillis
   #suspectMillis
@@ -281,10 +296,15 @@ export class NamespaceRouter {
   #seed
   #knownUrlsOnly
   #seeds = new Map()
+  #seedUrls = new Set()
   #scheme = 'http'
 
   #state = null
+  // url → { until, misses }: not used before `until`
   #suspects = new Map()
+  // The nodes the map named that have answered this client, and those being asked
+  #reached = new Set()
+  #asking = new Set()
   #rr = 0
   #reads = 0
 
@@ -292,6 +312,7 @@ export class NamespaceRouter {
   #closed = false
   #inFlight = null
   #lastReadAt = 0
+  #readFailed = false
   #periodicTimer = null
   #kickTimer = null
   #kickQueued = false
@@ -300,7 +321,8 @@ export class NamespaceRouter {
   constructor(options = {}) {
     const o = options || {}
     this.#fetch = typeof o.fetch === 'function' ? o.fetch : null
-    this.#refreshMillis = o.refreshMillis > 0 ? o.refreshMillis : 5000
+    this.#probe = typeof o.probe === 'function' ? o.probe : null
+    this.#refreshMillis = o.refreshMillis > 0 ? o.refreshMillis : 60000
     this.#minRefreshGapMillis = o.minRefreshGapMillis > 0 ? o.minRefreshGapMillis : 500
     this.#suspectMillis = o.suspectMillis > 0 ? o.suspectMillis : 5000
     // Default when omitted: sticky followers (members: true, followers: true, sticky: true).
@@ -330,6 +352,7 @@ export class NamespaceRouter {
       }
       if (!this.#seeds.has(parsed.host)) {
         this.#seeds.set(parsed.host, trimmed)
+        this.#seedUrls.add(trimmed)
       }
     }
   }
@@ -349,8 +372,15 @@ export class NamespaceRouter {
     if (this.#started || this.#closed) return
     this.#started = true
     this.#runRead()
-    this.#periodicTimer = setInterval(() => this.#runRead(), this.#refreshMillis)
-    this.#periodicTimer.unref?.()
+  }
+
+  /**
+   * Look at the headers of any answer: the first one that names a sub-cluster
+   * starts the router.
+   */
+  wake(headers) {
+    if (this.#started || this.#closed) return
+    if (getHeader(headers, SUB_CLUSTER_HEADER) || getHeader(headers, GROUP_HEADER)) this.start()
   }
 
   /** Stop background refreshes and abort any in-flight refresh. */
@@ -359,7 +389,7 @@ export class NamespaceRouter {
     this.#closed = true
     this.#kickQueued = false
     if (this.#periodicTimer) {
-      clearInterval(this.#periodicTimer)
+      clearTimeout(this.#periodicTimer)
       this.#periodicTimer = null
     }
     if (this.#kickTimer) {
@@ -379,6 +409,10 @@ export class NamespaceRouter {
     const nextState = this.#derive(map)
     const prevVersion = this.#state?.map.version ?? null
     this.#state = nextState
+    // A node that left the cluster: another one may get its address.
+    const named = new Set([...nextState.members.values()].flat())
+    for (const url of this.#reached) if (!named.has(url)) this.#reached.delete(url)
+    for (const url of this.#suspects.keys()) if (!named.has(url)) this.#suspects.delete(url)
     this.#reads++
     this.#lastReadAt = Date.now()
     if (prevVersion !== map.version) {
@@ -389,32 +423,23 @@ export class NamespaceRouter {
 
   /**
    * Pick `{ url, group }` for `hint`, or `null` when the router cannot place it
-   * (no map yet, no leader/member known, or every candidate is currently suspected).
+   * (no map yet, no leader/member known, or no candidate this client can use now).
    */
   route(hint) {
     const st = this.#state
     if (!st) return null
     const group = st.map.groupOf(hint)
 
+    const pools = []
     if (this.#members) {
-      if (this.#followers) {
-        const fs = st.followers.get(group)
-        if (fs && fs.length > 0) {
-          const picked = this.#pickHealthy(fs)
-          if (picked) return { url: picked, group }
-        }
-      }
-      const ms = st.members.get(group)
-      if (!ms || ms.length === 0) return null
-      const picked = this.#pickHealthy(ms)
-      return picked ? { url: picked, group } : null
+      if (this.#followers) pools.push(st.followers.get(group) || [])
+      pools.push(st.members.get(group) || [])
+    } else {
+      const leader = st.nodeUrl.get(group)?.get(st.leader.get(group))
+      pools.push(leader ? [leader] : [])
     }
-
-    const id = st.leader.get(group)
-    if (id === undefined) return null
-    const base = st.nodeUrl.get(group)?.get(id)
-    if (!base || this.#isSuspected(base)) return null
-    return { url: base, group }
+    const url = this.#pick(pools)
+    return url ? { url, group } : null
   }
 
   /**
@@ -456,10 +481,14 @@ export class NamespaceRouter {
     this.#refreshSoon()
   }
 
-  /** Mark `base` suspected for `suspectMillis` and schedule a map refresh. */
+  /**
+   * Mark `base` suspected for `suspectMillis` and schedule a map refresh. A node
+   * the map named has to answer in the background before it is used again.
+   */
   failed(base) {
     if (base) {
-      this.#suspects.set(base, Date.now() + this.#suspectMillis)
+      this.#suspects.set(base, { until: Date.now() + this.#suspectMillis, misses: 0 })
+      this.#reached.delete(base)
     }
     this.#refreshSoon()
   }
@@ -469,24 +498,60 @@ export class NamespaceRouter {
     this.#refreshSoon()
   }
 
-  #pickHealthy(list) {
+  /**
+   * The first node of `pools`, in their order, that this client can use now.
+   * One it would have preferred but has never reached is asked meanwhile.
+   */
+  #pick(pools) {
     const start = this.#sticky ? this.#seed : this.#rr++
-    const len = list.length
-    for (let off = 0; off < len; off++) {
-      const candidate = list[(start + off) % len]
-      if (candidate && !this.#isSuspected(candidate)) {
-        return candidate
+    let picked = null
+    let unreached = null
+    for (const pool of pools) {
+      for (let off = 0; off < pool.length && !picked; off++) {
+        const candidate = pool[(start + off) % pool.length]
+        if (this.#isSuspected(candidate)) continue
+        if (this.#isReached(candidate)) picked = candidate
+        else unreached ??= candidate
       }
     }
-    return null
+    if (unreached) this.#ask(unreached)
+    return picked
   }
 
   #isSuspected(base) {
-    const until = this.#suspects.get(base)
-    if (until === undefined) return false
-    if (Date.now() < until) return true
-    this.#suspects.delete(base)
-    return false
+    const suspect = this.#suspects.get(base)
+    return suspect !== undefined && Date.now() < suspect.until
+  }
+
+  /** A configured URL is the user's word; an address of the map has to answer first. */
+  #isReached(base) {
+    return !this.#probe || this.#seedUrls.has(base) || this.#reached.has(base)
+  }
+
+  /**
+   * Read the map from `url` itself, in the background. It is one of this
+   * cluster's nodes when its map is the same as ours: at a private address
+   * something else can answer, another cluster too.
+   */
+  #ask(url) {
+    if (this.#closed || this.#asking.has(url)) return
+    this.#asking.add(url)
+    this.#probe(url, this.#abort.signal)
+      .then(async (raw) => {
+        const { version } = parseRouteMap(raw)
+        // Ours may only be older.
+        if (version !== this.#state.map.version) await this.refresh()
+        if (version !== this.#state.map.version) throw new Error('it has another routing map')
+        this.#suspects.delete(url)
+        this.#reached.add(url)
+      })
+      .catch((err) => {
+        const misses = (this.#suspects.get(url)?.misses ?? 0) + 1
+        const wait = Math.min(this.#suspectMillis * 2 ** (misses - 1), MAX_ASK_AGAIN_MILLIS)
+        this.#suspects.set(url, { until: Date.now() + wait, misses })
+        if (!this.#closed) logger.log('NamespaceRouter.unreachable', { url, error: err?.message, askAgainMillis: wait })
+      })
+      .finally(() => this.#asking.delete(url))
   }
 
   #derive(map) {
@@ -561,8 +626,12 @@ export class NamespaceRouter {
 
   #runRead() {
     if (this.#closed || this.#inFlight) return
+    clearTimeout(this.#periodicTimer)
     this.#inFlight = this.refresh()
+      .then(() => { this.#readFailed = false })
       .catch((err) => {
+        // Refused (a 4xx): no sooner than usual. Anything else may pass.
+        this.#readFailed = !(err?.status >= 400 && err.status < 500)
         if (!this.#closed) {
           logger.log('NamespaceRouter.refresh', { error: err?.message })
         }
@@ -570,7 +639,11 @@ export class NamespaceRouter {
       .finally(() => {
         this.#inFlight = null
         this.#lastReadAt = Date.now()
-        if (this.#kickQueued && !this.#closed) {
+        if (this.#closed) return
+        const next = this.#readFailed ? Math.min(this.#refreshMillis, READ_AGAIN_MILLIS) : this.#refreshMillis
+        this.#periodicTimer = setTimeout(() => this.#runRead(), next)
+        this.#periodicTimer.unref?.()
+        if (this.#kickQueued) {
           this.#kickQueued = false
           this.#refreshSoon()
         }
