@@ -2,7 +2,7 @@
 export default {
   id: "retention-watermarks",
   height: 260,
-  alt: "Retention is decided once, on the leader. A scanner walks every partition, 50,000 a second, and proposes what can go. The planner checks each proposal and logs watermarks for the partition: below one the messages are gone, below another their dedup records are gone. Every node applies the watermarks. Moving a watermark frees no disk by itself: each node then frees its own files, one whole file at a time.",
+  alt: "Retention is decided once, on the leader. A scanner walks the partitions where something can expire, 50,000 a second, and proposes what can go. The planner checks each proposal and logs watermarks for the partition: below one the messages are gone, below another their dedup records are gone. Every node applies the watermarks. Moving a watermark frees no disk by itself: each node then frees its own files, one whole file at a time.",
   draw(c) {
     c.box(20, 30, 200, 70, "scanner", { sub: "50,000 partitions/s", tone: "plain" });
     c.arrow([[224, 65], [300, 65]], { tone: "ink", label: "proposals" });

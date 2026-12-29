@@ -2,7 +2,7 @@
 export default {
   id: "write-path",
   height: 300,
-  alt: "The four steps of a write. Admission, on every node: a memory budget of 128 MiB; a push takes its share before its body is read, waits when the budget is full and gets 429 after about 15 seconds. Batch, on the leader: up to 4,096 commands or 4 MiB per entry, up to 8 entries in flight. Plan: eight lanes plan in parallel and decide ids, offsets and times once. Raft: the entry is committed when a majority has it on disk. Apply, on every node: in order, on four threads, with no clock and no random number, so every node ends with the same bytes.",
+  alt: "The four steps of a write. Admission, on every node: a memory budget of 128 MiB; a push takes its share before its body is read, waits when the budget is full and gets 429 after about 15 seconds. Batch, on the leader: up to 4,096 commands or 4 MiB per entry, up to 8 entries in flight. Plan: eight lanes plan in parallel and decide ids, offsets and times once. Raft: the entry is committed when a majority has it on disk. Apply, on every node: in order, on four threads, with no clock and no random number, so every node ends with the same bytes. A push or an ack is confirmed when its entry is committed.",
   draw(c) {
     const steps = [
       ["Admission", "every node", ["128 MiB budget", "waits, 429 after ~15 s", "pops and acks skip it"], "plain"],
@@ -19,6 +19,6 @@ export default {
       lines.forEach((l, j) => c.text(x + 88, 134 + j * 30, l, { size: 13.5, anchor: "middle" }));
       if (i < steps.length - 1) c.arrow([[x + 179, 145], [x + 193, 145]], { tone: "ink", width: 2 });
     });
-    c.text(500, 282, "A write is answered after Apply on the node that took it.", { size: 14, anchor: "middle", tone: "muted", italic: true });
+    c.text(500, 282, "A push or an ack is confirmed when its entry is committed: a majority has it on disk.", { size: 14, anchor: "middle", tone: "muted", italic: true });
   },
 };
