@@ -578,6 +578,126 @@ fn a_hand_over_body_carries_pre_filled_places_and_when_groups_were_seen() {
     assert_eq!(old.seen_ms, None);
 }
 
+/// The nodes of the sub-cluster that has `billing-eph`, as a node of another one
+/// knows them.
+struct RelayStub {
+    inner: crate::rsm::facade::NotReady,
+    targets: Vec<String>,
+}
+#[async_trait::async_trait]
+impl crate::rsm::facade::Rsm for RelayStub {
+    async fn push(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::PushReq,
+    ) -> Result<crate::rsm::facade::PushOut, crate::rsm::facade::RsmError> {
+        self.inner.push(ctx, req).await
+    }
+    async fn pop_wildcard(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::PopReq,
+    ) -> Result<crate::rsm::facade::PopOut, crate::rsm::facade::RsmError> {
+        self.inner.pop_wildcard(ctx, req).await
+    }
+    async fn pop_pinned(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::PopPinnedReq,
+    ) -> Result<crate::rsm::facade::PopOut, crate::rsm::facade::RsmError> {
+        self.inner.pop_pinned(ctx, req).await
+    }
+    async fn pop_discover(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::PopDiscoverReq,
+    ) -> Result<crate::rsm::facade::PopOut, crate::rsm::facade::RsmError> {
+        self.inner.pop_discover(ctx, req).await
+    }
+    async fn ack(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::AckReq,
+    ) -> Result<crate::rsm::facade::AckOut, crate::rsm::facade::RsmError> {
+        self.inner.ack(ctx, req).await
+    }
+    async fn renew(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::RenewReq,
+    ) -> Result<crate::rsm::facade::RenewOut, crate::rsm::facade::RsmError> {
+        self.inner.renew(ctx, req).await
+    }
+    async fn transaction(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::TxnReq,
+    ) -> Result<crate::rsm::facade::TxnOut, crate::rsm::facade::RsmError> {
+        self.inner.transaction(ctx, req).await
+    }
+    async fn dlq_head(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::DlqHeadReq,
+    ) -> Result<crate::rsm::facade::DlqHeadOut, crate::rsm::facade::RsmError> {
+        self.inner.dlq_head(ctx, req).await
+    }
+    async fn has_pending(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::PendingReq,
+    ) -> Result<bool, crate::rsm::facade::RsmError> {
+        self.inner.has_pending(ctx, req).await
+    }
+    async fn depth(
+        &self,
+        ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::DepthReq,
+    ) -> Result<crate::rsm::facade::DepthOut, crate::rsm::facade::RsmError> {
+        self.inner.depth(ctx, req).await
+    }
+    fn health(&self) -> crate::rsm::facade::RaftHealth {
+        self.inner.health()
+    }
+    async fn ephemeral_sub_cluster_addrs(
+        &self,
+        _tenant: &str,
+        queue: &str,
+        namespace: Option<&str>,
+    ) -> Option<Vec<String>> {
+        if queue == "billing-eph" || namespace == Some("billing") {
+            Some(self.targets.clone())
+        } else {
+            None
+        }
+    }
+    async fn api(
+        &self,
+        _ctx: crate::rsm::facade::ReqCtx,
+        req: crate::rsm::facade::ApiReq,
+    ) -> Result<crate::rsm::facade::ApiOut, crate::rsm::facade::RsmError> {
+        if req.method == "DELETE" && req.path.starts_with("/api/v1/ephemeral/queue/") {
+            return Ok(crate::rsm::facade::ApiOut::json(
+                200,
+                r#"{"queue":"billing-eph","deleted":true,"declared":true}"#,
+            ));
+        }
+        Err(crate::rsm::facade::RsmError::Unsupported)
+    }
+}
+
+/// A node of a sub-cluster that relays `billing-eph` to `targets`, in their order.
+fn relays_to(targets: Vec<String>) -> Arc<AppState> {
+    let mut cfg = crate::config::load();
+    cfg.ephemeral_require_grant = false;
+    cfg.tenancy_header = false;
+    let stub: Arc<dyn crate::rsm::facade::Rsm> = Arc::new(RelayStub {
+        inner: crate::rsm::facade::NotReady::new(),
+        targets,
+    });
+    crate::handlers::raft::build_raft_state_with(&cfg, Some(stub)).expect("state")
+}
+
 /// Cross-sub-cluster ephemeral HTTP relay over real JWT-authenticated axum
 /// routers: broker A (sub-cluster 0) relays `push`, `pop`, `ack`, `depth`,
 /// `reset`, `queues?namespace=...`, and `delete` to broker B (sub-cluster 1)
@@ -588,120 +708,7 @@ async fn sub_cluster_relay_routes_push_pop_ack_depth_reset_and_delete() {
     let sc1 = node();
     let sc1_addr = serve(&sc1).await;
 
-    struct RelayStub {
-        inner: crate::rsm::facade::NotReady,
-        target: String,
-    }
-    #[async_trait::async_trait]
-    impl crate::rsm::facade::Rsm for RelayStub {
-        async fn push(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::PushReq,
-        ) -> Result<crate::rsm::facade::PushOut, crate::rsm::facade::RsmError> {
-            self.inner.push(ctx, req).await
-        }
-        async fn pop_wildcard(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::PopReq,
-        ) -> Result<crate::rsm::facade::PopOut, crate::rsm::facade::RsmError> {
-            self.inner.pop_wildcard(ctx, req).await
-        }
-        async fn pop_pinned(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::PopPinnedReq,
-        ) -> Result<crate::rsm::facade::PopOut, crate::rsm::facade::RsmError> {
-            self.inner.pop_pinned(ctx, req).await
-        }
-        async fn pop_discover(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::PopDiscoverReq,
-        ) -> Result<crate::rsm::facade::PopOut, crate::rsm::facade::RsmError> {
-            self.inner.pop_discover(ctx, req).await
-        }
-        async fn ack(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::AckReq,
-        ) -> Result<crate::rsm::facade::AckOut, crate::rsm::facade::RsmError> {
-            self.inner.ack(ctx, req).await
-        }
-        async fn renew(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::RenewReq,
-        ) -> Result<crate::rsm::facade::RenewOut, crate::rsm::facade::RsmError> {
-            self.inner.renew(ctx, req).await
-        }
-        async fn transaction(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::TxnReq,
-        ) -> Result<crate::rsm::facade::TxnOut, crate::rsm::facade::RsmError> {
-            self.inner.transaction(ctx, req).await
-        }
-        async fn dlq_head(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::DlqHeadReq,
-        ) -> Result<crate::rsm::facade::DlqHeadOut, crate::rsm::facade::RsmError> {
-            self.inner.dlq_head(ctx, req).await
-        }
-        async fn has_pending(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::PendingReq,
-        ) -> Result<bool, crate::rsm::facade::RsmError> {
-            self.inner.has_pending(ctx, req).await
-        }
-        async fn depth(
-            &self,
-            ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::DepthReq,
-        ) -> Result<crate::rsm::facade::DepthOut, crate::rsm::facade::RsmError> {
-            self.inner.depth(ctx, req).await
-        }
-        fn health(&self) -> crate::rsm::facade::RaftHealth {
-            self.inner.health()
-        }
-        async fn ephemeral_sub_cluster_addrs(
-            &self,
-            _tenant: &str,
-            queue: &str,
-            namespace: Option<&str>,
-        ) -> Option<Vec<String>> {
-            if queue == "billing-eph" || namespace == Some("billing") {
-                Some(vec![self.target.clone()])
-            } else {
-                None
-            }
-        }
-        async fn api(
-            &self,
-            _ctx: crate::rsm::facade::ReqCtx,
-            req: crate::rsm::facade::ApiReq,
-        ) -> Result<crate::rsm::facade::ApiOut, crate::rsm::facade::RsmError> {
-            if req.method == "DELETE" && req.path.starts_with("/api/v1/ephemeral/queue/") {
-                return Ok(crate::rsm::facade::ApiOut::json(
-                    200,
-                    r#"{"queue":"billing-eph","deleted":true,"declared":true}"#,
-                ));
-            }
-            Err(crate::rsm::facade::RsmError::Unsupported)
-        }
-    }
-
-    let mut cfg = crate::config::load();
-    cfg.ephemeral_require_grant = false;
-    cfg.tenancy_header = false;
-    let stub: Arc<dyn crate::rsm::facade::Rsm> = Arc::new(RelayStub {
-        inner: crate::rsm::facade::NotReady::new(),
-        target: sc1_addr.clone(),
-    });
-    let sc0 = crate::handlers::raft::build_raft_state_with(&cfg, Some(stub)).expect("sc0");
+    let sc0 = relays_to(vec![sc1_addr]);
     let sc0_addr = serve(&sc0).await;
 
     // Mint a valid HS256 JWT for the client (proving `Authorization` survives
@@ -868,4 +875,83 @@ async fn sub_cluster_relay_routes_push_pop_ack_depth_reset_and_delete() {
             .is_none(),
         "sc1 ring must be dropped after cross-sub-cluster delete"
     );
+}
+
+/// A push to another sub-cluster is stored once. A node of it that took the
+/// push, passed it on to the partition's owner and died has not answered: the
+/// push is not sent to the next node, which would store it again (Jepsen
+/// mv-eph-kill, 2026-12-29: one push answered 201, its message twice). A node
+/// that is not there took nothing, so the next one gets the push; and a pop goes
+/// on to the next node in both cases.
+#[tokio::test]
+async fn a_push_that_a_dying_node_may_have_passed_on_is_not_sent_again() {
+    use tokio::io::AsyncReadExt;
+    let _tok = crate::peerclient::test_token();
+    let owner = node();
+    let owner_addr = serve(&owner).await;
+    let dying = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let dying_addr = format!("http://{}", dying.local_addr().expect("addr"));
+    let passes_on = owner.clone();
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = dying.accept().await {
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            let push = loop {
+                let n = conn.read(&mut buf).await.unwrap_or(0);
+                seen.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&seen);
+                if text.starts_with("POST") && text.contains("]}") {
+                    break true;
+                }
+                if n == 0 || (text.starts_with("GET") && text.contains("\r\n\r\n")) {
+                    break false;
+                }
+            };
+            if push {
+                let now = crate::util::now_epoch_ms();
+                let one = msgs(1, "passed-on");
+                let to = &passes_on.ephemeral;
+                to.push(DEFAULT_TENANT, "billing-eph", "e0", one, now)
+                    .expect("push");
+            }
+            // It dies: the connection ends without an answer.
+        }
+    });
+    let stored = || {
+        let held = &owner.ephemeral;
+        held.depth(DEFAULT_TENANT, "billing-eph").map_or(0, |d| d.0)
+    };
+    let client = crate::peerclient::PeerClient::new();
+    let auth = [header("authorization", &format!("Bearer {}", client_jwt()))];
+    let ask = |method: Method, url: String, body: &'static str| {
+        let (client, auth) = (&client, &auth);
+        async move {
+            let within = Duration::from_secs(10);
+            let r = client
+                .call(method, &url, auth, Bytes::from(body), within)
+                .await;
+            let r = r.expect("an answer");
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        }
+    };
+    let push = r#"{"queue":"billing-eph","namespace":"billing","partition":"e0","messages":[{"payload":{"v":1}}]}"#;
+
+    let sc0 = serve(&relays_to(vec![dying_addr.clone(), owner_addr.clone()])).await;
+    let (status, body) = ask(Method::POST, format!("{sc0}/api/v1/ephemeral/push"), push).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("ephemeral_forward_failed"), "{body}");
+    assert_eq!(stored(), 1, "the push the dying node passed on, once");
+
+    let gone = format!("http://127.0.0.1:{}", free_port());
+    let over = serve(&relays_to(vec![gone, owner_addr.clone()])).await;
+    let (status, body) = ask(Method::POST, format!("{over}/api/v1/ephemeral/push"), push).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(stored(), 2);
+
+    let pop = "/api/v1/ephemeral/pop?queue=billing-eph&partition=e0&batch=10";
+    let (status, body) = ask(Method::GET, format!("{sc0}{pop}"), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.matches("\"id\"").count(), 2, "{body}");
 }

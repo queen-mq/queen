@@ -752,7 +752,7 @@ impl Broker for RouterDispatch {
                             String::from_utf8_lossy(&resp.body)
                         );
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => last_err = e.into(),
                 }
             }
             Err(last_err)

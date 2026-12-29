@@ -200,6 +200,44 @@ pub struct PeerResponse {
     pub retry_after: Option<HeaderValue>,
 }
 
+/// Why a call to a peer has no answer. It reads as its message: the log line's,
+/// and the 503's.
+#[derive(Debug)]
+pub struct CallError {
+    message: String,
+    /// The peer has not seen the request: no connection was made. Otherwise it
+    /// may have done all of it, and only its answer is missing.
+    pub unsent: bool,
+}
+
+impl CallError {
+    fn unsent(message: impl Into<String>) -> CallError {
+        CallError {
+            message: message.into(),
+            unsent: true,
+        }
+    }
+
+    fn unanswered(message: impl Into<String>) -> CallError {
+        CallError {
+            message: message.into(),
+            unsent: false,
+        }
+    }
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<CallError> for String {
+    fn from(e: CallError) -> String {
+        e.message
+    }
+}
+
 pub struct PeerClient {
     inner: hyper_util::client::legacy::Client<
         hyper_util::client::legacy::connect::HttpConnector,
@@ -218,10 +256,9 @@ impl PeerClient {
         PeerClient { inner }
     }
 
-    /// One relayed request. `Err` is a human string for the log line and the
-    /// 503's message — never a status, because a transport failure has no status
-    /// and inventing one here would let the caller confuse "the peer refused"
-    /// with "the peer could not be reached".
+    /// One relayed request. `Err` has a message and never a status, because a
+    /// transport failure has no status and inventing one here would let the
+    /// caller confuse "the peer refused" with "the peer could not be reached".
     ///
     /// `deadline` bounds the whole call INCLUDING the body read. It is the
     /// caller's timeout plus slack (§3.6): a forwarded `wait=true` pop is held
@@ -235,12 +272,12 @@ impl PeerClient {
         headers: &[(HeaderName, HeaderValue)],
         body: Bytes,
         deadline: Duration,
-    ) -> Result<PeerResponse, String> {
+    ) -> Result<PeerResponse, CallError> {
         let mut req = Request::builder().method(method).uri(url);
         {
             let h = req
                 .headers_mut()
-                .ok_or_else(|| "bad peer url".to_string())?;
+                .ok_or_else(|| CallError::unsent("bad peer url"))?;
             let mut base = HeaderMap::new();
             base.insert(
                 axum::http::header::CONTENT_TYPE,
@@ -251,12 +288,19 @@ impl PeerClient {
             }
             *h = base;
         }
-        let req = req.body(Body::from(body)).map_err(|e| e.to_string())?;
+        let req = req
+            .body(Body::from(body))
+            .map_err(|e| CallError::unsent(e.to_string()))?;
 
         let resp = tokio::time::timeout(deadline, self.inner.request(req))
             .await
-            .map_err(|_| "peer did not answer within the forwarding deadline".to_string())?
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| {
+                CallError::unanswered("peer did not answer within the forwarding deadline")
+            })?
+            .map_err(|e| CallError {
+                unsent: e.is_connect(),
+                message: e.to_string(),
+            })?;
         let status = resp.status();
         let retry_after = resp.headers().get(axum::http::header::RETRY_AFTER).cloned();
         // The cap is enforced WHILE reading, not after collecting: checked
@@ -269,19 +313,19 @@ impl PeerClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
         if declared.is_some_and(|n| n > MAX_RESPONSE_BYTES as u64) {
-            return Err("peer response exceeds the relay cap".to_string());
+            return Err(CallError::unanswered("peer response exceeds the relay cap"));
         }
         let limited = http_body_util::Limited::new(resp.into_body(), MAX_RESPONSE_BYTES);
         let collected = tokio::time::timeout(deadline, limited.collect())
             .await
-            .map_err(|_| "peer response body stalled".to_string())?
+            .map_err(|_| CallError::unanswered("peer response body stalled"))?
             .map_err(|e| {
                 if e.downcast_ref::<http_body_util::LengthLimitError>()
                     .is_some()
                 {
-                    "peer response exceeds the relay cap".to_string()
+                    CallError::unanswered("peer response exceeds the relay cap")
                 } else {
-                    e.to_string()
+                    CallError::unanswered(e.to_string())
                 }
             })?;
         let bytes = collected.to_bytes();

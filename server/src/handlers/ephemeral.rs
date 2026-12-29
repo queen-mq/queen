@@ -218,6 +218,8 @@ fn with_retry_after(mut resp: Response, secs: u32) -> Response {
 /// honest answer for that is a 503 the client can retry, not a truncated wait.
 const FORWARD_DEADLINE_MS: u64 = 30_000;
 
+const PUSH_PATH: &str = "/api/v1/ephemeral/push";
+
 /// Slack over a forwarded WAITING pop's own timeout (§3.6/§10 Q5).
 ///
 /// The owner holds the pop open for the client's FULL timeout — that is the
@@ -356,6 +358,14 @@ async fn relay_sub_cluster(
 
 /// [`relay_sub_cluster`]'s answer as the peer gave it, so the caller can
 /// read a refusal before passing it on.
+///
+/// A push goes to the next address only when the one before was not reached.
+/// A node that took it and did not answer may have passed it on to the
+/// partition's owner before it died, and the next node would add it once more:
+/// one push answered 201, and its message twice in the ring (Jepsen
+/// mv-eph-kill, 2026-12-29). The client gets a 503 instead, as from a relay
+/// inside the sub-cluster ([`forward_to_owner`]). Every other request can be
+/// done twice, and goes on to the next node.
 #[allow(clippy::too_many_arguments)]
 async fn relay_sub_cluster_raw(
     st: &AppState,
@@ -386,7 +396,13 @@ async fn relay_sub_cluster_raw(
             .await
         {
             Ok(r) => return Ok(r),
-            Err(e) => last_err = e,
+            Err(e) => {
+                let stop = path_and_query == PUSH_PATH && !e.unsent;
+                last_err = e.into();
+                if stop {
+                    break;
+                }
+            }
         }
     }
     Err(last_err)
@@ -812,7 +828,7 @@ pub async fn handle_ephemeral_push(
             Method::POST,
             &parsed.queue,
             ns,
-            "/api/v1/ephemeral/push",
+            PUSH_PATH,
             body.clone(),
             FORWARD_DEADLINE_MS,
         )
@@ -830,7 +846,7 @@ pub async fn handle_ephemeral_push(
         true,
         &headers,
         Method::POST,
-        "/api/v1/ephemeral/push",
+        PUSH_PATH,
         body.clone(),
         FORWARD_DEADLINE_MS,
     )
@@ -871,7 +887,7 @@ pub async fn handle_ephemeral_push(
             http_addr,
             &headers,
             Method::POST,
-            "/api/v1/ephemeral/push",
+            PUSH_PATH,
             body.clone(),
             FORWARD_DEADLINE_MS,
         )
