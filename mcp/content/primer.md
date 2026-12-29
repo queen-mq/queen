@@ -1,16 +1,16 @@
-# QueenMQ 2
+# QueenMQ 3
 
 QueenMQ is a kernel for distributed systems: queues, state, timers and locks
 commit together in one raft-replicated log on local disk.
 One binary per node, no external database.
 Apps speak JSON over HTTP on port 6632 (SDKs: JS, Python, Go, Rust, PHP, C++);
 Kafka clients can use the built-in facade.
-In-broker connectors stream PostgreSQL 17+ tables into queues and queues into tables,
-configured on the broker (`PUT /api/v1/connectors/:name`), not in app code.
+In-broker connectors (`PUT /api/v1/connectors/:name`) stream PostgreSQL 17+ tables
+into queues and queues into tables, with no app code.
 
-These rules describe Queen 2 (broker {{broker}}).
+These rules describe broker {{broker}}; all but sub-clusters hold for 2.x too.
 Code from older posts, 1.x docs or Kafka habits is likely wrong here.
-Run `ghcr.io/queen-mq/queen:{{broker}}`, published for linux/amd64 and linux/arm64; `latest` is the current release.
+Run `ghcr.io/queen-mq/queen:{{broker}}`; `latest` is the current release.
 
 ## Model the app
 
@@ -21,12 +21,15 @@ Run `ghcr.io/queen-mq/queen:{{broker}}`, published for linux/amd64 and linux/arm
 - Model each step as one transaction (`POST /api/v1/transaction`, `queen.transaction()`):
   ack the input, push the next events, write KV state, schedule or cancel timers. One log entry, all or nothing.
   It cannot read a value and branch on it: put conditions on KV writes (`expect` with `required: true`).
+- Give what one application owns one namespace: `.namespace('billing')` on its queues, the same name as KV `ns` and on its locks.
+  From broker 3.0 namespaces can live in different sub-clusters. Inside one, a step is one log entry;
+  across two it is still all or nothing, but slower.
 - Keep workers stateless and entity state in KV, written in the step's transaction
   (KV has no queries; searchable records stay in your database).
 - Use timers, not cron, for waiting: keyed by queue and `timerKey`,
   replaced by scheduling again, fired as a real message. Give a timer the entity's partition to keep order.
 - Work no message triggers (a cron job, a singleton, a pool of N) takes `queen.lock(name)` or
-  `queen.semaphore(name, n)`, from broker 2.1.0. A lock is a lease and stops no write by itself:
+  `queen.semaphore(name, n)`. A lock is a lease and stops no write by itself:
   put `.guard(lock)` on the transaction.
 
 ## Consuming
@@ -52,10 +55,10 @@ Run `ghcr.io/queen-mq/queen:{{broker}}`, published for linux/amd64 and linux/arm
 
 ## Request/reply
 
-Use ephemeral queues (`/api/v1/ephemeral/*`): in memory, outside the raft log, created on first use.
-Every node serves every queue: each partition has one owner node and the others forward to it.
+Use ephemeral queues (`/api/v1/ephemeral/*`): in memory, outside the raft log.
+Every node serves every queue.
 The requester mints a unique inbox, sends it as `replyTo` and long-polls it with a timeout.
-SIGTERM hands partitions over; a crash loses the dead node's share. No transactions, DLQ or replay.
+A crash loses the dead node's share. No transactions, DLQ or replay.
 
 ## Traps that do the most damage
 
@@ -64,11 +67,10 @@ SIGTERM hands partitions over; a crash loses the dead node's share. No transacti
    without it, the ack targets queue mode and the message comes back.
 3. Push answers HTTP 201 even when items are refused: check each item's `status` (`queued`, `duplicate`, `error`).
 4. A rollback answers HTTP 200 with `success: false`, and SDKs return (not throw) a lost `once` gate.
-   The 2.x reason is `rejected_ack`, never `ack_rejected`.
-5. Ack one pop's messages per transaction, or put `leaseId` on every ack:
-   an ack without its own lease is fenced only if the call names one lease.
+   A lost lease answers `rejected_ack`.
+5. Ack one pop's messages per transaction, or put `leaseId` on every ack.
 6. Only a `failed` ack spends retries: a message that crashes its worker or outlives its lease
    returns forever, never reaching the DLQ.
 7. Every KV write needs `ttlSeconds` or `forever: true`; read `applied` on the result.
-8. After a `failed` ack the partition waits `retryDelay` (1000 ms by default; ignored up to 2.5.0).
+8. After a `failed` ack the partition waits `retryDelay` (1000 ms by default).
    `priority`, `ttl`, `maxSize` and `minPopWaitTime` are stored and ignored.

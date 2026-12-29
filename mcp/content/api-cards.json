@@ -6,109 +6,109 @@
         {
           "call": "queen.kv",
           "does": "The KV client, a lazy singleton on the Queen instance.",
-          "source": "clients/client-js/client-v2/Queen.js:294"
+          "source": "clients/client-js/client-v2/Queen.js:359"
         },
         {
           "call": "await queen.kv.get(ns, key)",
           "does": "Read one key. Returns the row {found, key, value, version, expiresAt, updatedAt}, not the bare value: {found: true, value: null} is a stored null, {found: false} is absence. An expired key is never returned.",
-          "source": "clients/client-js/client-v2/kv/Kv.js:300"
+          "source": "clients/client-js/client-v2/kv/Kv.js:312"
         },
         {
           "call": "await queen.kv.getMany(ns, keys)",
           "does": "Read several keys of one namespace: {rows, missing, truncated}. missing is explicit; keys cut by the read budget are in neither list and truncated is true.",
-          "source": "clients/client-js/client-v2/kv/Kv.js:311"
+          "source": "clients/client-js/client-v2/kv/Kv.js:323"
         },
         {
           "call": "await queen.kv.getPrefix(ns, prefix, { limit, after, keysOnly })",
           "does": "One page of keys under a non-empty prefix: {rows, truncated, nextAfter}. limit defaults to 100, clamped at 1000; after is an exclusive keyset cursor. Each page is its own snapshot (fine for walking state, not for an exact count).",
-          "source": "clients/client-js/client-v2/kv/Kv.js:327"
+          "source": "clients/client-js/client-v2/kv/Kv.js:339"
         },
         {
           "call": "for await (const row of queen.kv.listAll(ns, prefix, { limit, keysOnly }))",
           "does": "Async generator over every row under a prefix, following nextAfter page by page. Client-side convenience over getPrefix.",
-          "source": "clients/client-js/client-v2/kv/Kv.js:342"
+          "source": "clients/client-js/client-v2/kv/Kv.js:354"
         },
         {
           "call": "await queen.kv.put(ns, key, value, { ttl, expect, required })",
           "does": "Write a value. Exactly one expiry is mandatory: ttl (a string such as '30s', '1h30m', '7d'), ttlSeconds (integer), until (Date, ISO string or epoch ms) or forever: true. expect: 0 means must not exist; expect: N updates only version N and never creates. Returns {applied, op, key, value, version, reason?}.",
-          "source": "clients/client-js/client-v2/kv/Kv.js:373"
+          "source": "clients/client-js/client-v2/kv/Kv.js:385"
         },
         {
           "call": "await queen.kv.putIfAbsent(ns, key, value, { ttl, required })",
           "does": "put with expect: 0 under its own name. Of concurrent callers exactly one gets applied: true; the losers get the winner's value and version. Passing expect throws.",
-          "source": "clients/client-js/client-v2/kv/Kv.js:378"
+          "source": "clients/client-js/client-v2/kv/Kv.js:390"
         },
         {
           "call": "await queen.kv.delete(ns, key, { expect, required })",
           "does": "Delete a key, optionally fenced with expect. A key that was not there answers applied: false, reason: 'absent' (HTTP 200).",
-          "source": "clients/client-js/client-v2/kv/Kv.js:388"
+          "source": "clients/client-js/client-v2/kv/Kv.js:400"
         },
         {
           "call": "await queen.kv.incr(ns, key, delta = 1, { min, max, ttl, required })",
           "does": "Atomic add with no compare-and-swap loop. With max (or min), applied IS the admission decision: an increment past the bound does not apply and answers reason: 'limit' with the current value. The TTL is set only when the counter is created; an expired counter counts from zero. Takes no expect.",
-          "source": "clients/client-js/client-v2/kv/Kv.js:405"
+          "source": "clients/client-js/client-v2/kv/Kv.js:417"
         },
         {
           "call": "await queen.kv.once(ns, key, { ttl, value })",
           "does": "Idempotency marker: putIfAbsent with value true by default. Returns {won, value, version, result}. Standalone, so not atomic with an ack: inside a bundle use queen.transaction().once(...).",
-          "source": "clients/client-js/client-v2/kv/Kv.js:427"
+          "source": "clients/client-js/client-v2/kv/Kv.js:439"
         }
       ],
       "inTransaction": [
         {
           "call": "queen.transaction()",
           "does": "Start a bundle: its KV operations commit together with its acks, pushes and timers, or none of them do.",
-          "source": "clients/client-js/client-v2/Queen.js:376"
+          "source": "clients/client-js/client-v2/Queen.js:449"
         },
         {
           "call": ".kv.get(ns, key)",
           "does": "Read a key inside the bundle; the result comes back in the transaction's results.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:190"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:282"
         },
         {
           "call": ".kv.getMany(ns, keys)",
           "does": "Read several keys inside the bundle. getPrefix is refused inside a transaction (throws before sending).",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:191"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:283"
         },
         {
           "call": ".kv.put(ns, key, value, { ttl, expect, required })",
           "does": "Write state with the ack. required: true turns a lost expect into a rolled-back bundle.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:192"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:284"
         },
         {
           "call": ".kv.putIfAbsent(ns, key, value, { ttl, required: true })",
           "does": "The gate: with required: true an existing key rolls back the whole bundle.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:193"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:285"
         },
         {
           "call": ".kv.delete(ns, key, { expect, required })",
           "does": "Delete with the ack.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:194"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:286"
         },
         {
           "call": ".kv.incr(ns, key, delta, { max, ttl, required: true })",
           "does": "Count with the ack; with required: true a refused increment (reason 'limit') rolls back the bundle.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:195"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:287"
         },
         {
           "call": ".once(ns, key, { ttl })",
           "does": "putIfAbsent(value true) with required: true: a redelivery that finds the marker rolls back the bundle, push and ack included.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:224"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:316"
         },
         {
           "call": ".queue(name).partition(p).push(items)",
           "does": "A push that commits or rolls back with the KV operations.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:102"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:136"
         },
         {
           "call": ".ack(messages, 'completed', { consumerGroup })",
           "does": "Ack under the delivery's lease. The group defaults to the one each message was popped under (msg.consumerGroup). An expired lease refuses the ack and the KV writes with it.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:60"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:94"
         },
         {
           "call": "await tx.commit()",
           "does": "Send the bundle. A lost required precondition is RETURNED, not thrown: {success: false, reason: 'kv_precondition', kvReason, failedIndex, value, version}. Every other failure throws, with err.reason (rejected_ack, duplicate, ...).",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:260"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:352"
         }
       ],
       "usage": "const res = await queen\n  .transaction()\n  .kv.putIfAbsent(NS, markerKey(order.orderId), { chargeId, cents: order.cents }, { ttl: '1h', required: true })\n  .ack(msg, 'completed', { consumerGroup: msg.consumerGroup })\n  .commit()\nif (res.success === false && res.reason === 'kv_precondition') {\n  // a duplicate delivery: nothing in the bundle was written; ack the message on its own\n}\nconst marker = await queen.kv.get(NS, markerKey(order.orderId))      // { found, value, version, expiresAt }\nconst markers = await queen.kv.getMany(NS, ORDER_IDS.map(markerKey))  // { rows, missing, truncated }\nawait queen.kv.delete(NS, markerKey(order.orderId))                   // read .applied, never the object",
@@ -121,114 +121,114 @@
         {
           "call": "queen.kv",
           "does": "The KV client (property on Queen).",
-          "source": "clients/client-py/queen/client.py:302"
+          "source": "clients/client-py/queen/client.py:337"
         },
         {
           "call": "await queen.kv.get(ns, key)",
           "does": "Read one key: a dict {found, key, value, version, expiresAt, updatedAt}. Its truthiness is `found`.",
-          "source": "clients/client-py/queen/kv/kv.py:117"
+          "source": "clients/client-py/queen/kv/kv.py:139"
         },
         {
           "call": "await queen.kv.get_many(ns, keys)",
           "does": "Read several keys: {rows, missing, truncated}.",
-          "source": "clients/client-py/queen/kv/kv.py:126"
+          "source": "clients/client-py/queen/kv/kv.py:148"
         },
         {
           "call": "await queen.kv.get_prefix(ns, prefix, after=None, limit=None, keys_only=False)",
           "does": "One page under a non-empty prefix: {rows, truncated, nextAfter}; each page is its own snapshot.",
-          "source": "clients/client-py/queen/kv/kv.py:136"
+          "source": "clients/client-py/queen/kv/kv.py:158"
         },
         {
           "call": "await queen.kv.list_all(ns, prefix, limit=None, keys_only=False, max_rows=None)",
           "does": "Follow nextAfter to the end and return the rows as a list; max_rows caps what is pulled into memory.",
-          "source": "clients/client-py/queen/kv/kv.py:159"
+          "source": "clients/client-py/queen/kv/kv.py:181"
         },
         {
           "call": "await queen.kv.put(ns, key, value, ttl=timedelta(hours=1), expect=None, required=False)",
           "does": "Write a value. Exactly one expiry: ttl (timedelta), ttl_seconds (int), until (datetime) or forever=True. expect=0 means must not exist, expect=N updates only version N. Truthiness is `applied`.",
-          "source": "clients/client-py/queen/kv/kv.py:195"
+          "source": "clients/client-py/queen/kv/kv.py:217"
         },
         {
           "call": "await queen.kv.put_if_absent(ns, key, value, ttl=..., required=False)",
           "does": "Must not exist; applied answers 'did I win?', and a loser gets the winner's value and version.",
-          "source": "clients/client-py/queen/kv/kv.py:222"
+          "source": "clients/client-py/queen/kv/kv.py:244"
         },
         {
           "call": "await queen.kv.delete(ns, key, expect=..., required=False)",
           "does": "Delete; a missing key is applied False, reason 'absent' (HTTP 200).",
-          "source": "clients/client-py/queen/kv/kv.py:252"
+          "source": "clients/client-py/queen/kv/kv.py:274"
         },
         {
           "call": "await queen.kv.incr(ns, key, delta=1, min=None, max=None, ttl=..., required=False)",
           "does": "Atomic add; with max, applied IS the admission decision (reason 'limit'). delta is keyword-only. TTL set only on creation.",
-          "source": "clients/client-py/queen/kv/kv.py:264"
+          "source": "clients/client-py/queen/kv/kv.py:286"
         },
         {
           "call": "await queen.kv.once(ns, key, ttl=..., value=True)",
           "does": "Idempotency marker; returns a bool (True if this caller claimed the key). Not atomic with an ack: use tx.once(...) for that.",
-          "source": "clients/client-py/queen/kv/kv.py:291"
+          "source": "clients/client-py/queen/kv/kv.py:313"
         },
         {
           "call": "await queen.kv.batch([queen.kv.op.put(ns, key, value, ttl_seconds=60), ...])",
           "does": "Several ops in one call and one transaction, results index-aligned. Ops come from the builders in queen.kv.op (get, get_many, get_prefix, put, put_if_absent, delete, incr).",
-          "source": "clients/client-py/queen/kv/kv.py:84"
+          "source": "clients/client-py/queen/kv/kv.py:99"
         }
       ],
       "inTransaction": [
         {
           "call": "queen.transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-py/queen/client.py:369"
+          "source": "clients/client-py/queen/client.py:404"
         },
         {
           "call": "tx.kv.get(ns, key)",
           "does": "Read inside the bundle.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:291"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:293"
         },
         {
           "call": "tx.kv.get_many(ns, keys)",
           "does": "Read several keys inside the bundle; get_prefix raises inside a transaction.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:294"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:296"
         },
         {
           "call": "tx.kv.put(ns, key, value, ttl=..., expect=..., required=True)",
           "does": "Write state with the ack; returns the transaction for chaining.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:314"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:316"
         },
         {
           "call": "tx.kv.put_if_absent(ns, key, value, ttl=..., required=True)",
           "does": "The gate: with required=True an existing key rolls back the whole bundle.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:317"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:319"
         },
         {
           "call": "tx.kv.delete(ns, key, expect=..., required=False)",
           "does": "Delete with the ack.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:323"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:332"
         },
         {
           "call": "tx.kv.incr(ns, key, delta=1, max=..., ttl=..., required=True)",
           "does": "Count with the ack; a refused increment rolls the bundle back when required.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:326"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:335"
         },
         {
           "call": "tx.once(ns, key, ttl=..., value=True)",
           "does": "put_if_absent with required=True: a redelivery that finds the marker rolls back the bundle.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:148"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:150"
         },
         {
           "call": "tx.queue(name).partition(p).push(items)",
           "does": "A push that commits or rolls back with the KV ops.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:119"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:121"
         },
         {
           "call": "tx.ack(msg, \"completed\", {\"consumer_group\": group})",
           "does": "Ack under the delivery's lease. Pass the group explicitly: this client does not read it from the message.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:62"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:64"
         },
         {
           "call": "await tx.commit()",
           "does": "Send the bundle. A lost required precondition is RETURNED as {success: False, reason: 'kv_precondition', kvReason, failedIndex, value, version} (truthiness False); other failures raise.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:200"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:202"
         }
       ],
       "usage": "marker = await queen.kv.get(NS, marker_key(order_id))\nif marker[\"found\"]:\n    ...  # already charged: ack the message and stop\nres = await (\n    queen.transaction()\n    .kv.put_if_absent(NS, marker_key(order_id), {\"chargeId\": charge_id, \"cents\": order[\"cents\"]},\n                      ttl=timedelta(hours=1), required=True)\n    .ack(msg, \"completed\", {\"consumer_group\": group})\n    .commit()\n)\nif res.get(\"success\") is False and res.get(\"reason\") == \"kv_precondition\":\n    ...  # a duplicate delivery: nothing was written",
@@ -241,52 +241,52 @@
         {
           "call": "client.KV()",
           "does": "The KV API.",
-          "source": "clients/client-go/kv.go:646"
+          "source": "clients/client-go/kv.go:647"
         },
         {
           "call": "client.KV().Get(ctx, ns, key)",
           "does": "Read one key: KVEntry{Found, Key, Value json.RawMessage, Version, ExpiresAt, UpdatedAt}.",
-          "source": "clients/client-go/kv.go:759"
+          "source": "clients/client-go/kv.go:782"
         },
         {
           "call": "queen.KVGetAs[T](ctx, client.KV(), ns, key)",
           "does": "Generic read that decodes the value: (T, found bool, error).",
-          "source": "clients/client-go/kv.go:780"
+          "source": "clients/client-go/kv.go:803"
         },
         {
           "call": "client.KV().GetMany(ctx, ns, keys)",
           "does": "Read several keys: KVMany{Rows, Missing, Truncated}.",
-          "source": "clients/client-go/kv.go:797"
+          "source": "clients/client-go/kv.go:820"
         },
         {
           "call": "client.KV().GetPrefix(ctx, ns, prefix, queen.KVPrefixOptions{After, Limit, KeysOnly})",
           "does": "One page under a non-empty prefix: KVPage{Rows, Truncated, NextAfter}.",
-          "source": "clients/client-go/kv.go:806"
+          "source": "clients/client-go/kv.go:829"
         },
         {
           "call": "client.KV().Put(ctx, ns, key, value, queen.TTL(time.Hour), queen.KVWriteOptions{Expect: queen.Expect(v), Required: true})",
           "does": "Write a value. The Expiry argument is positional and mandatory (its zero value is refused). Returns KVWrite{Applied, Reason, Key, Value, Version}.",
-          "source": "clients/client-go/kv.go:815"
+          "source": "clients/client-go/kv.go:838"
         },
         {
           "call": "client.KV().PutIfAbsent(ctx, ns, key, value, exp, opts...)",
           "does": "Must not exist; a loser gets the winner's Value and Version.",
-          "source": "clients/client-go/kv.go:844"
+          "source": "clients/client-go/kv.go:867"
         },
         {
           "call": "client.KV().Delete(ctx, ns, key, opts...)",
           "does": "Delete, optionally fenced with KVWriteOptions{Expect}.",
-          "source": "clients/client-go/kv.go:853"
+          "source": "clients/client-go/kv.go:876"
         },
         {
           "call": "client.KV().Incr(ctx, ns, key, delta, exp, queen.KVIncrOptions{Min, Max: queen.Int64(100), Required})",
           "does": "Atomic add; with Max, Applied is the admission decision (Reason 'limit'). Returns KVCounter{Applied, Reason, Value int64, Version}.",
-          "source": "clients/client-go/kv.go:881"
+          "source": "clients/client-go/kv.go:908"
         },
         {
           "call": "client.KV().Batch(ctx, ops...)",
           "does": "Several ops (built with the KV*Op functions) in one call and one transaction; []KVResult index-aligned.",
-          "source": "clients/client-go/kv.go:752"
+          "source": "clients/client-go/kv.go:775"
         },
         {
           "call": "queen.TTL(d time.Duration)",
@@ -323,62 +323,62 @@
         {
           "call": "client.Transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-go/queen.go:86"
+          "source": "clients/client-go/queen.go:90"
         },
         {
           "call": ".KV(ops...)",
           "does": "Add KV ops to the bundle (a top-level kv array beside the operations). KVGetPrefixOp is refused before sending.",
-          "source": "clients/client-go/transaction_builder.go:93"
+          "source": "clients/client-go/transaction_builder.go:96"
         },
         {
           "call": "queen.KVGetOp(ns, key)",
           "does": "Op: read one key.",
-          "source": "clients/client-go/kv.go:260"
+          "source": "clients/client-go/kv.go:261"
         },
         {
           "call": "queen.KVGetManyOp(ns, keys)",
           "does": "Op: read several keys.",
-          "source": "clients/client-go/kv.go:266"
+          "source": "clients/client-go/kv.go:267"
         },
         {
           "call": "queen.KVPutOp(ns, key, value, exp, queen.KVWriteOptions{Expect, Required})",
           "does": "Op: write state with the ack.",
-          "source": "clients/client-go/kv.go:295"
+          "source": "clients/client-go/kv.go:296"
         },
         {
           "call": "queen.KVPutIfAbsentOp(ns, key, value, exp, queen.KVWriteOptions{Required: true})",
           "does": "Op: the gate; with Required an existing key rolls the bundle back.",
-          "source": "clients/client-go/kv.go:313"
+          "source": "clients/client-go/kv.go:314"
         },
         {
           "call": "queen.KVDeleteOp(ns, key, opts...)",
           "does": "Op: delete.",
-          "source": "clients/client-go/kv.go:325"
+          "source": "clients/client-go/kv.go:326"
         },
         {
           "call": "queen.KVIncrOp(ns, key, delta, exp, queen.KVIncrOptions{Max, Required})",
           "does": "Op: count with the ack.",
-          "source": "clients/client-go/kv.go:336"
+          "source": "clients/client-go/kv.go:337"
         },
         {
           "call": ".Queue(name).Partition(p).Push(payload)",
           "does": "A push that commits or rolls back with the KV ops.",
-          "source": "clients/client-go/transaction_builder.go:73"
+          "source": "clients/client-go/transaction_builder.go:76"
         },
         {
           "call": ".Ack(msg, \"completed\", queen.AckOptions{ConsumerGroup: group})",
           "does": "Ack under the delivery's lease. The group is not read from the message: pass it.",
-          "source": "clients/client-go/transaction_builder.go:36"
+          "source": "clients/client-go/transaction_builder.go:39"
         },
         {
           "call": ".Commit(ctx)",
           "does": "Send the bundle. A lost Required precondition comes back as (res, nil) with res.Success false and Reason kv_precondition; every other failure is an error (the response is returned beside it).",
-          "source": "clients/client-go/transaction_builder.go:124"
+          "source": "clients/client-go/transaction_builder.go:127"
         },
         {
           "call": "res.IsKVPrecondition()",
           "does": "True when the bundle was rolled back by a lost gate (nil-safe).",
-          "source": "clients/client-go/types.go:374"
+          "source": "clients/client-go/types.go:485"
         }
       ],
       "usage": "res, err := client.Transaction().\n    KV(queen.KVPutIfAbsentOp(ns, sagaKey(bookingID),\n        sagaState{Step: \"held\", Room: room, Cents: int(cents)},\n        queen.TTL(time.Hour), queen.KVWriteOptions{Required: true})).\n    Ack(msg, \"completed\", queen.AckOptions{ConsumerGroup: reserverGroup}).\n    Commit(ctx)\nif res.IsKVPrecondition() {\n    // a duplicate: err is nil and nothing was written; ack msg on its own and return\n}\nentry, err := client.KV().Get(ctx, ns, sagaKey(bookingID)) // entry.Found, entry.Value (json.RawMessage), entry.Version\n_, err = client.KV().Delete(cleanupCtx, ns, sagaKey(bookingID))",
@@ -391,99 +391,99 @@
         {
           "call": "$queen->kv()",
           "does": "The KV client.",
-          "source": "clients/client-php/src/Queen.php:83"
+          "source": "clients/client-php/src/Queen.php:152"
         },
         {
           "call": "$queen->kv()->get($ns, $key)",
           "does": "Read one key: ['found', 'key', 'value', 'version', 'expiresAt', 'updatedAt'] (only found and key on a miss).",
-          "source": "clients/client-php/src/Kv.php:72"
+          "source": "clients/client-php/src/Kv.php:73"
         },
         {
           "call": "$queen->kv()->getMany($ns, $keys)",
           "does": "Read several keys: ['rows', 'missing', 'truncated'].",
-          "source": "clients/client-php/src/Kv.php:84"
+          "source": "clients/client-php/src/Kv.php:85"
         },
         {
           "call": "$queen->kv()->getPrefix($ns, $prefix, ['after' => $cursor, 'limit' => 100, 'keysOnly' => true])",
           "does": "One page under a non-empty prefix: ['rows', 'truncated', 'nextAfter'].",
-          "source": "clients/client-php/src/Kv.php:98"
+          "source": "clients/client-php/src/Kv.php:99"
         },
         {
           "call": "$queen->kv()->put($ns, $key, $value, ['ttlSeconds' => 300, 'expect' => $version, 'required' => true])",
           "does": "Write a value. Exactly one of 'ttlSeconds' (int) and 'forever' => true. Returns ['applied', 'key', 'value', 'version', 'reason'?].",
-          "source": "clients/client-php/src/Kv.php:116"
+          "source": "clients/client-php/src/Kv.php:117"
         },
         {
           "call": "$queen->kv()->putIfAbsent($ns, $key, $value, ['ttlSeconds' => 300])",
           "does": "Must not exist; a loser gets the winner's value and version.",
-          "source": "clients/client-php/src/Kv.php:121"
+          "source": "clients/client-php/src/Kv.php:122"
         },
         {
           "call": "$queen->kv()->delete($ns, $key, ['expect' => $version])",
           "does": "Delete; a missing key is applied false, reason 'absent' (HTTP 200).",
-          "source": "clients/client-php/src/Kv.php:126"
+          "source": "clients/client-php/src/Kv.php:127"
         },
         {
           "call": "$queen->kv()->incr($ns, $key, $delta, ['ttlSeconds' => 60, 'max' => 100])",
           "does": "Atomic add; delta is positional and required. With max, applied is the admission decision (reason 'limit').",
-          "source": "clients/client-php/src/Kv.php:136"
+          "source": "clients/client-php/src/Kv.php:137"
         },
         {
           "call": "$queen->kv()->batch([KvOp::put($ns, $key, $value, ['ttlSeconds' => 60]), ...])",
           "does": "Several ops (from Queen\\Support\\KvOp) in one call and one transaction: ['results' => [...]] index-aligned, or the kv_precondition verdict.",
-          "source": "clients/client-php/src/Kv.php:155"
+          "source": "clients/client-php/src/Kv.php:156"
         }
       ],
       "inTransaction": [
         {
           "call": "$queen->transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-php/src/Queen.php:141"
+          "source": "clients/client-php/src/Queen.php:210"
         },
         {
           "call": "->kv($ns)->get($key)",
           "does": "Read inside the bundle. kv() binds ONE namespace; the methods take the key only.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:250"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:252"
         },
         {
           "call": "->kv($ns)->getMany($keys)",
           "does": "Read several keys inside the bundle (getPrefix does not exist here).",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:256"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:268"
         },
         {
           "call": "->kv($ns)->put($key, $value, ['ttlSeconds' => 300, 'expect' => $v, 'required' => true])",
           "does": "Write state with the ack; returns the TransactionBuilder.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:262"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:340"
         },
         {
           "call": "->kv($ns)->putIfAbsent($key, $value, ['ttlSeconds' => 300, 'required' => true])",
           "does": "The gate: with required an existing key rolls back the bundle.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:268"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:346"
         },
         {
           "call": "->kv($ns)->delete($key, ['expect' => $v])",
           "does": "Delete with the ack.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:274"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:352"
         },
         {
           "call": "->kv($ns)->incr($key, $delta, ['ttlSeconds' => 300, 'max' => 100, 'required' => true])",
           "does": "Count with the ack.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:280"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:358"
         },
         {
           "call": "->queue($name)->partition($p)->push($items)",
           "does": "A push that commits or rolls back with the KV ops.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:71"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:73"
         },
         {
           "call": "->ack($message, 'completed', ['consumerGroup' => $group])",
           "does": "Ack under the delivery's lease; pass the group explicitly.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:23"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:25"
         },
         {
           "call": "->commit()",
           "does": "Send the bundle. A lost required precondition is RETURNED (['success' => false, 'reason' => 'kv_precondition', 'kvReason', 'failedIndex', 'value', 'version']); any other failure throws RuntimeException.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:194"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:196"
         }
       ],
       "usage": "$result = $queen->transaction()\n    ->kv('state')->put('txn-marker', ['step' => 'reserved'], ['ttlSeconds' => 300])\n    ->kv('counters')->incr('window', 1, ['ttlSeconds' => 300])\n    ->commit();\n$value = $queen->kv()->get('state', 'txn-marker')['value'];   // ['step' => 'reserved']\n\n$second = $queen->transaction()\n    ->kv('state')->putIfAbsent('txn-gate', ['owner' => 'second'], ['ttlSeconds' => 300, 'required' => true])\n    ->queue('orders')->push([['data' => ['attempt' => 2]]])\n    ->commit();\n// a lost gate: $second['success'] === false, ['reason'] === 'kv_precondition', ['kvReason'] === 'exists'",
@@ -496,47 +496,47 @@
         {
           "call": "queen.kv()",
           "does": "The KV API.",
-          "source": "clients/client-rust/src/lib.rs:173"
+          "source": "clients/client-rust/src/lib.rs:195"
         },
         {
           "call": "queen.kv().get(ns, key).await?",
           "does": "Read one key: KvResult with .found(), .value (Option<Value>), .version, .expires_at.",
-          "source": "clients/client-rust/src/kv.rs:119"
+          "source": "clients/client-rust/src/kv.rs:120"
         },
         {
           "call": "queen.kv().get_many(ns, keys: Vec<String>).await?",
           "does": "Read several keys (rows and missing).",
-          "source": "clients/client-rust/src/kv.rs:129"
+          "source": "clients/client-rust/src/kv.rs:134"
         },
         {
           "call": "queen.kv().get_prefix(ns, prefix).after(cursor).limit(100).keys_only().send().await?",
           "does": "One page under a non-empty prefix (rows, truncated, next_after).",
-          "source": "clients/client-rust/src/kv.rs:139"
+          "source": "clients/client-rust/src/kv.rs:144"
         },
         {
           "call": "queen.kv().put(ns, key, value, Expiry::seconds(300)).expect(v).required().send().await?",
           "does": "Write a serde_json::Value. A builder: nothing is sent before .send().await.",
-          "source": "clients/client-rust/src/kv.rs:149"
+          "source": "clients/client-rust/src/kv.rs:154"
         },
         {
           "call": "queen.kv().put_if_absent(ns, key, value, expiry).send().await?",
           "does": "Must not exist; a loser gets the winner's value.",
-          "source": "clients/client-rust/src/kv.rs:170"
+          "source": "clients/client-rust/src/kv.rs:175"
         },
         {
           "call": "queen.kv().delete(ns, key).expect(v).send().await?",
           "does": "Delete; a missing key is applied() false with reason KvReason::Absent.",
-          "source": "clients/client-rust/src/kv.rs:183"
+          "source": "clients/client-rust/src/kv.rs:188"
         },
         {
           "call": "queen.kv().incr(ns, key, delta: i64, expiry).min(0).max(100).send().await?",
           "does": "Atomic add; with max, applied() is the admission decision.",
-          "source": "clients/client-rust/src/kv.rs:200"
+          "source": "clients/client-rust/src/kv.rs:205"
         },
         {
           "call": "queen.kv().batch(ops: Vec<KvOperation>).await?",
           "does": "Several ops in one call and one transaction: KvOutcome (results, or the precondition verdict).",
-          "source": "clients/client-rust/src/kv.rs:219"
+          "source": "clients/client-rust/src/kv.rs:224"
         },
         {
           "call": "Expiry::seconds(n)",
@@ -556,79 +556,79 @@
         {
           "call": "result.applied()",
           "does": "The write verdict.",
-          "source": "crates/queen-protocol/src/kv.rs:562"
+          "source": "crates/queen-protocol/src/kv.rs:568"
         },
         {
           "call": "result.found()",
           "does": "The read verdict.",
-          "source": "crates/queen-protocol/src/kv.rs:566"
+          "source": "crates/queen-protocol/src/kv.rs:572"
         },
         {
           "call": "result.counter()",
           "does": "The counter value of an incr as i64 (Err when not an integer).",
-          "source": "crates/queen-protocol/src/kv.rs:590"
+          "source": "crates/queen-protocol/src/kv.rs:596"
         }
       ],
       "inTransaction": [
         {
           "call": "queen.transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-rust/src/lib.rs:192"
+          "source": "clients/client-rust/src/lib.rs:225"
         },
         {
           "call": ".kv_put_if_absent(ns, key, value, expiry)?",
           "does": "The gate. ALWAYS required: an existing key rolls back the whole bundle.",
-          "source": "clients/client-rust/src/transaction.rs:211"
+          "source": "clients/client-rust/src/transaction.rs:384"
         },
         {
           "call": ".kv_put(ns, key, value, expiry)?",
           "does": "Unconditional write of state alongside the ack.",
-          "source": "clients/client-rust/src/transaction.rs:225"
+          "source": "clients/client-rust/src/transaction.rs:398"
         },
         {
           "call": ".kv_delete(ns, key)",
           "does": "Delete alongside the ack.",
-          "source": "clients/client-rust/src/transaction.rs:237"
+          "source": "clients/client-rust/src/transaction.rs:410"
         },
         {
           "call": ".kv(op: KvOperation)",
           "does": "Any KV op: incr, get, get_many, a fenced put. Build it with the standalone builders' .operation()?.",
-          "source": "clients/client-rust/src/transaction.rs:199"
+          "source": "clients/client-rust/src/transaction.rs:372"
         },
         {
           "call": "queen.kv().put(ns, key, value, expiry).expect(v).required().operation()?",
           "does": "A fenced put as a KvOperation, for .kv(op).",
-          "source": "clients/client-rust/src/kv.rs:360"
+          "source": "clients/client-rust/src/kv.rs:377"
         },
         {
           "call": "queen.kv().incr(ns, key, 1, expiry).max(100).required().operation()?",
           "does": "An admission counter as a KvOperation, for .kv(op).",
-          "source": "clients/client-rust/src/kv.rs:471"
+          "source": "clients/client-rust/src/kv.rs:487"
         },
         {
           "call": ".ack(&msg)",
           "does": "Ack as completed; the consumer group is read from the message.",
-          "source": "clients/client-rust/src/transaction.rs:82"
+          "source": "clients/client-rust/src/transaction.rs:145"
         },
         {
           "call": ".push(queue, payload)?",
           "does": "A push that commits or rolls back with the KV ops.",
-          "source": "clients/client-rust/src/transaction.rs:138"
+          "source": "clients/client-rust/src/transaction.rs:202"
         },
         {
           "call": ".commit().await?",
           "does": "Send the bundle. Ok(resp) even when the gate lost: check resp.success or resp.lost_precondition().",
-          "source": "clients/client-rust/src/transaction.rs:317"
+          "source": "clients/client-rust/src/transaction.rs:490"
         },
         {
           "call": "resp.lost_precondition()",
           "does": "Some(KvPrecondition) when a required KV op lost and the bundle rolled back.",
-          "source": "crates/queen-protocol/src/transaction.rs:398"
+          "source": "crates/queen-protocol/src/transaction.rs:419"
         },
         {
           "call": "resp.kv_results()",
           "does": "The KV riders' results, in order.",
-          "source": "crates/queen-protocol/src/transaction.rs:411"
+          "source": "crates/queen-protocol/src/transaction.rs:432"
         }
       ],
       "usage": "let put = q.kv().put(&ns, \"order\", serde_json::json!({\"step\": 2}), Expiry::seconds(300)).send().await?;\nassert!(put.applied());\nlet got = q.kv().get(&ns, \"order\").await?;            // got.found(), got.value, got.version\nlet r = q.kv().incr(&ns, \"quota\", 1, Expiry::seconds(300)).max(3).send().await?;\n// r.applied() is the admission decision; r.counter()? is the value\nlet first = q\n    .transaction()\n    .ack(&msgs[0])\n    .kv_put_if_absent(&ns, \"idem:9137\", serde_json::json!({\"by\": \"worker-1\"}), Expiry::seconds(300))?\n    .commit()\n    .await?;\nif first.lost_precondition().is_some() { /* a redelivery: nothing in the bundle was written */ }",
@@ -641,119 +641,119 @@
         {
           "call": "queen::Queen client(\"http://localhost:6632\")",
           "does": "Build the client (QueenClient is the 2.7.0 name, kept as an alias).",
-          "source": "clients/client-cpp/queen_client.hpp:7350"
+          "source": "clients/client-cpp/queen_client.hpp:9676"
         },
         {
           "call": "client.kv(ns)",
           "does": "KV bound to one namespace.",
-          "source": "clients/client-cpp/queen_client.hpp:7388"
+          "source": "clients/client-cpp/queen_client.hpp:9714"
         },
         {
           "call": "client.kv(ns).get(key)",
           "does": "Read one key: json {found, key, value, version, expiresAt, updatedAt}.",
-          "source": "clients/client-cpp/queen_client.hpp:5477"
+          "source": "clients/client-cpp/queen_client.hpp:7509"
         },
         {
           "call": "client.kv(ns).get_many(keys)",
           "does": "Read several keys in one round trip: json {rows, missing, truncated}.",
-          "source": "clients/client-cpp/queen_client.hpp:5486"
+          "source": "clients/client-cpp/queen_client.hpp:7518"
         },
         {
           "call": "client.kv(ns).get_prefix(prefix, KvPrefixOptions{after, limit, keys_only})",
           "does": "The keys under a prefix, a page at a time: json {rows, truncated, nextAfter}. Not inside a transaction.",
-          "source": "clients/client-cpp/queen_client.hpp:5496"
+          "source": "clients/client-cpp/queen_client.hpp:7528"
         },
         {
           "call": "client.kv(ns).put(key, value, KvTtl::seconds(60), opts)",
           "does": "Write a json value; the KvTtl is mandatory. Returns {applied, key, value, version, reason?}.",
-          "source": "clients/client-cpp/queen_client.hpp:5510"
+          "source": "clients/client-cpp/queen_client.hpp:7542"
         },
         {
           "call": "client.kv(ns).put_if_absent(key, value, ttl, opts)",
           "does": "Must not exist; a non-zero expect throws std::invalid_argument.",
-          "source": "clients/client-cpp/queen_client.hpp:5530"
+          "source": "clients/client-cpp/queen_client.hpp:7562"
         },
         {
           "call": "client.kv(ns).del(key, opts)",
           "does": "Delete (spelled del), optionally fenced with expect.",
-          "source": "clients/client-cpp/queen_client.hpp:5537"
+          "source": "clients/client-cpp/queen_client.hpp:7569"
         },
         {
           "call": "client.kv(ns).incr(key, delta, ttl, KvIncrOptions{min, max, required})",
           "does": "Atomic add; with max, applied is the admission decision.",
-          "source": "clients/client-cpp/queen_client.hpp:5573"
+          "source": "clients/client-cpp/queen_client.hpp:7605"
         },
         {
           "call": "KvTtl::seconds(n)",
           "does": "Expiry in whole seconds (> 0).",
-          "source": "clients/client-cpp/queen_client.hpp:1832"
+          "source": "clients/client-cpp/queen_client.hpp:2222"
         },
         {
           "call": "KvTtl::forever()",
           "does": "No expiry; must not be used in anything CI runs.",
-          "source": "clients/client-cpp/queen_client.hpp:1845"
+          "source": "clients/client-cpp/queen_client.hpp:2235"
         },
         {
           "call": "KvTtl::until(time_point)",
           "does": "Expiry at an instant, rounded up to seconds at send time.",
-          "source": "clients/client-cpp/queen_client.hpp:1852"
+          "source": "clients/client-cpp/queen_client.hpp:2242"
         },
         {
           "call": "KvWriteOptions{expect, required}",
           "does": "Options for put, put_if_absent and del (expect is std::optional<long long>).",
-          "source": "clients/client-cpp/queen_client.hpp:1887"
+          "source": "clients/client-cpp/queen_client.hpp:2277"
         },
         {
           "call": "KvIncrOptions{min, max, required}",
           "does": "Options for incr (no expect, by construction).",
-          "source": "clients/client-cpp/queen_client.hpp:1904"
+          "source": "clients/client-cpp/queen_client.hpp:2294"
         }
       ],
       "inTransaction": [
         {
           "call": "client.transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-cpp/queen_client.hpp:7379"
+          "source": "clients/client-cpp/queen_client.hpp:9705"
         },
         {
           "call": ".kv(ns).get(key)",
           "does": "Read inside the bundle.",
-          "source": "clients/client-cpp/queen_client.hpp:5203"
+          "source": "clients/client-cpp/queen_client.hpp:7217"
         },
         {
           "call": ".kv(ns).get_many(keys)",
           "does": "Read several keys inside the bundle.",
-          "source": "clients/client-cpp/queen_client.hpp:5208"
+          "source": "clients/client-cpp/queen_client.hpp:7222"
         },
         {
           "call": ".kv(ns).put(key, value, ttl, opts)",
           "does": "Write state with the ack; returns the TransactionBuilder&.",
-          "source": "clients/client-cpp/queen_client.hpp:5213"
+          "source": "clients/client-cpp/queen_client.hpp:7227"
         },
         {
           "call": ".kv(ns).put_if_absent(key, value, ttl, opts)",
           "does": "The gate; set opts.required = true so an existing key rolls back the bundle.",
-          "source": "clients/client-cpp/queen_client.hpp:5220"
+          "source": "clients/client-cpp/queen_client.hpp:7234"
         },
         {
           "call": ".kv(ns).del(key, opts)",
           "does": "Delete with the ack.",
-          "source": "clients/client-cpp/queen_client.hpp:5229"
+          "source": "clients/client-cpp/queen_client.hpp:7243"
         },
         {
           "call": ".kv(ns).incr(key, delta, ttl, opts)",
           "does": "Count with the ack.",
-          "source": "clients/client-cpp/queen_client.hpp:5247"
+          "source": "clients/client-cpp/queen_client.hpp:7261"
         },
         {
           "call": ".ack(message, AckStatus::Completed, reason = \"\")",
           "does": "Ack under the delivery's lease; the consumer group and the lease come from the message.",
-          "source": "clients/client-cpp/queen_client.hpp:5292"
+          "source": "clients/client-cpp/queen_client.hpp:7306"
         },
         {
           "call": ".commit()",
           "does": "Send the bundle. A lost required precondition is RETURNED (success false, reason kv_precondition, kvReason, failedIndex); every other failure throws.",
-          "source": "clients/client-cpp/queen_client.hpp:5372"
+          "source": "clients/client-cpp/queen_client.hpp:7386"
         }
       ],
       "http": [
@@ -778,84 +778,84 @@
         {
           "call": "queen.timer(queue)",
           "does": "A timer builder for one destination queue. Nothing is sent until a terminal (schedule, cancel, peek, list).",
-          "source": "clients/client-js/client-v2/Queen.js:367"
+          "source": "clients/client-js/client-v2/Queen.js:440"
         },
         {
           "call": ".key(timerKey)",
           "does": "The timer's identity inside its queue; (queue, timerKey) is the primary key.",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:88"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:90"
         },
         {
           "call": ".delay('30m')",
           "does": "Relative delay as a duration string ('250ms', '30s', '2h').",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:112"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:114"
         },
         {
           "call": ".delayMs(ms)",
           "does": "Relative delay in milliseconds; a negative delay fires on the first cycle.",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:103"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:105"
         },
         {
           "call": ".payload(value)",
           "does": "The delivered message body: any JSON value (base64-encoded for you), or a Buffer/Uint8Array for raw bytes.",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:118"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:120"
         },
         {
           "call": ".partition(name)",
           "does": "Destination partition; 'Default' when absent.",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:97"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:99"
         },
         {
           "call": ".txn(transactionId)",
           "does": "The transactionId the delivered message will carry; minted when absent.",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:132"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:145"
         },
         {
           "call": "await queen.timer(queue).key(k).delay('30m').payload(p).schedule()",
           "does": "Schedule or reschedule (an upsert on queue + key): {ok, status: 'scheduled' | 'rescheduled' | 'too_late', deliverAt, txn, messageId}.",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:202"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:217"
         },
         {
           "call": "await queen.timer(queue).key(k).cancel()",
           "does": "Cancel on DELETE /api/v1/timers/:queue/*timerKey, the route nothing can block. status 'absent' (ok: false) MAY mean already delivered.",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:226"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:241"
         },
         {
           "call": "await queen.timer(queue).key(k).peek()",
           "does": "One pending timer: {found, deliverAt, txn, attempts, claimed, payload, ...}; payload comes back base64 as stored. A miss is {found: false}, HTTP 200.",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:239"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:254"
         },
         {
           "call": "await queen.timer(queue).list({ limit, after })",
           "does": "Pending timers of one queue: {rows, truncated, nextAfter}; after is an exclusive keyset cursor.",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:253"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:268"
         }
       ],
       "inTransaction": [
         {
           "call": "queen.transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-js/client-v2/Queen.js:376"
+          "source": "clients/client-js/client-v2/Queen.js:449"
         },
         {
           "call": ".timer(queue).key(k).delay('24h').payload(p).schedule()",
           "does": "Schedule with the bundle; the terminal hands back the transaction, so the chain continues.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:253"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:345"
         },
         {
           "call": ".timer(queue).key(k).cancel()",
           "does": "Cancel with the bundle: it shares the bundle's fate and its authorization (atomic with the ack).",
-          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:226"
+          "source": "clients/client-js/client-v2/builders/TimerBuilder.js:241"
         },
         {
           "call": ".ack(messages, 'completed', { consumerGroup })",
           "does": "Ack under the delivery's lease (group defaults to msg.consumerGroup).",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:60"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:94"
         },
         {
           "call": "await tx.commit()",
           "does": "Send the bundle.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:260"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:352"
         }
       ],
       "usage": "await queen\n  .transaction()\n  .timer(EXPIRIES).key(bookingId).delayMs(HOLD_MS).payload({ bookingId, room }).schedule()\n  .ack(msg, 'completed', { consumerGroup: msg.consumerGroup })\n  .commit()\nconst armed = await queen.timer(EXPIRIES).list({ limit: 50 })        // { rows, truncated, nextAfter }\nconst held = (await queen.timer(EXPIRIES).key(bookingId).peek()).found\nconst tx = queen.transaction()                                        // confirm: cancel the release in the same commit\ntx.timer(EXPIRIES).key(bookingId).cancel()\nconst res = await tx.ack(msg, 'completed', { consumerGroup: msg.consumerGroup }).commit()\nawait queen.timer(EXPIRIES).key(bookingId).cancel()                   // standalone: the route that is never blocked",
@@ -868,124 +868,124 @@
         {
           "call": "queen.timer(queue)",
           "does": "Fluent builder; terminals are coroutines here.",
-          "source": "clients/client-py/queen/client.py:353"
+          "source": "clients/client-py/queen/client.py:388"
         },
         {
           "call": ".key(timer_key)",
           "does": "The timer's identity inside its queue.",
-          "source": "clients/client-py/queen/timers/timers.py:282"
+          "source": "clients/client-py/queen/timers/timers.py:289"
         },
         {
           "call": ".payload(value, zstd=False)",
           "does": "The delivered message body (JSON-encoded for you).",
-          "source": "clients/client-py/queen/timers/timers.py:286"
+          "source": "clients/client-py/queen/timers/timers.py:293"
         },
         {
           "call": ".after(timedelta(minutes=30))",
           "does": "Relative delay as a datetime.timedelta.",
-          "source": "clients/client-py/queen/timers/timers.py:296"
+          "source": "clients/client-py/queen/timers/timers.py:303"
         },
         {
           "call": ".after_ms(ms)",
           "does": "Relative delay in milliseconds.",
-          "source": "clients/client-py/queen/timers/timers.py:292"
+          "source": "clients/client-py/queen/timers/timers.py:299"
         },
         {
           "call": ".partition(name)",
           "does": "Destination partition.",
-          "source": "clients/client-py/queen/timers/timers.py:302"
+          "source": "clients/client-py/queen/timers/timers.py:309"
         },
         {
           "call": ".txn(txn)",
           "does": "The transactionId of the delivered message.",
-          "source": "clients/client-py/queen/timers/timers.py:306"
+          "source": "clients/client-py/queen/timers/timers.py:313"
         },
         {
           "call": "await queen.timer(queue).key(k).payload(p).after(d).schedule()",
           "does": "Schedule (upsert on queue + key): {ok, status, queue, timerKey, txn, messageId, deliverAt}.",
-          "source": "clients/client-py/queen/timers/timers.py:320"
+          "source": "clients/client-py/queen/timers/timers.py:332"
         },
         {
           "call": "await queen.timer(queue).key(k).payload(p).after(d).reschedule()",
           "does": "The same upsert under the name of the intent; attempts return to zero.",
-          "source": "clients/client-py/queen/timers/timers.py:327"
+          "source": "clients/client-py/queen/timers/timers.py:339"
         },
         {
           "call": "await queen.timer(queue).key(k).cancel()",
           "does": "Cancel on the never-blocked DELETE route.",
-          "source": "clients/client-py/queen/timers/timers.py:334"
+          "source": "clients/client-py/queen/timers/timers.py:346"
         },
         {
           "call": "queen.timers",
           "does": "Flat timers API (property on Queen).",
-          "source": "clients/client-py/queen/client.py:318"
+          "source": "clients/client-py/queen/client.py:353"
         },
         {
           "call": "await queen.timers.schedule(queue, timer_key, payload, delay=timedelta(...), delay_ms=None, partition=None, txn=None)",
           "does": "Flat schedule; delay is a timedelta, delay_ms an int.",
-          "source": "clients/client-py/queen/timers/timers.py:102"
+          "source": "clients/client-py/queen/timers/timers.py:104"
         },
         {
           "call": "await queen.timers.reschedule(queue, timer_key, payload, delay=..., partition=None, txn=None)",
           "does": "Flat reschedule.",
-          "source": "clients/client-py/queen/timers/timers.py:127"
+          "source": "clients/client-py/queen/timers/timers.py:132"
         },
         {
           "call": "await queen.timers.cancel(queue, timer_key, txn=None)",
           "does": "Cancel on DELETE /api/v1/timers/:queue/*timerKey; txn is echoed back on 'absent'.",
-          "source": "clients/client-py/queen/timers/timers.py:153"
+          "source": "clients/client-py/queen/timers/timers.py:159"
         },
         {
           "call": "await queen.timers.peek(queue, timer_key)",
           "does": "One pending timer with its payload exactly as stored; {found: False} on a miss.",
-          "source": "clients/client-py/queen/timers/timers.py:185"
+          "source": "clients/client-py/queen/timers/timers.py:191"
         },
         {
           "call": "await queen.timers.list(queue, after=None, limit=None)",
           "does": "Keyset page of one queue's pending timers: {rows, truncated, nextAfter}.",
-          "source": "clients/client-py/queen/timers/timers.py:199"
+          "source": "clients/client-py/queen/timers/timers.py:205"
         },
         {
           "call": "await queen.timers.list_all(queue, limit=None, max_rows=None)",
           "does": "Walk nextAfter to the end; returns the rows.",
-          "source": "clients/client-py/queen/timers/timers.py:230"
+          "source": "clients/client-py/queen/timers/timers.py:236"
         },
         {
           "call": "await queen.timers.batch(ops)",
           "does": "Timer ops (from queen.timers.op) in one transaction, results index-aligned. A cancel here inherits the schedule route's authorization.",
-          "source": "clients/client-py/queen/timers/timers.py:70"
+          "source": "clients/client-py/queen/timers/timers.py:71"
         }
       ],
       "inTransaction": [
         {
           "call": "queen.transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-py/queen/client.py:369"
+          "source": "clients/client-py/queen/client.py:404"
         },
         {
           "call": "tx.timer(queue).key(k).after_ms(ms).payload(p).schedule()",
           "does": "Schedule with the bundle; NOT a coroutine here, it returns the transaction.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:393"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:409"
         },
         {
           "call": "tx.timer(queue).key(k).after(d).payload(p).reschedule()",
           "does": "Reschedule with the bundle.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:405"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:421"
         },
         {
           "call": "tx.timer(queue).key(k).cancel()",
           "does": "Cancel with the bundle (shares its fate and authorization).",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:417"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:433"
         },
         {
           "call": "tx.ack(msg, \"completed\", {\"consumer_group\": group})",
           "does": "Ack under the delivery's lease; pass the group explicitly.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:62"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:64"
         },
         {
           "call": "await tx.commit()",
           "does": "Send the bundle.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:200"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:202"
         }
       ],
       "usage": "tx = queen.transaction()\ntx.timer(EXPIRIES).key(booking_id).after_ms(HOLD_MS).payload(\n    {\"bookingId\": booking_id, \"room\": room}\n).schedule()\nres = await tx.ack(msg, \"completed\", {\"consumer_group\": group}).commit()\narmed = await queen.timers.list(EXPIRIES, limit=50)               # {rows, truncated, nextAfter}\nfound = (await queen.timers.peek(EXPIRIES, booking_id))[\"found\"]\ntx = queen.transaction()\ntx.timer(EXPIRIES).key(booking_id).cancel()                       # cancel with the confirming ack\nres = await tx.ack(msg, \"completed\", {\"consumer_group\": group}).commit()\nawait queen.timers.cancel(EXPIRIES, booking_id)                   # standalone: the never-blocked route",
@@ -998,12 +998,12 @@
         {
           "call": "client.Timers()",
           "does": "The timers API.",
-          "source": "clients/client-go/timers.go:370"
+          "source": "clients/client-go/timers.go:385"
         },
         {
           "call": "client.Timers().Schedule(ctx, queen.TimerSchedule{Queue, TimerKey, Delay, Payload, Partition, TransactionID})",
           "does": "Schedule (upsert on Queue + TimerKey): TimerResult{OK, Status, Queue, TimerKey, TransactionID, MessageID, DeliverAt}.",
-          "source": "clients/client-go/timers.go:409"
+          "source": "clients/client-go/timers.go:425"
         },
         {
           "call": "queen.TimerSchedule{Queue, TimerKey, Partition, Delay, DeliverAt, Payload, TransactionID}",
@@ -1013,69 +1013,69 @@
         {
           "call": "client.Timers().Reschedule(ctx, s)",
           "does": "The same upsert under the name of the intent.",
-          "source": "clients/client-go/timers.go:419"
+          "source": "clients/client-go/timers.go:435"
         },
         {
           "call": "client.Timers().ScheduleBatch(ctx, schedules...)",
           "does": "Several schedules in one call.",
-          "source": "clients/client-go/timers.go:429"
+          "source": "clients/client-go/timers.go:445"
         },
         {
           "call": "client.Timers().Apply(ctx, ops...)",
           "does": "Raw timer ops (ScheduleTimerOp, ...) in one call.",
-          "source": "clients/client-go/timers.go:442"
+          "source": "clients/client-go/timers.go:458"
         },
         {
           "call": "client.Timers().Cancel(ctx, queue, timerKey, queen.TimerCancelOptions{ExpectedTransactionID})",
           "does": "Cancel on the never-blocked DELETE route; the expected txn is echoed back on 'absent'.",
-          "source": "clients/client-go/timers.go:450"
+          "source": "clients/client-go/timers.go:466"
         },
         {
           "call": "client.Timers().Peek(ctx, queue, timerKey)",
           "does": "TimerInfo{Found, DeliverAt, TransactionID, MessageID, Payload []byte, Attempts, LastError, Claimed, ...}.",
-          "source": "clients/client-go/timers.go:474"
+          "source": "clients/client-go/timers.go:490"
         },
         {
           "call": "client.Timers().List(ctx, queue, queen.TimerListOptions{After, Limit})",
           "does": "TimerPage{Rows, Truncated, NextAfter}.",
-          "source": "clients/client-go/timers.go:491"
+          "source": "clients/client-go/timers.go:507"
         }
       ],
       "inTransaction": [
         {
           "call": "client.Transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-go/queen.go:86"
+          "source": "clients/client-go/queen.go:90"
         },
         {
           "call": ".Timers(ops...)",
           "does": "Add timer ops to the bundle (a top-level timers array).",
-          "source": "clients/client-go/transaction_builder.go:104"
+          "source": "clients/client-go/transaction_builder.go:107"
         },
         {
           "call": "queen.ScheduleTimerOp(queen.TimerSchedule{...})",
           "does": "Op: schedule.",
-          "source": "clients/client-go/timers.go:199"
+          "source": "clients/client-go/timers.go:208"
         },
         {
           "call": "queen.RescheduleTimerOp(s)",
           "does": "Op: reschedule.",
-          "source": "clients/client-go/timers.go:204"
+          "source": "clients/client-go/timers.go:213"
         },
         {
           "call": "queen.CancelTimerOp(queue, timerKey)",
           "does": "Op: cancel with the bundle (shares its fate and authorization).",
-          "source": "clients/client-go/timers.go:215"
+          "source": "clients/client-go/timers.go:224"
         },
         {
           "call": ".Ack(msg, \"completed\", queen.AckOptions{ConsumerGroup: group})",
           "does": "Ack under the delivery's lease; pass the group.",
-          "source": "clients/client-go/transaction_builder.go:36"
+          "source": "clients/client-go/transaction_builder.go:39"
         },
         {
           "call": ".Commit(ctx)",
           "does": "Send the bundle.",
-          "source": "clients/client-go/transaction_builder.go:124"
+          "source": "clients/client-go/transaction_builder.go:127"
         }
       ],
       "usage": "_, err := client.Transaction().\n    Timers(queen.ScheduleTimerOp(queen.TimerSchedule{\n        Queue: expiriesQueue, TimerKey: bookingID, Delay: hold,\n        Payload: map[string]interface{}{\"bookingId\": bookingID, \"room\": room},\n    })).\n    Ack(msg, \"completed\", queen.AckOptions{ConsumerGroup: reserverGroup}).\n    Commit(ctx)\n// confirming step (another message): cancel the release with that ack\ntx := client.Transaction().Timers(queen.CancelTimerOp(expiriesQueue, bookingID))\narmed, err := client.Timers().List(ctx, expiriesQueue, queen.TimerListOptions{Limit: 50})\ninfo, err := client.Timers().Peek(ctx, expiriesQueue, bookingID) // info.Found\n_, err = client.Timers().Cancel(cleanupCtx, expiriesQueue, bookingID)",
@@ -1088,74 +1088,74 @@
         {
           "call": "$queen->timers()",
           "does": "The timers API (no fluent builder in this client).",
-          "source": "clients/client-php/src/Queen.php:101"
+          "source": "clients/client-php/src/Queen.php:170"
         },
         {
           "call": "$queen->timers()->schedule($queue, $timerKey, $delayMs, $payload, ['txn' => $txn, 'partition' => $p])",
           "does": "Schedule (upsert): ['ok', 'status', 'queue', 'timerKey', 'txn', 'messageId', 'deliverAt'], or ok false with status 'too_late'. delayMs is an int of milliseconds.",
-          "source": "clients/client-php/src/Timers.php:64"
+          "source": "clients/client-php/src/Timers.php:65"
         },
         {
           "call": "$queen->timers()->reschedule($queue, $timerKey, $delayMs, $payload, $opts)",
           "does": "The same upsert; resets the retry budget.",
-          "source": "clients/client-php/src/Timers.php:74"
+          "source": "clients/client-php/src/Timers.php:75"
         },
         {
           "call": "$queen->timers()->cancel($queue, $timerKey, $txn = null)",
           "does": "Cancel on the never-blocked DELETE route; $txn is echoed back on 'absent'.",
-          "source": "clients/client-php/src/Timers.php:91"
+          "source": "clients/client-php/src/Timers.php:92"
         },
         {
           "call": "$queen->timers()->peek($queue, $timerKey)",
           "does": "One pending timer; payload as stored (base64). ['found' => false] on a miss.",
-          "source": "clients/client-php/src/Timers.php:111"
+          "source": "clients/client-php/src/Timers.php:112"
         },
         {
           "call": "$queen->timers()->list($queue, ['after' => $cursor, 'limit' => 50])",
           "does": "['rows', 'truncated', 'nextAfter'], no payloads (use peek).",
-          "source": "clients/client-php/src/Timers.php:129"
+          "source": "clients/client-php/src/Timers.php:130"
         },
         {
           "call": "$queen->timers()->count($queue, $prefix)",
           "does": "Exact number of pending timers under one literal timerKey prefix (GET /api/v1/timers/:queue?mode=count), falling back to walking list pages on older brokers.",
-          "source": "clients/client-php/src/Timers.php:159"
+          "source": "clients/client-php/src/Timers.php:160"
         },
         {
           "call": "$queen->timers()->batch([TimerOp::schedule($queue, $key, $delayMs, $payload), ...])",
           "does": "Several timer ops in one transaction (ops from Queen\\Support\\TimerOp).",
-          "source": "clients/client-php/src/Timers.php:323"
+          "source": "clients/client-php/src/Timers.php:324"
         }
       ],
       "inTransaction": [
         {
           "call": "$queen->transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-php/src/Queen.php:141"
+          "source": "clients/client-php/src/Queen.php:210"
         },
         {
           "call": "->timers($queue)->schedule($timerKey, $delayMs, $payload, $opts)",
           "does": "Schedule with the bundle; timers() binds the queue. Returns the TransactionBuilder.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:301"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:379"
         },
         {
           "call": "->timers($queue)->reschedule($timerKey, $delayMs, $payload, $opts)",
           "does": "Reschedule with the bundle.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:307"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:385"
         },
         {
           "call": "->timers($queue)->cancel($timerKey, $txn = null)",
           "does": "Cancel with the bundle (shares its fate and authorization).",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:317"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:401"
         },
         {
           "call": "->ack($message, 'completed', ['consumerGroup' => $group])",
           "does": "Ack under the delivery's lease; pass the group.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:23"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:25"
         },
         {
           "call": "->commit()",
           "does": "Send the bundle.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:194"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:196"
         }
       ],
       "usage": "$queen->timers()->schedule('compensation', 'txn-timer', 3_600_000, ['compensate' => true]);  // delay in ms\n$found = $queen->timers()->peek('compensation', 'txn-timer')['found'];                       // true\n$result = $queen->transaction()\n    ->timers('compensation')->cancel('txn-timer')\n    ->commit();\n// $result['success'] === true, and peek now answers ['found' => false]\n$result = $queen->transaction()\n    ->timers('compensation')->schedule('txn-timer', 3_600_000, ['compensate' => true])\n    ->commit();",
@@ -1168,99 +1168,99 @@
         {
           "call": "queen.timers()",
           "does": "The timers API.",
-          "source": "clients/client-rust/src/lib.rs:178"
+          "source": "clients/client-rust/src/lib.rs:200"
         },
         {
           "call": "queen.timers().schedule(queue, timer_key, Duration::from_secs(600))",
           "does": "Start a ScheduleBuilder; nothing is sent before .send().await.",
-          "source": "clients/client-rust/src/timers.rs:86"
+          "source": "clients/client-rust/src/timers.rs:87"
         },
         {
           "call": ".payload_json(&value)?",
           "does": "JSON payload.",
-          "source": "clients/client-rust/src/timers.rs:243"
+          "source": "clients/client-rust/src/timers.rs:276"
         },
         {
           "call": ".payload(bytes)",
           "does": "Raw payload bytes.",
-          "source": "clients/client-rust/src/timers.rs:236"
+          "source": "clients/client-rust/src/timers.rs:269"
         },
         {
           "call": ".partition(p)",
           "does": "Destination partition.",
-          "source": "clients/client-rust/src/timers.rs:220"
+          "source": "clients/client-rust/src/timers.rs:253"
         },
         {
           "call": ".txn(t)",
           "does": "transactionId of the delivered message.",
-          "source": "clients/client-rust/src/timers.rs:230"
+          "source": "clients/client-rust/src/timers.rs:263"
         },
         {
           "call": ".reschedule()",
           "does": "Send it as a reschedule.",
-          "source": "clients/client-rust/src/timers.rs:254"
+          "source": "clients/client-rust/src/timers.rs:300"
         },
         {
           "call": ".send().await?",
           "does": "Schedule: TimerResult{ok, status, message_id, deliver_at, ...}.",
-          "source": "clients/client-rust/src/timers.rs:278"
+          "source": "clients/client-rust/src/timers.rs:328"
         },
         {
           "call": "queen.timers().cancel(queue, timer_key).await?",
           "does": "Cancel on the never-blocked DELETE route.",
-          "source": "clients/client-rust/src/timers.rs:107"
+          "source": "clients/client-rust/src/timers.rs:109"
         },
         {
           "call": "queen.timers().cancel_expecting(queue, timer_key, txn).await?",
           "does": "Cancel and have the expected txn echoed back on 'absent'.",
-          "source": "clients/client-rust/src/timers.rs:116"
+          "source": "clients/client-rust/src/timers.rs:118"
         },
         {
           "call": "queen.timers().peek(queue, timer_key).await?",
           "does": "TimerPeek{found, attempts, claimed, ...}; .payload_bytes() decodes the payload.",
-          "source": "clients/client-rust/src/timers.rs:150"
+          "source": "clients/client-rust/src/timers.rs:156"
         },
         {
           "call": "queen.timers().list(queue).after(cursor).limit(50).send().await?",
           "does": "TimerPage{rows, truncated, next_after}.",
-          "source": "clients/client-rust/src/timers.rs:164"
+          "source": "clients/client-rust/src/timers.rs:174"
         },
         {
           "call": "queen.timers().batch(ops).await?",
           "does": "Several timer ops in one call.",
-          "source": "clients/client-rust/src/timers.rs:180"
+          "source": "clients/client-rust/src/timers.rs:211"
         }
       ],
       "inTransaction": [
         {
           "call": "queen.transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-rust/src/lib.rs:192"
+          "source": "clients/client-rust/src/lib.rs:225"
         },
         {
           "call": ".schedule(queue, timer_key, Duration, payload: impl Into<Vec<u8>>)",
           "does": "Schedule with the bundle; the payload is raw bytes (serialize JSON yourself).",
-          "source": "clients/client-rust/src/transaction.rs:250"
+          "source": "clients/client-rust/src/transaction.rs:423"
         },
         {
           "call": ".cancel_timer(queue, timer_key)",
           "does": "Cancel with the bundle (shares its fate and authorization).",
-          "source": "clients/client-rust/src/transaction.rs:273"
+          "source": "clients/client-rust/src/transaction.rs:446"
         },
         {
           "call": ".timer(op: TimerOperation)",
           "does": "Any timer op, e.g. queen.timers().schedule(..).payload_json(&v)?.operation()?",
-          "source": "clients/client-rust/src/transaction.rs:244"
+          "source": "clients/client-rust/src/transaction.rs:417"
         },
         {
           "call": ".ack(&msg)",
           "does": "Ack as completed (group read from the message).",
-          "source": "clients/client-rust/src/transaction.rs:82"
+          "source": "clients/client-rust/src/transaction.rs:145"
         },
         {
           "call": ".commit().await?",
           "does": "Send the bundle; resp.timer_results() holds the timer results.",
-          "source": "clients/client-rust/src/transaction.rs:317"
+          "source": "clients/client-rust/src/transaction.rs:490"
         }
       ],
       "usage": "let resp = q\n    .transaction()\n    .schedule(&queue, \"timeout\", Duration::from_secs(600), b\"{\\\"phase\\\":\\\"expired\\\"}\".to_vec())\n    .commit()\n    .await?;\nq.timers()\n    .schedule(&queue, \"nope\", Duration::from_secs(2))\n    .payload_json(&serde_json::json!({\"n\": 1}))?\n    .send()\n    .await?;\nlet cancelled = q.timers().cancel(&queue, \"nope\").await?;   // cancelled.status == TimerStatus::Cancelled\nlet peek = q.timers().peek(&queue, \"timeout\").await?;        // peek.found; q.timers().list(&queue).send().await? for all",
@@ -1273,54 +1273,54 @@
         {
           "call": "client.timers()",
           "does": "The timers API.",
-          "source": "clients/client-cpp/queen_client.hpp:7419"
+          "source": "clients/client-cpp/queen_client.hpp:9822"
         },
         {
           "call": "TimerSchedule{queue, timer_key, payload, delay_millis, partition, txn}",
           "does": "One timer: delay_millis is relative milliseconds; empty partition is 'Default'; an empty txn is minted.",
-          "source": "clients/client-cpp/queen_client.hpp:1930"
+          "source": "clients/client-cpp/queen_client.hpp:2320"
         },
         {
           "call": "client.timers().schedule(timer)",
           "does": "Schedule (upsert): json {ok, status, queue, timerKey, txn, messageId, deliverAt}; status scheduled, rescheduled or too_late.",
-          "source": "clients/client-cpp/queen_client.hpp:5612"
+          "source": "clients/client-cpp/queen_client.hpp:7644"
         },
         {
           "call": "client.timers().cancel(queue, timer_key, txn = \"\")",
           "does": "Cancel on the never-blocked DELETE route.",
-          "source": "clients/client-cpp/queen_client.hpp:5643"
+          "source": "clients/client-cpp/queen_client.hpp:7677"
         },
         {
           "call": "client.timers().peek(queue, timer_key)",
           "does": "One pending timer as stored: json {found, deliverAt, payload (base64), encrypted, attempts, claimed, ...}.",
-          "source": "clients/client-cpp/queen_client.hpp:5659"
+          "source": "clients/client-cpp/queen_client.hpp:7696"
         },
         {
           "call": "client.timers().list(queue, after = \"\", limit = 0)",
           "does": "A queue's pending timers, a page at a time: json {rows, truncated, nextAfter}.",
-          "source": "clients/client-cpp/queen_client.hpp:5670"
+          "source": "clients/client-cpp/queen_client.hpp:7709"
         }
       ],
       "inTransaction": [
         {
           "call": "client.transaction()",
           "does": "Start a bundle.",
-          "source": "clients/client-cpp/queen_client.hpp:7379"
+          "source": "clients/client-cpp/queen_client.hpp:9705"
         },
         {
           "call": ".timers().schedule(timer)",
           "does": "Schedule with the bundle; timers() is not bound to a queue (the TimerSchedule carries it).",
-          "source": "clients/client-cpp/queen_client.hpp:5271"
+          "source": "clients/client-cpp/queen_client.hpp:7285"
         },
         {
           "call": ".timers().cancel(queue, timer_key, txn = \"\")",
           "does": "Cancel with the bundle (shares its fate and authorization).",
-          "source": "clients/client-cpp/queen_client.hpp:5276"
+          "source": "clients/client-cpp/queen_client.hpp:7290"
         },
         {
           "call": ".commit()",
           "does": "Send the bundle.",
-          "source": "clients/client-cpp/queen_client.hpp:5372"
+          "source": "clients/client-cpp/queen_client.hpp:7386"
         }
       ],
       "http": [
@@ -1345,87 +1345,92 @@
         {
           "call": "Stream.from(queen.queue(name))",
           "does": "Entry point: a stream reading that queue (import { Stream } from 'queen-mq').",
-          "source": "clients/client-js/client-v2/streams/Stream.js:38"
+          "source": "clients/client-js/client-v2/streams/Stream.js:92"
+        },
+        {
+          "call": "Stream.fromFeed(queen, { queues, namespace, partitions, from, since })",
+          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .where(), .pattern(), .join(), .gather(), .joinTable() and .foreachBatch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); run({ queryId }) needs no url. On a cluster with sub-clusters name the namespace: without one it reads the tenant's home only.",
+          "source": "clients/client-js/client-v2/streams/Stream.js:74"
         },
         {
           "call": ".map(fn)",
           "does": "Transform each message (before a window it receives the whole message, m.data...).",
-          "source": "clients/client-js/client-v2/streams/Stream.js:61"
+          "source": "clients/client-js/client-v2/streams/Stream.js:139"
         },
         {
           "call": ".filter(predicate)",
           "does": "Keep messages for which predicate is true.",
-          "source": "clients/client-js/client-v2/streams/Stream.js:66"
+          "source": "clients/client-js/client-v2/streams/Stream.js:144"
         },
         {
           "call": ".flatMap(fn)",
           "does": "Zero or more values per message.",
-          "source": "clients/client-js/client-v2/streams/Stream.js:71"
+          "source": "clients/client-js/client-v2/streams/Stream.js:171"
         },
         {
           "call": ".keyBy(fn)",
           "does": "Group by something other than the partition (state stays per source partition).",
-          "source": "clients/client-js/client-v2/streams/Stream.js:90"
+          "source": "clients/client-js/client-v2/streams/Stream.js:190"
         },
         {
           "call": ".windowTumbling({ seconds, gracePeriod, idleFlushMs, eventTime, allowedLateness, onLate })",
           "does": "Fixed back-to-back windows; seconds is required. idleFlushMs (default 5000) closes windows on quiet partitions.",
-          "source": "clients/client-js/client-v2/streams/Stream.js:107"
+          "source": "clients/client-js/client-v2/streams/Stream.js:208"
         },
         {
           "call": ".windowSliding({ size, slide, ... })",
           "does": "Overlapping windows, one every slide seconds.",
-          "source": "clients/client-js/client-v2/streams/Stream.js:117"
+          "source": "clients/client-js/client-v2/streams/Stream.js:218"
         },
         {
           "call": ".windowSession({ gap, ... })",
           "does": "Per-key activity windows; needs a reducer after it.",
-          "source": "clients/client-js/client-v2/streams/Stream.js:127"
+          "source": "clients/client-js/client-v2/streams/Stream.js:230"
         },
         {
           "call": ".windowCron({ every: 'minute' })",
           "does": "Wall-clock aligned windows: second | minute | hour | day | week (not cron syntax).",
-          "source": "clients/client-js/client-v2/streams/Stream.js:138"
+          "source": "clients/client-js/client-v2/streams/Stream.js:241"
         },
         {
           "call": ".reduce(fn, initial)",
           "does": "Fold the window's events.",
-          "source": "clients/client-js/client-v2/streams/Stream.js:149"
+          "source": "clients/client-js/client-v2/streams/Stream.js:252"
         },
         {
           "call": ".aggregate({ count: () => 1, sum: (s) => s.amount })",
           "does": "Named numeric fields per window; extractors receive the payload.",
-          "source": "clients/client-js/client-v2/streams/Stream.js:164"
+          "source": "clients/client-js/client-v2/streams/Stream.js:267"
         },
         {
           "call": ".gate((value, ctx) => boolean)",
           "does": "Per-message allow/deny with per-key ctx.state; the first denial stops the batch and the rest is redelivered in order after the lease. Cannot share a stream with a window or reducer.",
-          "source": "clients/client-js/client-v2/streams/Stream.js:223"
+          "source": "clients/client-js/client-v2/streams/Stream.js:453"
         },
         {
           "call": ".to(queen.queue(sink), { partition })",
           "does": "Sink: push results to a queue in the same commit (partition: a name or a function of the result).",
-          "source": "clients/client-js/client-v2/streams/Stream.js:235"
+          "source": "clients/client-js/client-v2/streams/Stream.js:484"
         },
         {
           "call": ".foreach(fn)",
           "does": "Terminal side effect, acked after fn resolves (at-least-once).",
-          "source": "clients/client-js/client-v2/streams/Stream.js:247"
+          "source": "clients/client-js/client-v2/streams/Stream.js:496"
         },
         {
           "call": "await stream.run({ queryId, url, batchSize, maxPartitions, maxWaitMillis, subscriptionMode, reset, onError })",
           "does": "Register the query and start the runner; returns a handle. queryId and url are required.",
-          "source": "clients/client-js/client-v2/streams/Stream.js:275"
+          "source": "clients/client-js/client-v2/streams/Stream.js:547"
         },
         {
           "call": "await handle.stop()",
           "does": "Graceful drain.",
-          "source": "clients/client-js/client-v2/streams/runtime/Runner.js:163"
+          "source": "clients/client-js/client-v2/streams/runtime/Runner.js:186"
         },
         {
           "call": "handle.metrics()",
           "does": "Cycle, throughput and lag stats.",
-          "source": "clients/client-js/client-v2/streams/runtime/Runner.js:172"
+          "source": "clients/client-js/client-v2/streams/runtime/Runner.js:195"
         },
         {
           "call": "tokenBucketGate({ capacity, refillPerSec, costFn })",
@@ -1441,7 +1446,7 @@
       "inTransaction": [],
       "usage": "import { Queen, Stream } from 'queen-mq'\nconst stream = await Stream\n  .from(queen.queue(REQUESTS))\n  .windowTumbling({ seconds: WINDOW_SECONDS, idleFlushMs: 800 })\n  .aggregate({ requests: () => 1, cost: (r) => r.cost ?? 1 })\n  .to(queen.queue(USAGE))\n  .run({ queryId: QUERY_ID, url: QUEEN_URL, subscriptionMode: 'all', batchSize: 200, maxPartitions: 8, maxWaitMillis: 200 })\n// ... later\nawait stream.stop()",
       "usageTested": "examples/apps/js/rate-limiter.mjs",
-      "notes": "Each cycle (per partition) commits the source ack, the state change and the sink push as one transaction, so there is no separate transaction API for streams. run() needs both queryId and url: the runtime calls /streams/v1/* itself. The source is read as consumer group streams.<queryId>; a new query starts at the tail (broker default subscriptionMode 'new') unless you pass subscriptionMode: 'all'. Window state is per source partition: the partition is the grouping key. One window and one reducer per stream (chain two streams through a queue for more), at most one gate, and no gate with a window. A changed chain under the same queryId answers 409 unless reset: true, which drops the state. No retry limit or DLQ in a cycle: a message that makes the chain throw blocks its partition. Do not use queen.stream(name, namespace) / queen.consumer(...): they are the legacy API and call /api/v1/stream/* routes the 2.0 broker does not serve."
+      "notes": "Each cycle (per partition) commits the source ack, the state change and the sink push as one transaction, so there is no separate transaction API for streams. On a queue source run() needs both queryId and url: the runtime calls /streams/v1/* itself. The source is read as consumer group streams.<queryId>; a new query starts at the tail (broker default subscriptionMode 'new') unless you pass subscriptionMode: 'all'. Window state is per source partition: the partition is the grouping key. On a queue source: one window and one reducer per stream (chain two streams through a queue for more, or read the feed), at most one gate, and no gate with a window. A changed chain under the same queryId answers 409 unless reset: true, which drops the state. No retry limit or DLQ in a cycle: a message that makes the chain throw blocks its partition. Do not use queen.stream(name, namespace) / queen.consumer(...): they are the legacy API and call /api/v1/stream/* routes the broker does not serve."
     },
     "python": {
       "status": "full",
@@ -1449,92 +1454,97 @@
         {
           "call": "Stream.from_(queen.queue(name))",
           "does": "Entry point (trailing underscore: from is a keyword); from queen import Stream.",
-          "source": "clients/client-py/queen/streams/stream.py:55"
+          "source": "clients/client-py/queen/streams/stream.py:98"
         },
         {
           "call": "Stream.from_queue(queen.queue(name))",
           "does": "Alias of from_.",
-          "source": "clients/client-py/queen/streams/stream.py:67"
+          "source": "clients/client-py/queen/streams/stream.py:110"
+        },
+        {
+          "call": "Stream.from_feed(queen, queues=[...], namespace=..., since=...)",
+          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .where(), .pattern(), .join(), .gather(), .join_table() and .foreach_batch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); run(query_id=...) needs no url. On a cluster with sub-clusters name the namespace: without one it reads the tenant's home only.",
+          "source": "clients/client-py/queen/streams/stream.py:114"
         },
         {
           "call": ".map(fn)",
           "does": "Transform each message.",
-          "source": "clients/client-py/queen/streams/stream.py:77"
+          "source": "clients/client-py/queen/streams/stream.py:192"
         },
         {
           "call": ".filter(predicate)",
           "does": "Keep matching messages.",
-          "source": "clients/client-py/queen/streams/stream.py:80"
+          "source": "clients/client-py/queen/streams/stream.py:195"
         },
         {
           "call": ".flat_map(fn)",
           "does": "Zero or more values per message.",
-          "source": "clients/client-py/queen/streams/stream.py:83"
+          "source": "clients/client-py/queen/streams/stream.py:221"
         },
         {
           "call": ".key_by(fn)",
           "does": "Group by something other than the partition.",
-          "source": "clients/client-py/queen/streams/stream.py:91"
+          "source": "clients/client-py/queen/streams/stream.py:229"
         },
         {
           "call": ".window_tumbling(seconds=60, grace_period=0, idle_flush_ms=5000, event_time=None, allowed_lateness=0, on_late=None)",
           "does": "Fixed windows; keyword arguments.",
-          "source": "clients/client-py/queen/streams/stream.py:98"
+          "source": "clients/client-py/queen/streams/stream.py:236"
         },
         {
           "call": ".window_sliding(size=60, slide=10)",
           "does": "Overlapping windows.",
-          "source": "clients/client-py/queen/streams/stream.py:101"
+          "source": "clients/client-py/queen/streams/stream.py:239"
         },
         {
           "call": ".window_session(gap=30)",
           "does": "Per-key activity windows.",
-          "source": "clients/client-py/queen/streams/stream.py:104"
+          "source": "clients/client-py/queen/streams/stream.py:242"
         },
         {
           "call": ".window_cron(every=\"minute\")",
           "does": "Wall-clock aligned windows.",
-          "source": "clients/client-py/queen/streams/stream.py:107"
+          "source": "clients/client-py/queen/streams/stream.py:245"
         },
         {
           "call": ".reduce(fn, initial)",
           "does": "Fold the window's events.",
-          "source": "clients/client-py/queen/streams/stream.py:118"
+          "source": "clients/client-py/queen/streams/stream.py:256"
         },
         {
           "call": ".aggregate({\"count\": lambda m: 1, \"sum\": lambda m: m[\"amount\"]})",
           "does": "Named numeric fields; extractors receive the payload.",
-          "source": "clients/client-py/queen/streams/stream.py:121"
+          "source": "clients/client-py/queen/streams/stream.py:259"
         },
         {
           "call": ".gate(fn)",
           "does": "Per-message allow/deny with per-key state.",
-          "source": "clients/client-py/queen/streams/stream.py:126"
+          "source": "clients/client-py/queen/streams/stream.py:328"
         },
         {
           "call": ".to(queen.queue(sink), partition=None)",
           "does": "Sink to a queue in the same commit.",
-          "source": "clients/client-py/queen/streams/stream.py:138"
+          "source": "clients/client-py/queen/streams/stream.py:340"
         },
         {
           "call": ".foreach(fn)",
           "does": "Terminal side effect (at-least-once).",
-          "source": "clients/client-py/queen/streams/stream.py:141"
+          "source": "clients/client-py/queen/streams/stream.py:368"
         },
         {
           "call": "await stream.run(query_id=..., url=..., batch_size=200, max_partitions=4, max_wait_millis=1000, subscription_mode=\"all\", reset=False, consumer_group=None, on_error=None, bearer_token=None)",
           "does": "Register and start; returns the Runner. query_id and url are required; options are snake_case keywords.",
-          "source": "clients/client-py/queen/streams/stream.py:146"
+          "source": "clients/client-py/queen/streams/stream.py:399"
         },
         {
           "call": "await runner.stop()",
           "does": "Cancel the idle flush and wait for the polling loop.",
-          "source": "clients/client-py/queen/streams/runtime/runner.py:166"
+          "source": "clients/client-py/queen/streams/runtime/runner.py:201"
         },
         {
           "call": "runner.metrics()",
           "does": "Cycle and throughput stats.",
-          "source": "clients/client-py/queen/streams/runtime/runner.py:186"
+          "source": "clients/client-py/queen/streams/runtime/runner.py:221"
         },
         {
           "call": "token_bucket_gate(capacity, refill_per_sec, cost_fn=...)",
@@ -1557,103 +1567,108 @@
       "calls": [
         {
           "call": "streams.From(client.Queue(name).AsStreamSource())",
-          "does": "Entry point; package github.com/smartpricing/queen/clients/client-go/streams.",
-          "source": "clients/client-go/streams/stream.go:66"
+          "does": "Entry point; package github.com/smartpricing/queen/clients/client-go/v2/streams.",
+          "source": "clients/client-go/streams/stream.go:71"
         },
         {
           "call": "client.Queue(name).AsStreamSource()",
           "does": "Adapt a queue builder into a stream source.",
-          "source": "clients/client-go/streams_adapter.go:81"
+          "source": "clients/client-go/streams_adapter.go:83"
+        },
+        {
+          "call": "streams.FromFeed(client, streams.FeedSource{Queues, Namespace, Since})",
+          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .Where(), .Pattern(), .Join(), .Gather(), .JoinTable() and .ForeachBatch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); start it with .RunFeed(ctx, streams.FeedRunOptions{QueryID}). On a cluster with sub-clusters name the namespace: without one it reads the tenant's home only.",
+          "source": "clients/client-go/streams/feed.go:123"
         },
         {
           "call": ".Map(fn)",
           "does": "Transform each message.",
-          "source": "clients/client-go/streams/stream.go:75"
+          "source": "clients/client-go/streams/stream.go:89"
         },
         {
           "call": ".Filter(fn)",
           "does": "Keep matching messages.",
-          "source": "clients/client-go/streams/stream.go:80"
+          "source": "clients/client-go/streams/stream.go:94"
         },
         {
           "call": ".FlatMap(fn)",
           "does": "Zero or more values per message.",
-          "source": "clients/client-go/streams/stream.go:85"
+          "source": "clients/client-go/streams/stream.go:99"
         },
         {
           "call": ".KeyBy(fn)",
           "does": "Group by something other than the partition.",
-          "source": "clients/client-go/streams/stream.go:90"
+          "source": "clients/client-go/streams/stream.go:104"
         },
         {
           "call": ".WindowTumbling(seconds, streams.WithIdleFlushMs(800))",
           "does": "Fixed windows; size positional, options as With* functions.",
-          "source": "clients/client-go/streams/stream.go:95"
+          "source": "clients/client-go/streams/stream.go:109"
         },
         {
           "call": ".WindowSliding(size, slide, opts...)",
           "does": "Overlapping windows.",
-          "source": "clients/client-go/streams/stream.go:101"
+          "source": "clients/client-go/streams/stream.go:115"
         },
         {
           "call": ".WindowSession(gap, opts...)",
           "does": "Per-key activity windows.",
-          "source": "clients/client-go/streams/stream.go:106"
+          "source": "clients/client-go/streams/stream.go:120"
         },
         {
           "call": ".WindowCron(every, opts...)",
           "does": "Wall-clock aligned windows (\"minute\", ...).",
-          "source": "clients/client-go/streams/stream.go:111"
+          "source": "clients/client-go/streams/stream.go:125"
         },
         {
           "call": "streams.WithIdleFlushMs(ms)",
           "does": "Window option; also WithGracePeriod, WithEventTime, WithAllowedLateness, WithOnLate.",
-          "source": "clients/client-go/streams/operators/operators.go:1100"
+          "source": "clients/client-go/streams/operators/operators.go:1189"
         },
         {
           "call": ".Reduce(fn, initial)",
           "does": "Fold the window's events.",
-          "source": "clients/client-go/streams/stream.go:116"
+          "source": "clients/client-go/streams/stream.go:130"
         },
         {
           "call": ".Aggregate(map[string]streams.ExtractorFn{...}, \"field1\", \"field2\")",
           "does": "Named numeric fields; pass the field order after the map.",
-          "source": "clients/client-go/streams/stream.go:124"
+          "source": "clients/client-go/streams/stream.go:138"
         },
         {
           "call": ".Gate(fn)",
           "does": "Per-message allow/deny with per-key state.",
-          "source": "clients/client-go/streams/stream.go:129"
+          "source": "clients/client-go/streams/stream.go:143"
         },
         {
           "call": ".To(client.Queue(sink))",
           "does": "Sink to a queue in the same commit.",
-          "source": "clients/client-go/streams/stream.go:135"
+          "source": "clients/client-go/streams/stream.go:149"
         },
         {
           "call": ".ToPartitioned(sink, resolver)",
           "does": "Sink with a partition name or resolver function.",
-          "source": "clients/client-go/streams/stream.go:162"
+          "source": "clients/client-go/streams/stream.go:176"
         },
         {
           "call": ".Foreach(fn)",
           "does": "Terminal side effect (at-least-once).",
-          "source": "clients/client-go/streams/stream.go:167"
+          "source": "clients/client-go/streams/stream.go:181"
         },
         {
           "call": ".Run(ctx, streams.RunOptions{QueryID, URL, BatchSize, MaxPartitions, MaxWaitMillis, SubscriptionMode})",
           "does": "Register and start; returns *Runner.",
-          "source": "clients/client-go/streams/stream.go:177"
+          "source": "clients/client-go/streams/stream.go:191"
         },
         {
           "call": "runner.Stop()",
           "does": "Wait for the pop and idle-flush loops; idempotent.",
-          "source": "clients/client-go/streams/runtime/runner.go:252"
+          "source": "clients/client-go/streams/runtime/runner.go:298"
         },
         {
           "call": "runner.Metrics()",
           "does": "Cycle and throughput stats.",
-          "source": "clients/client-go/streams/runtime/runner.go:272"
+          "source": "clients/client-go/streams/runtime/runner.go:321"
         },
         {
           "call": "helpers.TokenBucketGate(helpers.TokenBucketGateOptions{Capacity, RefillPerSec})",
@@ -1669,7 +1684,7 @@
       "inTransaction": [],
       "usage": "runner, err := streams.\n    From(client.Queue(requestsQueue).AsStreamSource()).\n    WindowTumbling(windowSeconds, streams.WithIdleFlushMs(800)).\n    Aggregate(map[string]streams.ExtractorFn{\n        \"requests\": func(m interface{}) (float64, error) { return 1, nil },\n        \"cost\":     func(m interface{}) (float64, error) { return cost(m), nil },\n    }, \"requests\", \"cost\").\n    To(client.Queue(usageQueue)).\n    Run(ctx, streams.RunOptions{QueryID: queryID, URL: brokerURL, BatchSize: 200,\n        MaxPartitions: 8, MaxWaitMillis: 200, SubscriptionMode: queen.SubscriptionModeAll})\nif err != nil { return fmt.Errorf(\"start the counter: %w\", err) }\ndefer runner.Stop()",
       "usageTested": "examples/apps/go/rate-limiter/main.go",
-      "notes": "The streams engine is a sub-package (import .../clients/client-go/streams). A queue builder becomes a source with .AsStreamSource(); To takes the queue builder itself. Window sizes are positional seconds, options are With* functions. Pass the Aggregate field order after the map: a Go map has no order, the order is part of the query's identity hash, and without it the names are sorted, which hashes differently from the same query written in JS. Extractors receive the payload as interface{}. Run needs QueryID and URL."
+      "notes": "The streams engine is a sub-package (import .../clients/client-go/v2/streams). A queue builder becomes a source with .AsStreamSource(); To takes the queue builder itself. Window sizes are positional seconds, options are With* functions. Pass the Aggregate field order after the map: a Go map has no order, the order is part of the query's identity hash, and without it the names are sorted, which hashes differently from the same query written in JS. Extractors receive the payload as interface{}. Run needs QueryID and URL."
     },
     "php": {
       "status": "none",
@@ -1703,142 +1718,147 @@
         {
           "call": "Stream::from(queen.queue(name))",
           "does": "Entry point (use queen_mq::streams::{RunOptions, Stream}).",
-          "source": "clients/client-rust/src/streams/mod.rs:127"
+          "source": "clients/client-rust/src/streams/mod.rs:139"
+        },
+        {
+          "call": "Stream::from_feed(&queen, FeedSource::new().queues([...]).namespace(...))",
+          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .where_(), .pattern(), .join(), .gather(), .join_table() and .foreach_batch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); run it with FeedRunOptions. On a cluster with sub-clusters name the namespace: without one it reads the tenant's home only.",
+          "source": "clients/client-rust/src/streams/mod.rs:129"
         },
         {
           "call": ".map(f)",
           "does": "Transform each message.",
-          "source": "clients/client-rust/src/streams/mod.rs:142"
+          "source": "clients/client-rust/src/streams/mod.rs:154"
         },
         {
           "call": ".filter(f)",
           "does": "Keep matching messages.",
-          "source": "clients/client-rust/src/streams/mod.rs:150"
+          "source": "clients/client-rust/src/streams/mod.rs:162"
         },
         {
           "call": ".flat_map(f)",
           "does": "Zero or more values per message.",
-          "source": "clients/client-rust/src/streams/mod.rs:158"
+          "source": "clients/client-rust/src/streams/mod.rs:170"
         },
         {
           "call": ".key_by(f)",
           "does": "Group by something other than the partition.",
-          "source": "clients/client-rust/src/streams/mod.rs:174"
+          "source": "clients/client-rust/src/streams/mod.rs:186"
         },
         {
           "call": ".window_tumbling(seconds)",
           "does": "Fixed windows.",
-          "source": "clients/client-rust/src/streams/mod.rs:184"
+          "source": "clients/client-rust/src/streams/mod.rs:196"
         },
         {
           "call": ".window_sliding(size, slide)",
           "does": "Overlapping windows.",
-          "source": "clients/client-rust/src/streams/mod.rs:193"
+          "source": "clients/client-rust/src/streams/mod.rs:205"
         },
         {
           "call": ".window_session(gap)",
           "does": "Per-key activity windows.",
-          "source": "clients/client-rust/src/streams/mod.rs:198"
+          "source": "clients/client-rust/src/streams/mod.rs:210"
         },
         {
           "call": ".window_cron(Every::Minute)",
           "does": "Wall-clock aligned windows (Every::Second | Minute | Hour | Day | Week).",
-          "source": "clients/client-rust/src/streams/mod.rs:203"
+          "source": "clients/client-rust/src/streams/mod.rs:215"
         },
         {
           "call": ".idle_flush_ms(ms)",
           "does": "Window modifier, its own chain step after the window.",
-          "source": "clients/client-rust/src/streams/mod.rs:250"
+          "source": "clients/client-rust/src/streams/mod.rs:262"
         },
         {
           "call": ".grace_seconds(s)",
           "does": "Window modifier.",
-          "source": "clients/client-rust/src/streams/mod.rs:243"
+          "source": "clients/client-rust/src/streams/mod.rs:255"
         },
         {
           "call": ".event_time(f)",
           "does": "Window on a time carried in the event.",
-          "source": "clients/client-rust/src/streams/mod.rs:224"
+          "source": "clients/client-rust/src/streams/mod.rs:236"
         },
         {
           "call": ".allowed_lateness(s)",
           "does": "Event-time lateness.",
-          "source": "clients/client-rust/src/streams/mod.rs:233"
+          "source": "clients/client-rust/src/streams/mod.rs:245"
         },
         {
           "call": ".on_late(LatePolicy::Include)",
           "does": "Late-event policy (Drop is the default).",
-          "source": "clients/client-rust/src/streams/mod.rs:238"
+          "source": "clients/client-rust/src/streams/mod.rs:250"
         },
         {
           "call": ".reduce(initial, f)",
           "does": "Fold the window's events; note the (initial, f) order.",
-          "source": "clients/client-rust/src/streams/mod.rs:257"
+          "source": "clients/client-rust/src/streams/mod.rs:269"
         },
         {
           "call": ".aggregate_count(name)",
           "does": "Count field.",
-          "source": "clients/client-rust/src/streams/mod.rs:283"
+          "source": "clients/client-rust/src/streams/mod.rs:295"
         },
         {
           "call": ".aggregate_sum(name, |r| r.number(\"x\"))",
           "does": "Sum field; the extractor gets a Record over the payload.",
-          "source": "clients/client-rust/src/streams/mod.rs:292"
+          "source": "clients/client-rust/src/streams/mod.rs:304"
         },
         {
           "call": ".aggregate_min(name, f)",
           "does": "Min field.",
-          "source": "clients/client-rust/src/streams/mod.rs:305"
+          "source": "clients/client-rust/src/streams/mod.rs:317"
         },
         {
           "call": ".aggregate_max(name, f)",
           "does": "Max field.",
-          "source": "clients/client-rust/src/streams/mod.rs:317"
+          "source": "clients/client-rust/src/streams/mod.rs:329"
         },
         {
           "call": ".aggregate_avg(name, f)",
           "does": "Average field.",
-          "source": "clients/client-rust/src/streams/mod.rs:329"
+          "source": "clients/client-rust/src/streams/mod.rs:341"
         },
         {
           "call": ".gate(|record, ctx| bool)",
           "does": "Per-message allow/deny; per-key state through GateCtx num / set_num.",
-          "source": "clients/client-rust/src/streams/mod.rs:352"
+          "source": "clients/client-rust/src/streams/mod.rs:364"
         },
         {
           "call": ".to(queen.queue(sink))",
           "does": "Sink to a queue in the same commit.",
-          "source": "clients/client-rust/src/streams/mod.rs:362"
+          "source": "clients/client-rust/src/streams/mod.rs:374"
         },
         {
           "call": ".to_partitioned(sink, f)",
           "does": "Sink with a partition function.",
-          "source": "clients/client-rust/src/streams/mod.rs:371"
+          "source": "clients/client-rust/src/streams/mod.rs:383"
         },
         {
           "call": ".foreach(f)",
           "does": "Terminal async side effect (at-least-once).",
-          "source": "clients/client-rust/src/streams/mod.rs:387"
+          "source": "clients/client-rust/src/streams/mod.rs:399"
         },
         {
           "call": ".run(&queen, RunOptions::new(query_id).batch_size(200).max_partitions(8).max_wait(Duration::from_millis(200)).subscription_mode(SubscriptionMode::All)).await?",
           "does": "Register and start; returns a StreamHandle. Uses the client, no URL.",
-          "source": "clients/client-rust/src/streams/mod.rs:404"
+          "source": "clients/client-rust/src/streams/mod.rs:416"
         },
         {
           "call": "RunOptions::new(query_id)",
           "does": "Run options builder.",
-          "source": "clients/client-rust/src/streams/runner.rs:107"
+          "source": "clients/client-rust/src/streams/runner.rs:120"
         },
         {
           "call": "handle.stop().await?",
           "does": "Wait for the in-flight cycle and its flush.",
-          "source": "clients/client-rust/src/streams/runner.rs:207"
+          "source": "clients/client-rust/src/streams/runner.rs:243"
         },
         {
           "call": "handle.metrics()",
           "does": "Stream metrics.",
-          "source": "clients/client-rust/src/streams/runner.rs:219"
+          "source": "clients/client-rust/src/streams/runner.rs:255"
         }
       ],
       "inTransaction": [],
@@ -1880,7 +1900,7 @@
         {
           "call": "queen.ephemeral",
           "does": "The ephemeral client, a lazy singleton on Queen.",
-          "source": "clients/client-js/client-v2/Queen.js:342"
+          "source": "clients/client-js/client-v2/Queen.js:415"
         },
         {
           "call": "await queen.ephemeral.push(queue, messages, { partition, buffered })",
@@ -1939,7 +1959,7 @@
         {
           "call": "queen.ephemeral",
           "does": "The ephemeral client (property on Queen).",
-          "source": "clients/client-py/queen/client.py:332"
+          "source": "clients/client-py/queen/client.py:367"
         },
         {
           "call": "await queen.ephemeral.push(queue, messages, partition=None, buffered=None)",
@@ -2062,7 +2082,7 @@
         {
           "call": "$queen->ephemeral()",
           "does": "The ephemeral client.",
-          "source": "clients/client-php/src/Queen.php:129"
+          "source": "clients/client-php/src/Queen.php:198"
         },
         {
           "call": "$queen->ephemeral()->push($queue, $messages, ['partition' => $p, 'buffered' => true])",
@@ -2121,72 +2141,72 @@
         {
           "call": "queen.ephemeral()",
           "does": "The ephemeral API.",
-          "source": "clients/client-rust/src/lib.rs:187"
+          "source": "clients/client-rust/src/lib.rs:220"
         },
         {
           "call": "eph.push(queue, payload).partition(p).buffered(opts).send().await?",
           "does": "Push one serializable payload: EphemeralPushed. A builder: nothing is sent before .send().await.",
-          "source": "clients/client-rust/src/ephemeral.rs:265"
+          "source": "clients/client-rust/src/ephemeral.rs:267"
         },
         {
           "call": "eph.push_many(queue, payloads).send().await?",
           "does": "Push several payloads in one request.",
-          "source": "clients/client-rust/src/ephemeral.rs:274"
+          "source": "clients/client-rust/src/ephemeral.rs:276"
         },
         {
           "call": "eph.pop(queue).group(g).batch(10).wait(true).poll_timeout(Duration::from_secs(5)).auto_ack(true).send().await?",
           "does": "EphemeralBatch{queue, group, messages: Vec<EphemeralDelivered{id, partition, payload: Value, attempts}>}.",
-          "source": "clients/client-rust/src/ephemeral.rs:319"
+          "source": "clients/client-rust/src/ephemeral.rs:321"
         },
         {
           "call": "eph.ack(&batch).await?",
           "does": "Ack the whole batch as completed; the queue and group come from the batch.",
-          "source": "clients/client-rust/src/ephemeral.rs:340"
+          "source": "clients/client-rust/src/ephemeral.rs:342"
         },
         {
           "call": "eph.nack(&batch, reason).await?",
           "does": "Fail the whole batch (back with attempts+1 until retryLimit).",
-          "source": "clients/client-rust/src/ephemeral.rs:347"
+          "source": "clients/client-rust/src/ephemeral.rs:349"
         },
         {
           "call": "eph.ack_with(&batch, EphemeralStatus::Retry, None).await?",
           "does": "Ack a batch with an explicit status.",
-          "source": "clients/client-rust/src/ephemeral.rs:357"
+          "source": "clients/client-rust/src/ephemeral.rs:359"
         },
         {
           "call": "eph.ack_ids(queue, acks).group(g).send().await?",
           "does": "Hand-built acks; the group must be supplied.",
-          "source": "clients/client-rust/src/ephemeral.rs:389"
+          "source": "clients/client-rust/src/ephemeral.rs:391"
         },
         {
           "call": "eph.configure(queue, EphemeralOptions { .. }).await?",
           "does": "Declare bounds.",
-          "source": "clients/client-rust/src/ephemeral.rs:214"
+          "source": "clients/client-rust/src/ephemeral.rs:216"
         },
         {
           "call": "eph.flush_buffer(queue, partition).await?",
           "does": "Send buffered messages now.",
-          "source": "clients/client-rust/src/ephemeral.rs:308"
+          "source": "clients/client-rust/src/ephemeral.rs:310"
         },
         {
           "call": "eph.reset(queue).await?",
           "does": "Drop contents; returns the dropped count.",
-          "source": "clients/client-rust/src/ephemeral.rs:231"
+          "source": "clients/client-rust/src/ephemeral.rs:233"
         },
         {
           "call": "eph.delete(queue).await?",
           "does": "Delete the queue and its configuration.",
-          "source": "clients/client-rust/src/ephemeral.rs:248"
+          "source": "clients/client-rust/src/ephemeral.rs:250"
         },
         {
           "call": "eph.queues().await?",
           "does": "List the tenant's ephemeral queues.",
-          "source": "clients/client-rust/src/ephemeral.rs:408"
+          "source": "clients/client-rust/src/ephemeral.rs:410"
         },
         {
           "call": "eph.depth(queue).await?",
           "does": "Depth gauges.",
-          "source": "clients/client-rust/src/ephemeral.rs:423"
+          "source": "clients/client-rust/src/ephemeral.rs:425"
         },
         {
           "call": "queen_mq::uuid::uuidv7()",
@@ -2205,52 +2225,52 @@
         {
           "call": "client.ephemeral()",
           "does": "The ephemeral API (flat methods, no builder chain).",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         },
         {
           "call": "client.ephemeral().push(queue, messages, EphemeralPushOptions{partition})",
           "does": "Push a json value or array, all-or-nothing: {pushed}. Unbuffered only.",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         },
         {
           "call": "client.ephemeral().pop(queue, EphemeralPopOptions{partition, batch, wait, timeout_millis, group, auto_ack})",
           "does": "json {queue, messages}, messages [] when empty.",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         },
         {
           "call": "client.ephemeral().ack(queue, acks, EphemeralAckOptions{group, status, error})",
           "does": "Ack popped messages or ids: {results: [{id, outcome}]}.",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         },
         {
           "call": "client.ephemeral().ack(queue, acks, true, group)",
           "does": "Boolean sugar: true is completed, false is failed.",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         },
         {
           "call": "client.ephemeral().configure(queue, EphemeralOptions{max_bytes, max_length, policy, ttl_seconds, lease_seconds, retry_limit, window_buffer})",
           "does": "Declare bounds.",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         },
         {
           "call": "client.ephemeral().reset(queue)",
           "does": "Drop contents, leases and cursors.",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         },
         {
           "call": "client.ephemeral().del(queue)",
           "does": "Delete the queue and its configuration (spelled del).",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         },
         {
           "call": "client.ephemeral().queues()",
           "does": "List the tenant's ephemeral queues.",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         },
         {
           "call": "client.ephemeral().depth(queue)",
           "does": "Depth gauges; EphemeralQueueNotFoundError for a missing queue.",
-          "source": "clients/client-cpp/queen_client.hpp:7424"
+          "source": "clients/client-cpp/queen_client.hpp:9827"
         }
       ],
       "inTransaction": [],
@@ -2265,65 +2285,65 @@
       "calls": [
         {
           "call": "queen.lock(name, { ttl: '30s' })",
-          "does": "A lock handle: one holder at a time. Creating it sends nothing. A lifetime is mandatory: ttl (a duration string) or ttlSeconds (integer). Also owner, autoRenew (default true) and renewEvery.",
-          "source": "clients/client-js/client-v2/Queen.js:332"
+          "does": "A lock handle: one holder at a time. Creating it sends nothing. A lifetime is mandatory: ttl (a duration string) or ttlSeconds (integer). Also owner, autoRenew (default true), renewEvery, and namespace, which puts the lock beside the application's queues, so a step that guards on it stays in one sub-cluster.",
+          "source": "clients/client-js/client-v2/Queen.js:405"
         },
         {
           "call": "queen.semaphore(name, limit, { ttl: '2m' })",
           "does": "A handle on one permit of a semaphore of limit permits (at most 1,024). Same class and methods as a lock.",
-          "source": "clients/client-js/client-v2/Queen.js:353"
+          "source": "clients/client-js/client-v2/Queen.js:426"
         },
         {
           "call": "await lock.acquire({ wait: '10s' })",
           "does": "Take the permit: resolves true or false, never throws for a lock somebody else holds. Without wait there is one attempt; with it the handle comes back every 100 ms to 1 s until the wait is over.",
-          "source": "clients/client-js/client-v2/locks/Locks.js:364"
+          "source": "clients/client-js/client-v2/locks/Locks.js:417"
         },
         {
           "call": "lock.signal / lock.onLost((reason) => ...)",
           "does": "How you learn the lock is gone: signal is an AbortSignal that aborts, and onLost handlers run with 'renew', 'guard' or 'expired'. Nothing stops your code: pass lock.signal to what the work awaits.",
-          "source": "clients/client-js/client-v2/locks/Locks.js:333"
+          "source": "clients/client-js/client-v2/locks/Locks.js:386"
         },
         {
           "call": "lock.held / lock.token / lock.slot",
           "does": "held is a belief with a deadline, not a proof. token is the fencing token of the current lease period (null when not held) and changes at every renew: read it when you send it, never keep a copy across an await.",
-          "source": "clients/client-js/client-v2/locks/Locks.js:315"
+          "source": "clients/client-js/client-v2/locks/Locks.js:368"
         },
         {
           "call": "await lock.renew()",
           "does": "Extend the lease now: true with a new token, false when the permit is gone. The handle already renews in the background every third of the lifetime; call it yourself with autoRenew: false.",
-          "source": "clients/client-js/client-v2/locks/Locks.js:398"
+          "source": "clients/client-js/client-v2/locks/Locks.js:452"
         },
         {
           "call": "await lock.release()",
           "does": "Give the permit back: true when the broker removed it, false when it was no longer this handle's. Put it in finally.",
-          "source": "clients/client-js/client-v2/locks/Locks.js:432"
+          "source": "clients/client-js/client-v2/locks/Locks.js:487"
         },
         {
           "call": "await lock.run(fn, { wait: '10s' })",
           "does": "Acquire, run fn(lock), release whatever fn does. Resolves {acquired: false}, or {acquired: true, value}.",
-          "source": "clients/client-js/client-v2/locks/Locks.js:452"
+          "source": "clients/client-js/client-v2/locks/Locks.js:511"
         },
         {
           "call": "await queen.locks.get(name)",
           "does": "Who holds it: {held, holders: [{slot, owner, token, since, renewedAt, expiresAt}]}. queen.locks also has acquire, renew, release and batch for a caller that carries the token itself.",
-          "source": "clients/client-js/client-v2/locks/Locks.js:225"
+          "source": "clients/client-js/client-v2/locks/Locks.js:266"
         },
         {
           "call": "await queen.kv.check(ns, key, { expect, required })",
           "does": "Assert that a key is at version expect (0: absent) and write nothing. This is the operation a guard is made of.",
-          "source": "clients/client-js/client-v2/kv/Kv.js:448"
+          "source": "clients/client-js/client-v2/kv/Kv.js:460"
         }
       ],
       "inTransaction": [
         {
           "call": ".guard(lock)",
           "does": "The transaction commits only while the lock is still this handle's, judged in the same log entry as its acks, pushes, KV writes and timers. A replaced holder gets success: false with reason 'kv_precondition' and writes nothing. commit() throws with code LOCK_NOT_HELD when the handle holds nothing.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:272"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:364"
         },
         {
           "call": ".kv.check(ns, key, { expect, required: true })",
           "does": "Gate the transaction on a key it does not write.",
-          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:211"
+          "source": "clients/client-js/client-v2/builders/TransactionBuilder.js:303"
         }
       ],
       "usage": "const lock = queen.lock('daily-report', { ttl: '30s' })\nif (!(await lock.acquire({ wait: '10s' }))) return   // somebody else holds it\ntry {\n  const res = await queen.transaction()\n    .guard(lock)                                    // commits only while the lock is ours\n    .queue('reports').push([{ data: report }])\n    .commit()\n  if (res.success === false) return                 // replaced: nothing was written\n} finally {\n  await lock.release()\n}\n\nconst gpu = queen.semaphore('gpu', 4, { ttl: '2m' })  // at most four holders\nawait gpu.run(() => train(job), { wait: '30s' })",
@@ -2334,65 +2354,65 @@
       "calls": [
         {
           "call": "queen.lock(name, ttl_seconds=30)",
-          "does": "A lock handle: one holder at a time. Creating it sends nothing. A lifetime is mandatory: ttl_seconds (int) or ttl (timedelta). Also owner, auto_renew, renew_every and wait.",
-          "source": "clients/client-py/queen/client.py:379"
+          "does": "A lock handle: one holder at a time. Creating it sends nothing. A lifetime is mandatory: ttl_seconds (int) or ttl (timedelta). Also owner, auto_renew, renew_every, wait, and namespace, which puts the lock beside the application's queues, so a step that guards on it stays in one sub-cluster.",
+          "source": "clients/client-py/queen/client.py:441"
         },
         {
           "call": "queen.semaphore(name, limit, ttl_seconds=120)",
           "does": "A handle on one permit of a semaphore of limit permits. Same class and methods as a lock.",
-          "source": "clients/client-py/queen/client.py:410"
+          "source": "clients/client-py/queen/client.py:472"
         },
         {
           "call": "await lock.acquire(wait=10)",
           "does": "Take the permit: True or False. wait is seconds or a timedelta; without it, the wait the handle was created with (one attempt by default).",
-          "source": "clients/client-py/queen/locks/locks.py:399"
+          "source": "clients/client-py/queen/locks/locks.py:610"
         },
         {
           "call": "lock.lost / lock.on_lost(fn)",
           "does": "How you learn the lock is gone: lost is an asyncio.Event that is set, and on_lost handlers run with 'renew', 'guard' or 'expired'. Nothing stops your code: watch lock.lost in the work.",
-          "source": "clients/client-py/queen/locks/locks.py:382"
+          "source": "clients/client-py/queen/locks/locks.py:593"
         },
         {
           "call": "lock.held / lock.token / lock.slot",
           "does": "Properties. token is the fencing token of the current lease period (None when not held) and changes at every renew: read it when you send it.",
-          "source": "clients/client-py/queen/locks/locks.py:365"
+          "source": "clients/client-py/queen/locks/locks.py:576"
         },
         {
           "call": "await lock.renew()",
           "does": "Extend the lease now: True with a new token, False when the permit is gone. The handle already renews in the background every third of the lifetime.",
-          "source": "clients/client-py/queen/locks/locks.py:428"
+          "source": "clients/client-py/queen/locks/locks.py:649"
         },
         {
           "call": "await lock.release()",
           "does": "Give the permit back: True when the broker removed it, False when it was no longer this handle's. Put it in finally.",
-          "source": "clients/client-py/queen/locks/locks.py:473"
+          "source": "clients/client-py/queen/locks/locks.py:695"
         },
         {
           "call": "await lock.run(fn, wait=10)",
           "does": "Acquire, await fn(lock), release whatever fn does. Returns {'acquired': False}, or {'acquired': True, 'value': ...}.",
-          "source": "clients/client-py/queen/locks/locks.py:490"
+          "source": "clients/client-py/queen/locks/locks.py:714"
         },
         {
           "call": "await queen.locks.get(name)",
           "does": "Who holds it: held and holders. queen.locks also has acquire, renew, release and batch for a caller that carries the token itself.",
-          "source": "clients/client-py/queen/locks/locks.py:262"
+          "source": "clients/client-py/queen/locks/locks.py:461"
         },
         {
           "call": "await queen.kv.check(ns, key, expect=version, required=False)",
           "does": "Assert that a key is at version expect (0: absent) and write nothing. This is the operation a guard is made of.",
-          "source": "clients/client-py/queen/kv/kv.py:287"
+          "source": "clients/client-py/queen/kv/kv.py:309"
         }
       ],
       "inTransaction": [
         {
           "call": ".guard(lock)",
           "does": "The transaction commits only while the lock is still this handle's, judged in the same log entry as everything else in it. A replaced holder gets success False with reason 'kv_precondition' and writes nothing. Raises LockNotHeldError when the handle holds nothing.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:189"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:191"
         },
         {
           "call": ".kv.check(ns, key, expect=version, required=True)",
           "does": "Gate the transaction on a key it does not write.",
-          "source": "clients/client-py/queen/builders/transaction_builder.py:418"
+          "source": "clients/client-py/queen/builders/transaction_builder.py:434"
         }
       ],
       "usage": "lock = queen.lock(\"daily-report\", ttl_seconds=30)\nif not await lock.acquire(wait=10):\n    return                                  # somebody else has it\ntry:\n    res = await queen.transaction().guard(lock).queue(\"reports\").push([{\"data\": report}]).commit()\n    if res.get(\"success\") is False:\n        return                              # replaced: nothing was written\nfinally:\n    await lock.release()",
@@ -2403,65 +2423,65 @@
       "calls": [
         {
           "call": "client.Lock(name, 30*time.Second)",
-          "does": "A lock handle: one holder at a time, held as a lease of ttl. Creating it sends nothing. An optional queen.LockOptions sets Owner, ManualRenew, RenewEvery, RetryMin and RetryMax.",
-          "source": "clients/client-go/locks.go:366"
+          "does": "A lock handle: one holder at a time, held as a lease of ttl. Creating it sends nothing. An optional queen.LockOptions sets Owner, ManualRenew, RenewEvery, RetryMin, RetryMax, and Namespace, which puts the lock beside the application's queues, so a step that guards on it stays in one sub-cluster.",
+          "source": "clients/client-go/locks.go:407"
         },
         {
           "call": "client.Semaphore(name, limit, ttl)",
           "does": "A handle on one permit of a semaphore of limit permits. Same type and methods as a lock.",
-          "source": "clients/client-go/locks.go:374"
+          "source": "clients/client-go/locks.go:415"
         },
         {
           "call": "ok, err := lock.TryAcquire(ctx)",
           "does": "Take the permit, once. false with a nil error when somebody else holds it.",
-          "source": "clients/client-go/locks.go:440"
+          "source": "clients/client-go/locks.go:484"
         },
         {
           "call": "err := lock.Acquire(ctx)",
           "does": "Take the permit, coming back until it is free or ctx is done: the context is the wait. nil means held; ctx.Err() means the wait ended first.",
-          "source": "clients/client-go/locks.go:464"
+          "source": "clients/client-go/locks.go:508"
         },
         {
           "call": "<-lock.Lost()",
           "does": "A channel that closes when the lock is gone. Nothing stops your code: select on it in the work.",
-          "source": "clients/client-go/locks.go:433"
+          "source": "clients/client-go/locks.go:477"
         },
         {
           "call": "lock.Held() / lock.Token() / lock.Slot()",
           "does": "Token is the fencing token of the current lease period and changes at every renew: read it when you send it.",
-          "source": "clients/client-go/locks.go:398"
+          "source": "clients/client-go/locks.go:442"
         },
         {
           "call": "ok, err := lock.Renew(ctx)",
           "does": "Extend the lease now: true with a new token, false when the permit is gone. The handle already renews in the background every third of the lifetime, unless ManualRenew is set.",
-          "source": "clients/client-go/locks.go:492"
+          "source": "clients/client-go/locks.go:536"
         },
         {
           "call": "ok, err := lock.Release(ctx)",
           "does": "Give the permit back: true when the broker removed it. Defer it.",
-          "source": "clients/client-go/locks.go:532"
+          "source": "clients/client-go/locks.go:576"
         },
         {
           "call": "client.Locks().Get(ctx, name)",
           "does": "Who holds it. client.Locks() also has Send and Batch with queen.LockAcquireOp, LockRenewOp, LockReleaseOp and LockGetOp, for a caller that carries the token itself.",
-          "source": "clients/client-go/locks.go:260"
+          "source": "clients/client-go/locks.go:291"
         },
         {
           "call": "client.KV().Check(ctx, ns, key, version)",
           "does": "Assert that a key is at version (0: absent) and write nothing. This is the operation a guard is made of.",
-          "source": "clients/client-go/kv.go:920"
+          "source": "clients/client-go/kv.go:948"
         }
       ],
       "inTransaction": [
         {
           "call": ".Guard(lock)",
           "does": "The transaction commits only while the lock is still this handle's, judged in the same log entry as everything else in it. A replaced holder is a result, not an error: res.IsKVPrecondition() is true and nothing was written. Commit fails with queen.ErrLockNotHeld when the handle holds nothing.",
-          "source": "clients/client-go/transaction_builder.go:123"
+          "source": "clients/client-go/transaction_builder.go:126"
         },
         {
           "call": ".KV(queen.KVCheckOp(ns, key, version, queen.KVWriteOptions{Required: true}))",
           "does": "Gate the transaction on a key it does not write.",
-          "source": "clients/client-go/kv.go:340"
+          "source": "clients/client-go/kv.go:341"
         }
       ],
       "usage": "lock := client.Lock(\"daily-report\", 30*time.Second)\nok, err := lock.TryAcquire(ctx)            // once; lock.Acquire(ctx) waits until ctx is done\nif err != nil || !ok {\n\treturn err                             // somebody else holds it\n}\ndefer lock.Release(ctx)\n\nres, err := client.Transaction().\n\tGuard(lock).                           // commits only while the lock is ours\n\tQueue(\"reports\").Partition(\"daily\").Push(report).\n\tCommit(ctx)\nif err == nil && res.IsKVPrecondition() {\n\t// replaced: nothing was written\n}",
@@ -2472,43 +2492,43 @@
       "calls": [
         {
           "call": "$queen->lock($name, ['ttlSeconds' => 30])",
-          "does": "A lock handle: one holder at a time. Creating it sends nothing. ttlSeconds is required; also owner, retryMinMs and retryMaxMs.",
-          "source": "clients/client-php/src/Queen.php:113"
+          "does": "A lock handle: one holder at a time. Creating it sends nothing. ttlSeconds is required; also owner, retryMinMs, retryMaxMs, and namespace, which puts the lock beside the application's queues, so a step that guards on it stays in one sub-cluster.",
+          "source": "clients/client-php/src/Queen.php:182"
         },
         {
           "call": "$queen->semaphore($name, $limit, ['ttlSeconds' => 120])",
           "does": "A handle on one permit of a semaphore of $limit permits. Same class and methods as a lock.",
-          "source": "clients/client-php/src/Queen.php:130"
+          "source": "clients/client-php/src/Queen.php:199"
         },
         {
           "call": "$lock->acquire(5.0)",
           "does": "Take the permit: true or false. The argument is how many seconds to keep trying; 0.0, the default, is one attempt.",
-          "source": "clients/client-php/src/Lock.php:163"
+          "source": "clients/client-php/src/Lock.php:171"
         },
         {
           "call": "$lock->keepAlive()",
           "does": "NOTHING renews a lock in the background in PHP. Call this at every checkpoint of long work: it renews once a third of the lifetime has passed, sends nothing before then, and returns false when the lock is lost, which means stop.",
-          "source": "clients/client-php/src/Lock.php:234"
+          "source": "clients/client-php/src/Lock.php:249"
         },
         {
           "call": "$lock->held() / $lock->token() / $lock->slot() / $lock->expiresIn()",
           "does": "token() is the fencing token of the current lease period (null when not held) and changes at every renew: read it when you send it. expiresIn() is the seconds left on this machine's clock.",
-          "source": "clients/client-php/src/Lock.php:117"
+          "source": "clients/client-php/src/Lock.php:125"
         },
         {
           "call": "$lock->renew()",
           "does": "Extend the lease now: true with a new token, false when the permit is gone.",
-          "source": "clients/client-php/src/Lock.php:200"
+          "source": "clients/client-php/src/Lock.php:211"
         },
         {
           "call": "$lock->release()",
           "does": "Give the permit back: true when the broker removed it. Put it in finally.",
-          "source": "clients/client-php/src/Lock.php:255"
+          "source": "clients/client-php/src/Lock.php:270"
         },
         {
           "call": "$lock->run($fn, 5.0)",
           "does": "Acquire, call $fn($lock), release whatever $fn does. Returns ['acquired' => false], or ['acquired' => true, 'value' => ...].",
-          "source": "clients/client-php/src/Lock.php:274"
+          "source": "clients/client-php/src/Lock.php:289"
         },
         {
           "call": "$queen->locks()->get($name)",
@@ -2518,19 +2538,19 @@
         {
           "call": "$queen->kv()->check($ns, $key, ['expect' => $version])",
           "does": "Assert that a key is at version expect (0: absent) and write nothing. This is the operation a guard is made of.",
-          "source": "clients/client-php/src/Kv.php:158"
+          "source": "clients/client-php/src/Kv.php:159"
         }
       ],
       "inTransaction": [
         {
           "call": "->guard($lock)",
           "does": "The transaction commits only while the lock is still this handle's, judged in the same log entry as everything else in it. A replaced holder gets ['success'] === false with ['reason'] === 'kv_precondition' and writes nothing. commit() throws LockNotHeldException when the handle holds nothing.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:164"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:166"
         },
         {
           "call": "->kv($ns)->check($key, ['expect' => $version, 'required' => true])",
           "does": "Gate the transaction on a key it does not write.",
-          "source": "clients/client-php/src/Builders/TransactionBuilder.php:396"
+          "source": "clients/client-php/src/Builders/TransactionBuilder.php:480"
         }
       ],
       "usage": "$lock = $queen->lock('daily-report', ['ttlSeconds' => 30]);\nif (!$lock->acquire(5.0)) {                // up to 5 s for our turn\n    return;                                // somebody else holds it\n}\ntry {\n    foreach ($pages as $page) {\n        if (!$lock->keepAlive()) {         // renews when a third of the lifetime has passed\n            break;                         // lost: stop\n        }\n        $result = $queen->transaction()\n            ->guard($lock)                 // commits only while the lock is ours\n            ->queue('reports')->push([['data' => $page]])\n            ->commit();\n        if ($result['success'] === false) {\n            break;                         // replaced: nothing was written\n        }\n    }\n} finally {\n    $lock->release();\n}",
@@ -2542,69 +2562,69 @@
         {
           "call": "q.lock(name, Duration::from_secs(30))",
           "does": "A lock handle: one holder at a time, held as a lease of ttl. Creating it sends nothing.",
-          "source": "clients/client-rust/src/lib.rs:192"
+          "source": "clients/client-rust/src/lib.rs:225"
         },
         {
           "call": "q.lock_with(name, LockOptions::new(ttl).owner(\"cron-7\").manual_renew())",
-          "does": "A lock with its own options: owner, manual_renew, renew_every, retry, and limit for one permit of a semaphore.",
-          "source": "clients/client-rust/src/lib.rs:198"
+          "does": "A lock with its own options: owner, manual_renew, renew_every, retry, limit for one permit of a semaphore, and namespace, which puts the lock beside the application's queues, so a step that guards on it stays in one sub-cluster.",
+          "source": "clients/client-rust/src/lib.rs:231"
         },
         {
           "call": "q.semaphore(name, limit, ttl)",
           "does": "A handle on one permit of a semaphore of limit permits. Same type and methods as a lock.",
-          "source": "clients/client-rust/src/lib.rs:205"
+          "source": "clients/client-rust/src/lib.rs:238"
         },
         {
           "call": "lock.acquire().await?",
           "does": "Take the permit, once: Ok(true) or Ok(false).",
-          "source": "clients/client-rust/src/locks.rs:317"
+          "source": "clients/client-rust/src/locks.rs:514"
         },
         {
           "call": "lock.acquire_within(Duration::from_secs(10)).await?",
           "does": "Keep trying until the permit is free or the wait is over.",
-          "source": "clients/client-rust/src/locks.rs:322"
+          "source": "clients/client-rust/src/locks.rs:519"
         },
         {
           "call": "lock.lost().await / lock.is_lost()",
           "does": "lost() resolves when the lock is gone. Nothing stops your code: select on it in the work.",
-          "source": "clients/client-rust/src/locks.rs:418"
+          "source": "clients/client-rust/src/locks.rs:616"
         },
         {
           "call": "lock.held() / lock.token() / lock.slot()",
           "does": "token() is Option<u64>, the fencing token of the current lease period, and changes at every renew: read it when you send it.",
-          "source": "clients/client-rust/src/locks.rs:294"
+          "source": "clients/client-rust/src/locks.rs:491"
         },
         {
           "call": "lock.renew().await?",
           "does": "Extend the lease now: true with a new token, false when the permit is gone. The handle already renews in the background every third of the lifetime, unless manual_renew is set.",
-          "source": "clients/client-rust/src/locks.rs:355"
+          "source": "clients/client-rust/src/locks.rs:555"
         },
         {
           "call": "lock.release().await?",
           "does": "Give the permit back: true when the broker removed it.",
-          "source": "clients/client-rust/src/locks.rs:395"
+          "source": "clients/client-rust/src/locks.rs:593"
         },
         {
           "call": "q.locks().get(name).await?",
           "does": "Who holds it. q.locks() also has send and batch, for a caller that carries the token itself.",
-          "source": "clients/client-rust/src/locks.rs:123"
+          "source": "clients/client-rust/src/locks.rs:296"
         },
         {
           "call": "q.kv().check(ns, key, version).await?",
           "does": "Assert that a key is at version (0: absent) and write nothing. This is the operation a guard is made of.",
-          "source": "clients/client-rust/src/kv.rs:227"
+          "source": "clients/client-rust/src/kv.rs:232"
         }
       ],
       "inTransaction": [
         {
           "call": ".guard(&lock)",
           "does": "The transaction commits only while the lock is still this handle's, judged in the same log entry as everything else in it. A replaced holder is a verdict, not an error: resp.lost_precondition() is Some and nothing was written. commit fails with Error::Invalid when the handle holds nothing.",
-          "source": "clients/client-rust/src/transaction.rs:272"
+          "source": "clients/client-rust/src/transaction.rs:445"
         },
         {
           "call": ".kv_check(ns, key, version)",
           "does": "Gate the transaction on a key it does not write: it rolls back unless the key is still at version.",
-          "source": "clients/client-rust/src/transaction.rs:252"
+          "source": "clients/client-rust/src/transaction.rs:425"
         }
       ],
       "usage": "let lock = q.lock(\"daily-report\", Duration::from_secs(30));\nif !lock.acquire_within(Duration::from_secs(10)).await? {\n    return Ok(());                          // somebody else holds it\n}\nlet resp = q\n    .transaction()\n    .guard(&lock)                           // commits only while the lock is ours\n    .push(\"reports\", serde_json::json!({ \"day\": day }))?\n    .commit()\n    .await?;\nif resp.lost_precondition().is_some() { /* replaced: nothing was written */ }\nlock.release().await?;",
@@ -2615,65 +2635,65 @@
       "calls": [
         {
           "call": "Lock lock = client.lock(name, 30)",
-          "does": "A lock handle: one holder at a time; the second argument is the lifetime in seconds. Creating it sends nothing. An optional LockOptions sets owner, retry_min_millis and retry_max_millis.",
-          "source": "clients/client-cpp/queen_client.hpp:7398"
+          "does": "A lock handle: one holder at a time; the second argument is the lifetime in seconds. Creating it sends nothing. An optional LockOptions sets owner, retry_min_millis, retry_max_millis, and ns (the namespace), which puts the lock beside the application's queues, so a step that guards on it stays in one sub-cluster.",
+          "source": "clients/client-cpp/queen_client.hpp:9801"
         },
         {
           "call": "Lock permit = client.semaphore(name, limit, 120)",
           "does": "A handle on one permit of a semaphore of limit permits. Same class and methods as a lock.",
-          "source": "clients/client-cpp/queen_client.hpp:7408"
+          "source": "clients/client-cpp/queen_client.hpp:9811"
         },
         {
           "call": "lock.acquire(5000)",
           "does": "Take the permit: true or false. The argument is how many milliseconds to keep trying; 0, the default, is one attempt. On success the background renewal starts.",
-          "source": "clients/client-cpp/queen_client.hpp:4875"
+          "source": "clients/client-cpp/queen_client.hpp:6789"
         },
         {
           "call": "lock.keep_alive()",
           "does": "The handle renews in the background (LockOptions::auto_renew, on by default), so keep_alive() only reads held(). With auto_renew = false it is the renewal: call it at every checkpoint of long work; it renews once a third of the lifetime has passed and returns false once the lock is gone.",
-          "source": "clients/client-cpp/queen_client.hpp:4957"
+          "source": "clients/client-cpp/queen_client.hpp:6872"
         },
         {
           "call": "lock.is_lost() / lock.wait_lost(ms)",
           "does": "Whether the permit went away under the holder (the broker said so, or its lifetime ran out with no renew); wait_lost blocks until it does or the timeout passes.",
-          "source": "clients/client-cpp/queen_client.hpp:4998"
+          "source": "clients/client-cpp/queen_client.hpp:6913"
         },
         {
           "call": "lock.held() / lock.token() / lock.slot()",
           "does": "token() is the fencing token of the current lease period (0 when not held) and changes at every renew: read it when you send it.",
-          "source": "clients/client-cpp/queen_client.hpp:4835"
+          "source": "clients/client-cpp/queen_client.hpp:6749"
         },
         {
           "call": "lock.renew()",
           "does": "Extend the lease now: true with a new token, false when the permit is gone.",
-          "source": "clients/client-cpp/queen_client.hpp:4913"
+          "source": "clients/client-cpp/queen_client.hpp:6827"
         },
         {
           "call": "lock.release()",
           "does": "Give the permit back: true when the broker removed it; the background renewal stops.",
-          "source": "clients/client-cpp/queen_client.hpp:4978"
+          "source": "clients/client-cpp/queen_client.hpp:6893"
         },
         {
           "call": "client.locks().get(name)",
           "does": "Who holds it, as json. client.locks() also has acquire, renew and release for a caller that carries the token itself.",
-          "source": "clients/client-cpp/queen_client.hpp:4574"
+          "source": "clients/client-cpp/queen_client.hpp:6478"
         },
         {
           "call": "client.kv(ns).check(key, version)",
           "does": "Assert that a key is at version (0: absent) and write nothing. This is the operation a guard is made of.",
-          "source": "clients/client-cpp/queen_client.hpp:5556"
+          "source": "clients/client-cpp/queen_client.hpp:7588"
         }
       ],
       "inTransaction": [
         {
           "call": ".guard(lock)",
           "does": "The transaction commits only while the lock is still this handle's, judged in the same log entry as everything else in it. commit() throws LockNotHeldError when the handle holds nothing, and the lock must outlive the commit.",
-          "source": "clients/client-cpp/queen_client.hpp:5345"
+          "source": "clients/client-cpp/queen_client.hpp:7359"
         },
         {
           "call": ".kv(ns).check(key, version)",
           "does": "Gate the transaction on a key it does not write. required defaults to true here.",
-          "source": "clients/client-cpp/queen_client.hpp:5241"
+          "source": "clients/client-cpp/queen_client.hpp:7255"
         }
       ],
       "usage": "Lock lock = client.lock(\"daily-report\", 30);       // 30 s lifetime\nif (!lock.acquire(5000)) return;                    // up to 5 s for our turn\nfor (const auto& page : pages) {\n    if (!lock.keep_alive()) break;                  // lost: stop\n    client.transaction()\n        .guard(lock)                                // commits only while the lock is ours\n        .kv(\"reports\").put(page.id, page.body, KvTtl::seconds(86400))\n        .commit();\n}\nlock.release();",
@@ -2697,12 +2717,12 @@
         {
           "call": "client.Ack(ctx, msg, true, queen.AckOptions{ConsumerGroup: group})",
           "does": "Standalone ack: the third argument is a bool, true = completed, false = failed; it cannot send dlq or retry",
-          "source": "clients/client-go/queen.go:93"
+          "source": "clients/client-go/queen.go:97"
         },
         {
           "call": "client.Transaction().Ack(msg, \"dlq\", queen.AckOptions{ConsumerGroup: group, Error: reason}).Commit(ctx)",
           "does": "Any status (completed, failed, retry, dlq) goes through a transaction ack, which takes a string",
-          "source": "clients/client-go/transaction_builder.go:36"
+          "source": "clients/client-go/transaction_builder.go:39"
         }
       ]
     },
@@ -2754,17 +2774,17 @@
         {
           "call": "new Queen({ url, binaryPush: true })",
           "does": "A push, direct or buffered, goes out as one length-prefixed binary body instead of a JSON document. Needs no zstd.",
-          "source": "clients/client-js/client-v2/utils/defaults.js:45"
+          "source": "clients/client-js/client-v2/utils/defaults.js:47"
         },
         {
           "call": "new Queen({ url, binaryPush: true, pushCompression: true })",
           "does": "With binaryPush: each partition's batch is framed as the broker stores it, with message ids minted in the client, and compressed with zstd here; the broker stores those bytes without compressing again. A transaction that pushes sends its pushes the same way. zstd is Node.js's own (node:zlib).",
-          "source": "clients/client-js/client-v2/utils/defaults.js:51"
+          "source": "clients/client-js/client-v2/utils/defaults.js:53"
         },
         {
           "call": "new Queen({ url, framedPop: true })",
           "does": "Pops ask for the stored records (frames=true) and the client unpacks them into the same messages a JSON pop returns: handlers, acks and the consumer loop do not change.",
-          "source": "clients/client-js/client-v2/utils/defaults.js:55"
+          "source": "clients/client-js/client-v2/utils/defaults.js:57"
         }
       ],
       "notes": "All three are off by default, and with them off the client sends and reads JSON as before. They change how messages travel and nothing else: the calls, their results, deduplication and the delivery guarantees stay the same. Binary push and push compression need broker 2.3.0 on EVERY node: a broker up to 2.2.0 answers the binary bodies with 400 and the client does not fall back to JSON, so turn them on after the last node is upgraded. Framed pop is safe against any broker (an older one ignores the request and answers JSON). The client itself stays on JSON for a push that carries a trace id, for a transaction with no push or with a trace id on a push, for a pop of a conflating group, and for a pop that returns encrypted messages, which the broker answers in JSON (up to broker 2.3.0, every pop on a broker that runs with an encryption key). Turn them on when the broker's CPU or the network limits a high message rate; at a few hundred messages a second they change nothing you can measure."
@@ -2775,17 +2795,17 @@
         {
           "call": "Queen(url, binary_push=True)",
           "does": "A push, direct or buffered, goes out as one length-prefixed binary body instead of a JSON document. Needs no zstd.",
-          "source": "clients/client-py/queen/client.py:101"
+          "source": "clients/client-py/queen/client.py:107"
         },
         {
           "call": "Queen(url, binary_push=True, push_compression=True)",
           "does": "With binary_push: each partition's batch is framed as the broker stores it and compressed with zstd in the client; a transaction that pushes sends its pushes the same way. zstd is the standard library's from Python 3.14; before it install the extra: pip install \"queen-mq[zstd]\".",
-          "source": "clients/client-py/queen/client.py:102"
+          "source": "clients/client-py/queen/client.py:108"
         },
         {
           "call": "Queen(url, framed_pop=True)",
           "does": "Pops ask for the stored records (frames=true) and the client unpacks them into the same messages a JSON pop returns. Needs zstd, as above.",
-          "source": "clients/client-py/queen/client.py:103"
+          "source": "clients/client-py/queen/client.py:109"
         }
       ],
       "notes": "All three are off by default, and with them off the client sends and reads JSON as before. They change how messages travel and nothing else: the calls, their results, deduplication and the delivery guarantees stay the same. Binary push and push compression need broker 2.3.0 on EVERY node: a broker up to 2.2.0 answers the binary bodies with 400 and the client does not fall back to JSON, so turn them on after the last node is upgraded. Framed pop is safe against any broker (an older one ignores the request and answers JSON). The client itself stays on JSON for a push that carries a trace id, for a transaction with no push or with a trace id on a push, for a pop of a conflating group, and for a pop that returns encrypted messages, which the broker answers in JSON (up to broker 2.3.0, every pop on a broker that runs with an encryption key). Turn them on when the broker's CPU or the network limits a high message rate; at a few hundred messages a second they change nothing you can measure."
@@ -2796,17 +2816,17 @@
         {
           "call": "queen.New(queen.ClientConfig{URLs: urls, BinaryPush: true})",
           "does": "A push travels as one length-prefixed binary body instead of a JSON document.",
-          "source": "clients/client-go/types.go:92"
+          "source": "clients/client-go/types.go:125"
         },
         {
           "call": "queen.ClientConfig{BinaryPush: true, PushCompression: true}",
           "does": "With BinaryPush: each partition's batch is framed as the broker stores it and compressed with zstd in the client; a transaction that pushes sends its pushes the same way. zstd is a dependency of the module.",
-          "source": "clients/client-go/types.go:104"
+          "source": "clients/client-go/types.go:137"
         },
         {
           "call": "queen.ClientConfig{FramedPop: true}",
           "does": "Pops ask for the stored records (frames=true) and the client unpacks them into the same Message values a JSON pop returns: QueueBuilder.Pop and the consumer loop do not change.",
-          "source": "clients/client-go/types.go:97"
+          "source": "clients/client-go/types.go:130"
         }
       ],
       "notes": "All three are off by default, and with them off the client sends and reads JSON as before. They change how messages travel and nothing else: the calls, their results, deduplication and the delivery guarantees stay the same. Binary push and push compression need broker 2.3.0 on EVERY node: a broker up to 2.2.0 answers the binary bodies with 400 and the client does not fall back to JSON, so turn them on after the last node is upgraded. Framed pop is safe against any broker (an older one ignores the request and answers JSON). The client itself stays on JSON for a push that carries a trace id, for a transaction with no push or with a trace id on a push, for a pop of a conflating group, and for a pop that returns encrypted messages, which the broker answers in JSON (up to broker 2.3.0, every pop on a broker that runs with an encryption key). Turn them on when the broker's CPU or the network limits a high message rate; at a few hundred messages a second they change nothing you can measure."
@@ -2817,17 +2837,17 @@
         {
           "call": "Config::new(url).binary_push(true)",
           "does": "A push travels as one length-prefixed binary body instead of a JSON document.",
-          "source": "clients/client-rust/src/config.rs:268"
+          "source": "clients/client-rust/src/config.rs:316"
         },
         {
           "call": "Config::new(url).binary_push(true).push_compression(true)",
           "does": "With binary_push: each partition's batch is framed as the broker stores it and compressed with zstd in the client; a transaction that pushes sends its pushes the same way. zstd is a dependency of the crate.",
-          "source": "clients/client-rust/src/config.rs:275"
+          "source": "clients/client-rust/src/config.rs:323"
         },
         {
           "call": "Config::new(url).framed_pop(true)",
           "does": "Pops ask for the stored records (frames=true) and the client unpacks them into the same messages a JSON pop returns.",
-          "source": "clients/client-rust/src/config.rs:281"
+          "source": "clients/client-rust/src/config.rs:329"
         }
       ],
       "notes": "All three are off by default, and with them off the client sends and reads JSON as before. They change how messages travel and nothing else: the calls, their results, deduplication and the delivery guarantees stay the same. Binary push and push compression need broker 2.3.0 on EVERY node: a broker up to 2.2.0 answers the binary bodies with 400 and the client does not fall back to JSON, so turn them on after the last node is upgraded. Framed pop is safe against any broker (an older one ignores the request and answers JSON). The client itself stays on JSON for a push that carries a trace id, for a transaction with no push or with a trace id on a push, for a pop of a conflating group, and for a pop that returns encrypted messages, which the broker answers in JSON (up to broker 2.3.0, every pop on a broker that runs with an encryption key). Turn them on when the broker's CPU or the network limits a high message rate; at a few hundred messages a second they change nothing you can measure."
@@ -2838,17 +2858,17 @@
         {
           "call": "new Queen(['url' => $url, 'binaryPush' => true])",
           "does": "A push travels as one length-prefixed binary body instead of a JSON document. Needs no extension.",
-          "source": "clients/client-php/src/Http/HttpClient.php:108"
+          "source": "clients/client-php/src/Http/HttpClient.php:118"
         },
         {
           "call": "new Queen(['url' => $url, 'binaryPush' => true, 'pushCompression' => true])",
           "does": "With binaryPush: each partition's batch is framed as the broker stores it and compressed with zstd in the client; a transaction that pushes sends its pushes the same way. Needs the zstd extension (pecl install zstd): without it the constructor throws.",
-          "source": "clients/client-php/src/Http/HttpClient.php:109"
+          "source": "clients/client-php/src/Http/HttpClient.php:119"
         },
         {
           "call": "new Queen(['url' => $url, 'framedPop' => true])",
           "does": "Pops ask for the stored records (frames=true) and the client unpacks them into the same messages a JSON pop returns. Needs the zstd extension.",
-          "source": "clients/client-php/src/Http/HttpClient.php:110"
+          "source": "clients/client-php/src/Http/HttpClient.php:120"
         },
         {
           "call": "config/queen.php: 'binary_push' => true, 'push_compression' => true, 'framed_pop' => true",
@@ -2864,17 +2884,17 @@
         {
           "call": "ClientConfig config; config.binary_push = true;",
           "does": "A push travels as one length-prefixed binary body instead of a JSON document. Needs no zstd.",
-          "source": "clients/client-cpp/queen_client.hpp:218"
+          "source": "clients/client-cpp/queen_client.hpp:270"
         },
         {
           "call": "config.push_compression = true;",
           "does": "With binary_push: each partition's batch is framed as the broker stores it and compressed with zstd in the client. Compile with -DQUEEN_CLIENT_ZSTD and link -lzstd: zstd is opt-in at build time.",
-          "source": "clients/client-cpp/queen_client.hpp:225"
+          "source": "clients/client-cpp/queen_client.hpp:277"
         },
         {
           "call": "config.framed_pop = true;",
           "does": "Pops ask for the stored records (frames=true) and the client unpacks them into the same messages a JSON pop returns. Needs the same build flag and library.",
-          "source": "clients/client-cpp/queen_client.hpp:230"
+          "source": "clients/client-cpp/queen_client.hpp:282"
         }
       ],
       "notes": "All three are off by default, and with them off the client sends and reads JSON as before. They change how messages travel and nothing else: the calls, their results, deduplication and the delivery guarantees stay the same. Binary push and push compression need broker 2.3.0 on EVERY node: a broker up to 2.2.0 answers the binary bodies with 400 and the client does not fall back to JSON, so turn them on after the last node is upgraded. Framed pop is safe against any broker (an older one ignores the request and answers JSON). The client itself stays on JSON for a push that carries a trace id, for a transaction with no push or with a trace id on a push, for a pop of a conflating group, and for a pop that returns encrypted messages, which the broker answers in JSON (up to broker 2.3.0, every pop on a broker that runs with an encryption key). Turn them on when the broker's CPU or the network limits a high message rate; at a few hundred messages a second they change nothing you can measure."
@@ -2887,12 +2907,12 @@
         {
           "call": "const read = await queen.queue(q).fetch(['p1', 'p2'], { offsets, maxBytes })",
           "does": "Every record of the named partitions, from the oldest kept one (or offsets[name]) up to where each ended at the first read. Answers a Map of name to { partition, records: [{ offset, transactionId, payload, ts }], highWatermark, logStartOffset, nextOffset }. maxBytes caps one request's payload bytes (default 8 MiB).",
-          "source": "clients/client-js/client-v2/builders/QueueBuilder.js:653"
+          "source": "clients/client-js/client-v2/builders/QueueBuilder.js:865"
         },
         {
           "call": "const { partitions, safeTime } = await queen.queue(q).changedSince(since)",
           "does": "The partitions written at or after since (a Date, epoch ms or ISO string; null = every partition), every page, in creation order: { name, id, lastOffset, logStart, lastWriteAt }.",
-          "source": "clients/client-js/client-v2/builders/QueueBuilder.js:665"
+          "source": "clients/client-js/client-v2/builders/QueueBuilder.js:877"
         }
       ],
       "notes": "Neither call takes a lease, moves a cursor or needs an ack: two readers asking the same question get the same answer, and no consumer group notices them. fetch reads each partition up to where it ended when the call first read it, asks for 1000 partitions per request and asks again until each one is read; a partition whose start retention deleted is read from its oldest kept record (the raw route answers an offset below logStartOffset with OFFSET_OUT_OF_RANGE and no records, so a hand-written loop from offset 0 reads nothing there). A partition nobody wrote, or of a queue that does not exist, answers no records and no partitions. safeTime is the broker's clock: pass it as the next since and never compare it with the local clock. Use these for replay, audit, rebuilding an entity from its partition, or a sink that keeps its own position; use pop or consume for work that must be done once."
@@ -2903,12 +2923,12 @@
         {
           "call": "read = await queen.queue(q).fetch(['p1', 'p2'], offsets={...}, max_bytes=...)",
           "does": "Every record of the named partitions, from the oldest kept one (or offsets[name]) up to where each ended at the first read. Answers a dict of name to {'partition', 'records': [{'offset', 'transactionId', 'payload', 'ts'}], 'highWatermark', 'logStartOffset', 'nextOffset'}.",
-          "source": "clients/client-py/queen/builders/queue_builder.py:660"
+          "source": "clients/client-py/queen/builders/queue_builder.py:854"
         },
         {
           "call": "changed = await queen.queue(q).changed_since(since)",
           "does": "{'partitions': [...], 'safeTime': ...}: the partitions written at or after since (a datetime, naive = UTC, or an ISO string; None = every partition), every page, in creation order.",
-          "source": "clients/client-py/queen/builders/queue_builder.py:683"
+          "source": "clients/client-py/queen/builders/queue_builder.py:877"
         }
       ],
       "notes": "Neither call takes a lease, moves a cursor or needs an ack: two readers asking the same question get the same answer, and no consumer group notices them. fetch reads each partition up to where it ended when the call first read it, asks for 1000 partitions per request and asks again until each one is read; a partition whose start retention deleted is read from its oldest kept record (the raw route answers an offset below logStartOffset with OFFSET_OUT_OF_RANGE and no records, so a hand-written loop from offset 0 reads nothing there). A partition nobody wrote, or of a queue that does not exist, answers no records and no partitions. safeTime is the broker's clock: pass it as the next since and never compare it with the local clock. Use these for replay, audit, rebuilding an entity from its partition, or a sink that keeps its own position; use pop or consume for work that must be done once."
@@ -2919,12 +2939,12 @@
         {
           "call": "read, err := client.Queue(q).Fetch(ctx, []string{\"p1\", \"p2\"}, queen.FetchOptions{Offsets: offsets, MaxBytes: n})",
           "does": "Every record of the named partitions up to where each ended at the first read: map[string]FetchedPartition{Records []FetchedRecord{Offset int64, TransactionID, Payload json.RawMessage, Ts time.Time}, HighWatermark, LogStartOffset, NextOffset}. Offsets stay int64 (decoded from the raw body).",
-          "source": "clients/client-go/offset_reads.go:157"
+          "source": "clients/client-go/offset_reads.go:160"
         },
         {
           "call": "changed, err := client.Queue(q).ChangedSince(ctx, since)",
           "does": "ChangedPartitions{Partitions []ChangedPartition{Name, ID, LastOffset, LogStart, LastWriteAt}, SafeTime time.Time}: the partitions written at or after since (zero time.Time = every partition), every page.",
-          "source": "clients/client-go/offset_reads.go:279"
+          "source": "clients/client-go/offset_reads.go:282"
         }
       ],
       "notes": "Neither call takes a lease, moves a cursor or needs an ack: two readers asking the same question get the same answer, and no consumer group notices them. fetch reads each partition up to where it ended when the call first read it, asks for 1000 partitions per request and asks again until each one is read; a partition whose start retention deleted is read from its oldest kept record (the raw route answers an offset below logStartOffset with OFFSET_OUT_OF_RANGE and no records, so a hand-written loop from offset 0 reads nothing there). A partition nobody wrote, or of a queue that does not exist, answers no records and no partitions. safeTime is the broker's clock: pass it as the next since and never compare it with the local clock. Use these for replay, audit, rebuilding an entity from its partition, or a sink that keeps its own position; use pop or consume for work that must be done once."
@@ -2935,17 +2955,17 @@
         {
           "call": "let read = queen.queue(q).fetch([\"p1\", \"p2\"]).await?;",
           "does": "Every record of the named partitions, from the oldest kept one, up to where each ended at the first read: HashMap<String, FetchedPartition> { records: Vec<FetchRecord> { offset, transaction_id, payload, ts }, high_watermark, log_start_offset, next_offset }.",
-          "source": "clients/client-rust/src/reads.rs:218"
+          "source": "clients/client-rust/src/reads.rs:219"
         },
         {
           "call": "queen.queue(q).fetch_with([\"p1\"], FetchOptions::new().offset(\"p1\", next).max_bytes(n)).await?",
           "does": "fetch from given offsets, with a cap on one request's payload bytes (default 8 MiB).",
-          "source": "clients/client-rust/src/reads.rs:228"
+          "source": "clients/client-rust/src/reads.rs:229"
         },
         {
           "call": "let changed = queen.queue(q).changed_since(since).await?;",
           "does": "ChangedPartitions { partitions: Vec<ChangedPartition>, safe_time: String }. since: an ISO &str/String, a SystemTime, Since::All, or an Option of those (None = all).",
-          "source": "clients/client-rust/src/reads.rs:373"
+          "source": "clients/client-rust/src/reads.rs:374"
         }
       ],
       "notes": "Neither call takes a lease, moves a cursor or needs an ack: two readers asking the same question get the same answer, and no consumer group notices them. fetch reads each partition up to where it ended when the call first read it, asks for 1000 partitions per request and asks again until each one is read; a partition whose start retention deleted is read from its oldest kept record (the raw route answers an offset below logStartOffset with OFFSET_OUT_OF_RANGE and no records, so a hand-written loop from offset 0 reads nothing there). A partition nobody wrote, or of a queue that does not exist, answers no records and no partitions. safeTime is the broker's clock: pass it as the next since and never compare it with the local clock. Use these for replay, audit, rebuilding an entity from its partition, or a sink that keeps its own position; use pop or consume for work that must be done once."
@@ -2956,12 +2976,12 @@
         {
           "call": "$read = $queen->queue($q)->fetch(['p1', 'p2'], $offsets, $maxBytes);",
           "does": "Every record of the named partitions, from the oldest kept one (or $offsets[name]) up to where each ended at the first read: an array keyed by partition name of ['partition', 'records' => [['offset', 'transactionId', 'payload', 'ts']], 'highWatermark', 'logStartOffset', 'nextOffset']. A numeric-looking name comes back as an integer array key; 'partition' keeps the string.",
-          "source": "clients/client-php/src/Builders/QueueBuilder.php:639"
+          "source": "clients/client-php/src/Builders/QueueBuilder.php:811"
         },
         {
           "call": "$changed = $queen->queue($q)->changedSince($since);",
           "does": "['partitions' => [...], 'safeTime' => ...]: the partitions written at or after $since (DateTimeInterface or ISO string; null = every partition), every page, in creation order.",
-          "source": "clients/client-php/src/Builders/QueueBuilder.php:655"
+          "source": "clients/client-php/src/Builders/QueueBuilder.php:827"
         }
       ],
       "notes": "Neither call takes a lease, moves a cursor or needs an ack: two readers asking the same question get the same answer, and no consumer group notices them. fetch reads each partition up to where it ended when the call first read it, asks for 1000 partitions per request and asks again until each one is read; a partition whose start retention deleted is read from its oldest kept record (the raw route answers an offset below logStartOffset with OFFSET_OUT_OF_RANGE and no records, so a hand-written loop from offset 0 reads nothing there). A partition nobody wrote, or of a queue that does not exist, answers no records and no partitions. safeTime is the broker's clock: pass it as the next since and never compare it with the local clock. Use these for replay, audit, rebuilding an entity from its partition, or a sink that keeps its own position; use pop or consume for work that must be done once."
@@ -2972,12 +2992,12 @@
         {
           "call": "auto read = client.queue(q).fetch({\"p1\", \"p2\"}, options);",
           "does": "Every record of the named partitions up to where each ended at the first read: std::map<std::string, FetchedPartition> { records (offset, transaction_id, payload json, ts), high_watermark, log_start_offset, next_offset }. FetchOptions has offsets (std::map) and max_bytes.",
-          "source": "clients/client-cpp/queen_client.hpp:7277"
+          "source": "clients/client-cpp/queen_client.hpp:9603"
         },
         {
           "call": "auto changed = client.queue(q).changed_since(since);",
           "does": "ChangedPartitions { partitions, safe_time }: since is an ISO string (empty = every partition) or a system_clock::time_point. With several URLs and no affinity strategy in C++, the requests of one read can reach different nodes.",
-          "source": "clients/client-cpp/queen_client.hpp:7288"
+          "source": "clients/client-cpp/queen_client.hpp:9614"
         }
       ],
       "notes": "Neither call takes a lease, moves a cursor or needs an ack: two readers asking the same question get the same answer, and no consumer group notices them. fetch reads each partition up to where it ended when the call first read it, asks for 1000 partitions per request and asks again until each one is read; a partition whose start retention deleted is read from its oldest kept record (the raw route answers an offset below logStartOffset with OFFSET_OUT_OF_RANGE and no records, so a hand-written loop from offset 0 reads nothing there). A partition nobody wrote, or of a queue that does not exist, answers no records and no partitions. safeTime is the broker's clock: pass it as the next since and never compare it with the local clock. Use these for replay, audit, rebuilding an entity from its partition, or a sink that keeps its own position; use pop or consume for work that must be done once."

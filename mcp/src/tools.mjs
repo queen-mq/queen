@@ -335,7 +335,7 @@ function check(args) {
   traps = [...traps].sort((a, b) => (rank.get(b.id) ?? 0) - (rank.get(a.id) ?? 0) || SEVERITY[a.severity] - SEVERITY[b.severity]);
   const order = topic ? `those about "${topic}" first` : "most damaging first";
   return ok(
-    `Queen 2 checklist for ${LABEL[language]} code: ${traps.length} items, ${order}. Check every item against the code, fix what applies, and cite the id.\n\n` +
+    `QueenMQ checklist for ${LABEL[language]} code: ${traps.length} items, ${order}. Check every item against the code, fix what applies, and cite the id.\n\n` +
       traps.map((t, i) => formatTrap(t, language, i + 1)).join("\n\n"),
   );
 }
@@ -532,7 +532,7 @@ const TOOLS = [
     name: "check",
     title: "Queen trap checklist",
     description:
-      "The checklist of known Queen 2 traps for code in one language: mistakes that lose, stall or duplicate messages, and behaviour that looks like a bug but is not. Call it before you finish writing or reviewing Queen code and check every item against the code. `language: \"kafka\"` lists the traps for Kafka clients pointed at Queen. `topic` puts the matching items first.",
+      "The checklist of known QueenMQ traps for code in one language: mistakes that lose, stall or duplicate messages, and behaviour that looks like a bug but is not. Call it before you finish writing or reviewing Queen code and check every item against the code. `language: \"kafka\"` lists the traps for Kafka clients pointed at Queen. `topic` puts the matching items first.",
     inputSchema: {
       type: "object",
       properties: {
@@ -577,7 +577,7 @@ const TOOLS = [
     name: "setup",
     title: "Set up a Queen feature",
     description:
-      "Step-by-step setup for one Queen feature: KV state, timers, locks and semaphores, stream processing, ephemeral queues (request/reply), the binary wire forms of the SDKs for high message rates (binary push, push compression, framed pop), Kafka clients through the Kafka facade, the Postgres source (tables into queues), the Postgres sink (queues into tables), and the S3 sink (queues into object storage). Returns the docs for it, the exact calls in the given language's SDK, and the traps that apply. Call with no feature to list them.",
+      "Step-by-step setup for one Queen feature: namespaces (what one application owns, and what moves between sub-clusters), KV state, timers, locks and semaphores, stream processing, ephemeral queues (request/reply), the binary wire forms of the SDKs for high message rates (binary push, push compression, framed pop), Kafka clients through the Kafka facade, the Postgres source (tables into queues), the Postgres sink (queues into tables), and the S3 sink (queues into object storage). Returns the docs for it, the exact calls in the given language's SDK, and the traps that apply. Call with no feature to list them.",
     inputSchema: {
       type: "object",
       properties: {
@@ -673,7 +673,7 @@ export function agentsMd() {
 export function listResources() {
   return {
     resources: [
-      { uri: AGENTS_URI, name: "AGENTS.md", title: "Queen primer for coding agents", description: "The Queen 2 model and its traps, for an AGENTS.md file.", mimeType: "text/markdown" },
+      { uri: AGENTS_URI, name: "AGENTS.md", title: "Queen primer for coding agents", description: "The QueenMQ model and its traps, for an AGENTS.md file.", mimeType: "text/markdown" },
       ...bundle.pages.map((p) => ({ uri: p.url, name: p.slug || "home", title: p.title, description: p.description, mimeType: "text/markdown" })),
     ],
   };

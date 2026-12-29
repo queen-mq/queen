@@ -1,5 +1,12 @@
 [
   {
+    "feature": "namespaces",
+    "title": "Namespaces and sub-clusters",
+    "pages": ["writing-applications/namespaces"],
+    "related": ["architecture/sub-clusters", "manage/sub-clusters", "writing-applications/transactions"],
+    "words": "namespace namespaces sub-cluster sub-clusters subcluster scale scaling out move alias home group"
+  },
+  {
     "feature": "kv",
     "title": "KV state",
     "pages": ["writing-applications/kv-locks-timers"],

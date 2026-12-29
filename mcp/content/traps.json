@@ -58,8 +58,8 @@
     ],
     "severity": "breaks",
     "symptom": "Messages you pushed never arrive, and no exception or error status told you.",
-    "cause": "POST /api/v1/push answers 201 with one verdict per item, in input order: status queued (stored, with its offset), duplicate (the partition already holds this transactionId inside the dedup window; nothing written) or error (refused, nothing written, no offset; for example pushes to one partition that exceed the 96 MiB entry limit). One push is not atomic across items. Go's Push returns err == nil with a per-item Status; the Python SDK and the released JS SDK (1.x) raise only for the 1.x status `failed`, so a 2.0 `error` item passes silently.",
-    "fix": "Read the status of every item and retry or report the error ones, with the same transactionId. When several messages must land together or not at all, push them in one transaction.",
+    "cause": "POST /api/v1/push answers 201 with one verdict per item, in input order: status queued (stored, with its offset), duplicate (the partition already holds this transactionId inside the dedup window; nothing written) or error (refused, nothing written, no offset; for example pushes to one partition that exceed the 96 MiB entry limit). One push is not atomic across items. JavaScript throws when the broker refused an item, and so do Python (`PushRejectedError`) and PHP (`PushRejectedException`) in the clients released with broker 3.0. Go, Rust and C++ return err == nil or Ok with each item's status. Before those releases Python and PHP said nothing, and the buffers of all but JavaScript dropped a refused item without a word; now a buffer sends it again five times, then drops it, counts it (droppedMessages) and reports it.",
+    "fix": "Read the status of every item and retry or report the error ones, with the same transactionId. With buffered pushes, set the buffer's error callback (onBufferError, on_buffer_error). When several messages must land together or not at all, push them in one transaction.",
     "code": {
       "js": "const res = await queen.queue('orders').partition('customer-42')\n  .push([{ transactionId: 'order-9137-created', data: { orderId: 9137 } }])\nconst refused = res.filter((r) => r.status === 'error')",
       "go": "res, err := client.Queue(\"orders\").Partition(\"customer-42\").\n\tPush(map[string]interface{}{\"orderId\": 9137}).TransactionID(\"order-9137-created\").Execute(ctx)\nif err != nil {\n\treturn err\n}\nfor _, r := range res {\n\tif r.Status == \"error\" {\n\t\t// not stored: retry with the same TransactionID\n\t}\n}",
@@ -80,8 +80,8 @@
     ],
     "severity": "breaks",
     "symptom": "Code treats a commit as done because nothing threw, but the ack, pushes, KV writes and timers were not written and the input comes back; or a branch on `ack_rejected` never runs.",
-    "cause": "POST /api/v1/transaction answers 200 for a commit (success: true) and for a rollback (success: false, reason, error, empty results). All six SDKs return the response for reason kv_precondition (a once or required KV gate found its marker: the step already happened) and throw or return an error for every other reason. The broker checks acks, then pushes, positions, KV and timers, and the first refusal decides the reason, so a repeated step that also pushes a deterministic transactionId rolls back as duplicate (thrown) before its once gate is reached. A fenced ack that fails is rejected_ack in 2.x; the 1.x spelling ack_rejected, still in some SDK comments and the Rust protocol crate, is never sent.",
-    "fix": "Check success on every commit result. kv_precondition or duplicate: the step already happened, so ack the input on its own. rejected_ack: do not retry; the lease is gone and the message goes to whoever holds it. reserved: retry. A 503 (retry, timeout, no_leader) is not a rollback: the outcome is unknown, so retry with the same ids.",
+    "cause": "POST /api/v1/transaction answers 200 for a commit (success: true) and for a rollback (success: false, reason, error, empty results). All six SDKs return the response for reason kv_precondition (a once or required KV gate found its marker: the step already happened) and throw or return an error for every other reason. The broker checks acks, then pushes, positions, KV and timers, and the first refusal decides the reason, so a repeated step that also pushes a deterministic transactionId rolls back as duplicate (thrown) before its once gate is reached. A fenced ack that fails is rejected_ack; the 1.x spelling ack_rejected is never sent. When the step touches two sub-clusters (broker 3.0) a duplicate and a lost gate both answer cross_vote_no, `error` begins with the cause (duplicate:, kv_precondition:), and commit() throws.",
+    "fix": "Check success on every commit result. kv_precondition or duplicate: the step already happened, so ack the input on its own. rejected_ack: do not retry; the lease is gone and the message goes to whoever holds it. reserved and cross_vote_busy: retry. cross_vote_no: act on the cause its error begins with. A 503 (retry, timeout, no_leader, outcome_unknown) is not a rollback: the outcome is unknown, so retry with the same ids.",
     "code": {
       "js": "// inside consume(...) with .autoAck(false)\ntry {\n  const res = await queen.transaction()\n    .ack(message, 'completed', { consumerGroup: 'mailer' })\n    .queue('emails').push([{ transactionId: `welcome-${userId}`, data: mail }])\n    .once('welcome', String(userId), { ttl: '7d' })\n    .commit()\n  if (res.success === false) await queen.ack(message, 'completed', { group: 'mailer' }) // kv_precondition\n} catch (err) {\n  if (err.reason === 'duplicate') await queen.ack(message, 'completed', { group: 'mailer' })\n  else if (err.reason !== 'rejected_ack') await queen.ack(message, 'failed', { group: 'mailer', error: err.message })\n}",
       "go": "resp, err := client.Transaction().\n\tAck(msg, \"completed\", queen.AckOptions{ConsumerGroup: \"mailer\"}).\n\tKV(queen.KVPutIfAbsentOp(\"welcome\", userID, true, queen.TTL(7*24*time.Hour), queen.KVWriteOptions{Required: true})).\n\tCommit(ctx)\nif err == nil && resp.IsKVPrecondition() {\n\t// already done: ack the input on its own\n\tclient.Ack(ctx, msg, true, queen.AckOptions{ConsumerGroup: \"mailer\"})\n}",
@@ -141,7 +141,7 @@
     "severity": "breaks",
     "symptom": "One poison message is redelivered forever and holds up its partition, while the dead-letter queue stays empty.",
     "cause": "The retry budget is one counter per partition and group, and only an ack with status failed spends it: retryLimit (3) failed acks redeliver, and the next one files the message in the DLQ (or drops it when the DLQ is off). An expired lease (a crash, an OOM, a handler that hangs) redelivers the batch with deliveryAttempt + 1 and spends nothing.",
-    "fix": "Catch what you can and ack it failed, or dlq to dead-letter it now. Read deliveryAttempt on the message and dead-letter it yourself past a threshold (the Go and Rust clients do not expose deliveryAttempt yet).",
+    "fix": "Catch what you can and ack it failed, or dlq to dead-letter it now. Read deliveryAttempt on the message and dead-letter it yourself past a threshold (in Rust, pop_one_with_attempt() returns it beside the message).",
     "code": {
       "js": "// after pop(), or in consume(...) with .autoAck(false)\nif (message.deliveryAttempt > 5) {\n  await queen.ack(message, 'dlq', { group: 'workers', error: 'gave up after 5 deliveries' })\n}",
       "python": "if message.get('deliveryAttempt', 1) > 5:\n    await queen.ack(message, 'dlq', {'group': 'workers', 'error': 'gave up after 5 deliveries'})",
@@ -179,17 +179,14 @@
   },
   {
     "id": "lease-extend-dead-lease-200",
-    "title": "Extending a dead lease answers HTTP 200 with success: false, and some SDKs report it as renewed",
+    "title": "Extending a dead lease answers HTTP 200 with success: false",
     "applies": [
-      "http",
-      "go",
-      "python",
-      "js"
+      "http"
     ],
     "severity": "breaks",
     "symptom": "A renewal loop reports success while the messages are already on their way to another worker.",
-    "cause": "POST /api/v1/lease/:leaseId/extend always answers 200 with {leaseId, success, renewed, newExpiresAt}. A lease that expired, or that an ack or nack released, renews nothing: success false, renewed 0, newExpiresAt null. Go's Renew, Python's renew and the released JS SDK (1.x) set success from the HTTP status alone.",
-    "fix": "Over HTTP, check success (or renewed > 0). In the SDKs, treat a missing newExpiresAt (null in JS and Python, a zero time.Time in Go) as not renewed: stop working on that batch and expect a redelivery.",
+    "cause": "POST /api/v1/lease/:leaseId/extend always answers 200 with {leaseId, success, renewed, newExpiresAt}. A lease that expired, or that an ack or nack released, renews nothing: success false, renewed 0, newExpiresAt null. The SDKs read the body for you and report success: false.",
+    "fix": "Check success (or renewed > 0), never the status alone. On success: false stop working on that batch and expect a redelivery.",
     "code": {
       "js": "const r = await queen.renew(message)\nif (!r.newExpiresAt) { /* lease is gone: stop, the message will be redelivered */ }",
       "go": "rs, err := client.Renew(ctx, msg)\nif err != nil || len(rs) == 0 || rs[0].NewExpiresAt.IsZero() {\n\t// lease is gone\n}",
@@ -209,12 +206,11 @@
     "title": "With autoAck off, an error that escapes the handler stops the worker instead of nacking",
     "applies": [
       "go",
-      "python",
-      "js"
+      "python"
     ],
     "severity": "breaks",
     "symptom": "After one failure a consumer goes quiet; the failed batch stays leased until the lease expires, comes back, and never reaches the DLQ.",
-    "cause": "With autoAck(false) the SDK does not settle messages. In Go and Python, and in the released JS SDK (1.x), an error the handler returns or throws ends that worker's loop without a nack.",
+    "cause": "With autoAck(false) the SDK does not settle messages. In Go and Python an error the handler returns or throws ends that worker's loop without a nack. (The JavaScript client nacks the message and goes on.)",
     "fix": "Catch every error inside the handler and settle each message yourself: the transaction's ack on success, an ack with failed (spends a retry) or dlq otherwise; on rejected_ack do nothing, the lease is gone. Never let the error escape.",
     "code": {
       "js": "await queen.queue('payments').group('billing').autoAck(false).each()\n  .consume(async (message) => {\n    try {\n      await queen.transaction()\n        .ack(message, 'completed', { consumerGroup: 'billing' })\n        .kv.put('orders', String(message.data.orderId), { status: 'paid' }, { ttl: '30d' })\n        .commit()\n    } catch (err) {\n      if (err.reason !== 'rejected_ack') {\n        await queen.ack(message, 'failed', { group: 'billing', error: err.message })\n      }\n    }\n  })",
@@ -273,6 +269,38 @@
     ]
   },
   {
+    "id": "namespace-is-what-moves",
+    "title": "A queue's namespace, its KV ns and its lock's namespace are separate names, and each moves on its own",
+    "applies": [
+      "all"
+    ],
+    "severity": "surprise",
+    "symptom": "After an operator moved an application to another sub-cluster its steps got slower, answer cross_vote_no or cannot be linked; or a queue made after the move sits in the old place.",
+    "cause": "From broker 3.0 each namespace lives in one sub-cluster and moves as a whole. A queue configured with .namespace('shop'), state under KV ns 'carts' and a lock without a namespace are three places: moving shop leaves the other two behind, and every step then crosses. A queue that a push creates takes the part of its name before the first dot as its namespace, and one configured without a namespace is in the default one, which cannot move by itself. A push never creates a queue in a namespace that has left the tenant's home.",
+    "fix": "Give the application one name and use it for all three: .namespace('shop') when you create the queue, 'shop' as the KV ns, and the namespace option of the lock. Create each queue of it with configure, not by its first push. For names that already differ, an operator can bind them with aliases (PUT /api/v1/namespaces/<ns>/aliases) before a move. Use lowercase letters, digits, '.', '_' and '-': other names cannot move.",
+    "source": [
+      "https://queenmq.com/writing-applications/namespaces/",
+      "https://queenmq.com/manage/sub-clusters/",
+      "server/src/namespaces.rs"
+    ]
+  },
+  {
+    "id": "transaction-over-two-sub-clusters",
+    "title": "A transaction whose queues and keys live in two sub-clusters is all or nothing, but slower and with other answers",
+    "applies": [
+      "all"
+    ],
+    "severity": "breaks",
+    "symptom": "After a namespace has moved, a commit takes about three times as long, throws cross_vote_no where it returned kv_precondition, is refused with cross_step_unsupported, or overwrites a value that a condition should have protected.",
+    "cause": "Over two sub-clusters (broker 3.0) the step is a two-phase commit. A duplicate and a lost gate answer 200 with reason cross_vote_no, without failedIndex, kvReason or the current value. A link, a KV read of a key the step also writes and a part over 1 MiB are refused. A KV condition (putIfAbsent, expect) without required: true is not checked there: the write applies.",
+    "fix": "Keep in one namespace what commits together all day. Put required: true on every KV condition in a transaction (once() and .guard(lock) do). Retry cross_vote_busy, and treat cross_vote_no by the cause its error begins with: duplicate or kv_precondition means the step already happened.",
+    "source": [
+      "https://queenmq.com/reference/transaction/#over-two-sub-clusters",
+      "https://queenmq.com/writing-applications/transactions/",
+      "server/src/rsm/planner/cross.rs"
+    ]
+  },
+  {
     "id": "kv-standalone-rate-limit",
     "title": "Standalone KV and timer calls are rate-limited per tenant and node; KV writes inside a transaction have their own, higher rate",
     "applies": [
@@ -312,13 +340,13 @@
   },
   {
     "id": "queue-options-without-effect",
-    "title": "priority, ttl, maxSize and minPopWaitTime are accepted and stored, and do nothing in 2.0",
+    "title": "priority, ttl, maxSize and minPopWaitTime are accepted and stored, and do nothing",
     "applies": [
       "all"
     ],
     "severity": "surprise",
     "symptom": "Priorities, TTLs and size caps are ignored.",
-    "cause": "POST /api/v1/configure stores these options and the 2.0 broker never reads them.",
+    "cause": "POST /api/v1/configure stores these options and the broker never reads them.",
     "fix": "To drop old messages use maxWaitTimeSeconds, or retentionEnabled with retentionSeconds or completedRetentionSeconds. For the same delay on every message use delayedProcessing (seconds).",
     "source": [
       "https://queenmq.com/writing-applications/queues/",
@@ -556,6 +584,25 @@
     ]
   },
   {
+    "id": "feed-stream-and-a-namespace-move",
+    "title": "A feed stream's saved position does not survive the move of its namespace",
+    "applies": [
+      "js",
+      "python",
+      "go",
+      "rust"
+    ],
+    "severity": "breaks",
+    "symptom": "After an operator moved a namespace to another sub-cluster, a stream built with fromFeed runs without errors and gets nothing, or gets messages again.",
+    "cause": "The position is a place in the log of the sub-cluster the namespace lived in. In the new one the same number is another place, or one that does not exist yet, and the feed answers 200 with no entries. A feed that names neither queues nor a namespace reads the tenant's home sub-cluster only.",
+    "fix": "Stop the stream before the move and note the time. After the move start it with reset: true on run() and since: <that time> on fromFeed, and let its function accept a message twice. Give fromFeed a namespace on a cluster with several sub-clusters. A stream over a queue (Stream.from(queen.queue(...))) keeps its place: its position is a consumer group's.",
+    "source": [
+      "https://queenmq.com/writing-applications/streams/",
+      "https://queenmq.com/manage/sub-clusters/",
+      "server/src/rsm/facade/real/phase2/feed.rs"
+    ]
+  },
+  {
     "id": "kafka-consumers-skip-leases-share-position",
     "title": "Kafka consumers read by offset: no leases, retries or DLQ, and their commits move the shared group position",
     "applies": [
@@ -646,13 +693,13 @@
   },
   {
     "id": "js-legacy-stream-api",
-    "title": "JS: queen.stream() and queen.consumer() are the 1.x streaming API, and the 2.0 broker has no routes for them",
+    "title": "JS: queen.stream() and queen.consumer() are the 1.x streaming API, and the broker has no routes for them",
     "applies": [
       "js"
     ],
     "severity": "breaks",
     "symptom": "A consumer built with queen.consumer(...) or queen.stream(...) gets errors from /api/v1/stream/poll, /ack or /seek instead of messages.",
-    "cause": "Both builders still call /api/v1/stream/*, which Queen 2.0 does not serve. Stream processing in 2.0 is the Stream runtime, which reads a queue as a consumer group.",
+    "cause": "Both builders still call /api/v1/stream/*, which no broker serves since 2.0. Stream processing is the Stream runtime, which reads a queue as a consumer group.",
     "fix": "Build streams with Stream.from(queen.queue(name)) and its operators; see setup(feature: \"streams\").",
     "code": {
       "js": "import { Queen, Stream } from 'queen-mq'\nconst stream = await Stream.from(queen.queue('events'))\n  .windowTumbling({ seconds: 60 })\n  // ...operators and a sink, as in setup(feature: \"streams\", language: \"js\")"
