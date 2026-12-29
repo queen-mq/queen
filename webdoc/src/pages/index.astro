@@ -1,178 +1,267 @@
 ---
 /**
- * The landing page, in the console's frame. Its first screen: the hero (the
- * line, the promise, the way in, and from 1400 px up the promise in code:
- * HeroCode.astro), then two cards: why a kernel (the README's five lines, what
- * it replaces and what you keep) and why trust it (what backs the claims, with
- * the conditions, and the limit).
+ * The landing page: a first screen with a cluster of 60 brokers and the
+ * messages a second it carried, then one picture a section: one commit for a
+ * whole step, how a cluster grows, how speed does not fall with the queues,
+ * what it replaces, the tests, the console, and how to start.
  *
- * Under the first screen, the README's body in the README's order: the console,
- * every feature with its docs page, why partitions are for ordering, one step
- * and one commit, the benchmarks, and how to run a node. Those words are read
- * from README.md (src/lib/readme.ts); the first screen's are src/lib/home.ts.
- * The markdown twin (index.md.ts) reads both. Elements marked `data-md` are the
- * ones scripts/check-markdown.mjs looks for in dist/index.md.
+ * Its words are src/lib/home.ts, its numbers home-runs.ts, its programs
+ * home-code.ts (cut out of the tutorials that run them), its tests
+ * home-tests.ts, its look src/styles/home.css, and what moves
+ * src/scripts/home/. The markdown twin (index.md.ts) reads the same modules.
+ * Elements marked `data-md` are the ones scripts/check-markdown.mjs looks for
+ * in dist/index.md.
  */
+import "@fontsource-variable/jost";
+import "../styles/home.css";
 import BaseLayout from "../layouts/BaseLayout.astro";
-import TourFrame from "../components/tour/TourFrame.astro";
-import Ico from "../components/tour/Ico.astro";
-import HeroCode from "../components/tour/HeroCode.astro";
-import Screenshot from "../components/Screenshot.astro";
-import Fig from "../components/Fig.astro";
-import Figure from "../components/Figure.astro";
+import Command from "../components/home/Command.astro";
+import logo from "../assets/queenmq-logo.svg?raw";
 import { config } from "virtual:nimbus/config";
-import { HOME_TITLE, hero, trust, why } from "../lib/home";
-import { CONSOLE_NUMBERS, benchmarks, consoleWords, features, oneStep, ordering, runNode } from "../lib/readme";
+import {
+  HOME_TITLE, begin, checkPage, cluster, commit, faults, foot, hero, less, nav, scale, speed, tests, theConsole, withLinks,
+} from "../lib/home";
+import { APART, GROW, KAFKA, LANGUAGES, MOVE, REPLACES, TOGETHER, paint, paintLines } from "../lib/home-code";
+import { LAST, RUNS } from "../lib/home-runs";
 
-const consoleSays = consoleWords();
-const featureList = features();
-const order = ordering();
-const step = oneStep();
-const bench = benchmarks();
-const run = runNode();
+const [apart, together, grow, move, kafka] = await Promise.all([
+  paintLines(APART),
+  paintLines(TOGETHER),
+  paint(GROW),
+  paint(MOVE),
+  paint(KAFKA),
+]);
+const replaced = await Promise.all(less.items.map(async (x) => ({ ...x, program: await paint(REPLACES[x.id]) })));
+const languages = await Promise.all(LANGUAGES.map(async (l) => ({ ...l, program: await paint(l.program) })));
+const tabs = [...languages.map((l) => ({ label: l.label, language: true })), { label: begin.kafka.label, language: false }];
+const { wide, phone } = theConsole.picture;
 ---
 
 <BaseLayout title={HOME_TITLE} description={config.description}>
-  <TourFrame>
-    <div class="ov">
-      <div class="hero">
-        <div class="hero-text">
-          <p class="eyebrow" data-md>{hero.eyebrow}</p>
-          <h1 data-md>{hero.headline}</h1>
-          <p class="lead" data-md>{hero.lead.text.join(" ")}<b>{hero.lead.close}</b></p>
-          <div class="btns">
-            <a class="btn one" href={hero.primary.href}>{hero.primary.label}</a>
-            <a class="btn two" href={hero.secondary.href}>{hero.secondary.label}</a>
-            <a class="btn three" href={config.github} target="_blank" rel="noopener">GitHub →</a>
-          </div>
-          <p class="hero-more" data-md>{hero.talk.label} <a href={hero.talk.href}>{hero.talk.more} ›</a></p>
-        </div>
-        <HeroCode />
-      </div>
-      <div class="row two-one">
-        <section class="card why" aria-labelledby="why">
-          <h2 class="ctitle" id="why" data-md><Ico name="system" />{why.title}</h2>
-          <div class="lines">
-            {why.lines.map((l) => <p data-md>{l}</p>)}
-          </div>
-          <div class="trade">
-            <p data-md><b>{why.replaces.label}</b> {why.replaces.text}</p>
-            <p data-md><b>{why.keeps.label}</b> {why.keeps.text}</p>
-          </div>
-        </section>
-        <section class="card trust" aria-labelledby="trust">
-          <h2 class="ctitle" id="trust" data-md><Ico name="check" />{trust.title}</h2>
-          {
-            trust.rows.map((r) => (
-              <a href={r.href}>
-                <b>{r.title}</b>
-                <div class="d" data-md>{r.body}</div>
-                <Ico name="right" />
-              </a>
-            ))
-          }
-        </section>
-      </div>
-    </div>
+  <div class="home">
+    <nav class="nav" aria-label="Site">
+      <a class="logo" href="/" aria-label="QueenMQ" set:html={logo} />
+      {nav.map((l) => <a href={l.href}>{l.label}</a>)}
+      <button type="button" data-search-trigger aria-label="Search" title="Search (⌘K)"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6" /><path d="M12.4 12.4 16.2 16.2" /></svg></button>
+      <button type="button" id="theme" aria-label="Light or dark" title="Light or dark"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="9" cy="9" r="7" /><path d="M9 2a7 7 0 0 1 0 14z" fill="currentColor" stroke="none" /></svg></button>
+    </nav>
 
-    <section class="sec" aria-labelledby="console">
-      <div class="split">
-        <div class="say">
-          <h2 id="console" data-md>The console</h2>
-          <p data-md set:html={consoleSays.html} />
-          <dl class="facts">
+    <main id="main-content">
+      <section class="hero">
+        <div class="halves">
+          <h1 data-md>{hero.title[0]}<br /> {hero.title[1]}</h1>
+          <div class="pitch">
+            <p data-md>{hero.lead}</p>
+            <p data-md>{hero.news}</p>
+            <Command text={hero.run} />
+          </div>
+        </div>
+        <figure class="cluster">
+          <canvas id="cluster" role="img" aria-label={cluster.alt}></canvas>
+          <fieldset class="sizes" id="sizes">
+            <legend class="sr">{cluster.sizes}</legend>
             {
-              CONSOLE_NUMBERS.map((n) => (
-                <>
-                  <dt>{n.name}</dt>
-                  <dd>{n.value}</dd>
-                </>
+              RUNS.map((r) => (
+                <label>
+                  <input type="radio" name="size" value={r.groups} checked={r === LAST} />
+                  <span>{r === LAST ? `${r.brokers} brokers` : r.brokers}</span>
+                </label>
               ))
             }
-          </dl>
-        </div>
-        <Screenshot
-          src="console-overview"
-          alt="The QueenMQ console's Overview: a three-node cluster with 10.4 million partitions and 4.26 billion messages stored, taking about 1.15 million messages a second"
-        />
-      </div>
-    </section>
+          </fieldset>
+          <figcaption class="halves">
+            <div>
+              <p class="rate" id="rate" data-md>{LAST.say}</p>
+              <p class="since"><span id="since">0</span> {cluster.since}</p>
+            </div>
+            <div class="about">
+              <p id="run" data-md>{LAST.how}</p>
+              <p id="tell" aria-live="polite">{cluster.tell} <button type="button" id="halt">{cluster.stop}</button></p>
+            </div>
+          </figcaption>
+        </figure>
+      </section>
 
-    <section class="sec" aria-labelledby="features">
-      <h2 id="features" data-md>Features</h2>
-      <div class="feats">
-        {
-          featureList.map((f) => (
-            <a class="feat" href={f.href}>
-              <div data-md set:html={f.html} />
-              <Ico name="right" />
-            </a>
-          ))
-        }
-      </div>
-    </section>
-
-    <section class="sec" aria-labelledby="ordering">
-      <div class="split">
-        <div class="say">
-          <h2 id="ordering" data-md>{order.title}</h2>
-          <p data-md set:html={order.html} />
-          <a class="more" href="/introduction/model/">The model <Ico name="right" /></a>
-        </div>
-        <Fig id="kafka-vs-queen" />
-      </div>
-    </section>
-
-    <section class="sec" aria-labelledby="step">
-      <div class="split">
-        <div class="say">
-          <h2 id="step" data-md>{step.title}</h2>
-          <p data-md set:html={step.html} />
-          <a class="more" href="/writing-applications/transactions/">Transactions <Ico name="right" /></a>
-        </div>
-        <Fig id="one-step-one-commit" />
-      </div>
-    </section>
-
-    <section class="sec" aria-labelledby="benchmarks">
-      <div class="split">
-        <div class="say">
-          <h2 id="benchmarks" data-md>Benchmarks</h2>
-          <p data-md set:html={bench.lead.html} />
-          <a class="more" href="/benchmarks/">Full details <Ico name="right" /></a>
-        </div>
-        <div class="chart">
-          <Figure id="benchmarks/readme-queen-e2e" />
-        </div>
-      </div>
-      <div class="nums">
-        {
-          bench.figures.map((b) =>
-            b.href ? (
-              <a class="num" href={b.href}>
-                <span class="fig">{b.figure}</span>
-                <div class="t" data-md set:html={b.html} />
-              </a>
-            ) : (
-              <div class="num">
-                <span class="fig">{b.figure}</span>
-                <div class="t" data-md set:html={b.html} />
+      <section class="sec" id="commit">
+        <header class="halves">
+          <h2 data-md>{commit.title}</h2>
+          <p data-md>{commit.text}</p>
+        </header>
+        <div class="bench halves">
+          {
+            [
+              { side: "a", title: commit.apart, code: apart },
+              { side: "b", title: commit.together, code: together },
+            ].map((x) => (
+              <div class={`side ${x.side} panel`}>
+                <h3 data-md>{x.title}</h3>
+                <div class="code">
+                  <pre><code set:html={x.code} /></pre>
+                  <div class="cut"><b>{commit.line}</b><span class="grip" aria-hidden="true"></span></div>
+                </div>
+                <div class="out">
+                  <svg class="q4" viewBox="5.5 5.5 89 89" aria-hidden="true"></svg>
+                  <div><p class="got"></p><p class="say"></p></div>
+                </div>
               </div>
-            ),
-          )
-        }
-      </div>
-    </section>
+            ))
+          }
+          <label class="sr" for="cut">{commit.slider}</label>
+          <input class="sr" id="cut" type="range" min="0" max="8" step="1" value="4" />
+        </div>
+        <p class="fine" data-md set:html={withLinks(commit.fine)} />
+      </section>
 
-    <section class="run" aria-labelledby="run">
-      <h2 id="run" data-md>{run.title}</h2>
-      <pre><code>{run.commands.join("\n")}</code></pre>
-      <p data-md set:html={run.after.html} />
-      <div class="btns">
-        <a class="btn one" href={hero.primary.href}>{hero.primary.label}</a>
-        <a class="btn two" href={hero.secondary.href}>{hero.secondary.label}</a>
-        <a class="btn three" href={config.github} target="_blank" rel="noopener">GitHub →</a>
-      </div>
-    </section>
-  </TourFrame>
+      <section class="sec" id="scale">
+        <header class="halves">
+          <h2 data-md>{scale.title}</h2>
+          <p data-md>{scale.text}</p>
+        </header>
+        <div class="pair halves">
+          <div class="chart">
+            <p class="read"><span id="growth-say">{scale.chart.title}</span><span class="muted">{scale.chart.conditions}</span></p>
+            <svg id="growth" role="img" aria-label={scale.alt}></svg>
+          </div>
+          <div class="panel">
+            <h3 data-md>{scale.grow}</h3>
+            <pre tabindex="0"><code set:html={grow} /></pre>
+            <h3 data-md>{scale.move}</h3>
+            <pre tabindex="0"><code set:html={move} /></pre>
+            <p data-md>{scale.after}</p>
+          </div>
+        </div>
+        <p class="fine" data-md>{scale.fine}</p>
+      </section>
+
+      <section class="sec" id="speed">
+        <header class="halves">
+          <h2 data-md>{speed.title}</h2>
+          <p data-md>{speed.text}</p>
+        </header>
+        <div class="chart">
+          <p class="read"><span id="chart-say">{speed.chart.title}</span><span class="muted">{speed.chart.conditions}</span></p>
+          <svg id="chart" role="img" aria-label={speed.alt}></svg>
+        </div>
+        <dl class="facts">
+          {speed.facts.map((f) => <div><dt data-md>{f.words}</dt><dd data-md>{f.figure}</dd></div>)}
+        </dl>
+        <p class="fine" data-md set:html={withLinks(speed.fine)} />
+      </section>
+
+      <section class="sec" id="less">
+        <header class="halves">
+          <h2 data-md>{less.title}</h2>
+          <p data-md>{less.text}</p>
+        </header>
+        <ul class="swap">
+          {
+            replaced.map((x) => (
+              <li class={x.id === less.open ? "on" : undefined}>
+                <button type="button" aria-expanded={x.id === less.open ? "true" : "false"}>{x.name}</button>
+                <div class="why">
+                  <p data-md>{x.text}</p>
+                  <pre tabindex="0"><code set:html={x.program} /></pre>
+                  <a href={checkPage(x.href, x.name)}>{less.more}</a>
+                </div>
+              </li>
+            ))
+          }
+        </ul>
+      </section>
+
+      <section class="sec" id="tests">
+        <header class="halves">
+          <h2 data-md>{tests.title}</h2>
+          <p data-md>{tests.text}</p>
+        </header>
+        <div class="proof">
+          <ul class="faults" id="faults">
+            {faults.map((f) => <li><button type="button">{f.name}<span>{f.tests}</span></button></li>)}
+          </ul>
+          <div>
+            <svg id="rings" role="img" aria-label={tests.alt}></svg>
+            <p id="ring-say" aria-live="polite"><b>{tests.held}</b> {tests.pick}</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="sec" id="console">
+        <header class="halves">
+          <h2 data-md>{theConsole.title}</h2>
+          <p data-md>{theConsole.text}</p>
+        </header>
+        <figure class="shot">
+          <picture>
+            <source media="(max-width: 520px)" srcset={phone.src} width={phone.width} height={phone.height} />
+            <img src={wide.src} width={wide.width} height={wide.height} loading="lazy" alt={theConsole.alt} />
+          </picture>
+          <figcaption data-md>{theConsole.caption}</figcaption>
+        </figure>
+      </section>
+
+      <section class="sec" id="start">
+        <header class="halves">
+          <h2 data-md>{begin.title}</h2>
+          <p data-md>{begin.text}</p>
+        </header>
+        <div class="begin halves">
+          <div class="how">
+            <h3 data-md>{begin.run.title}</h3>
+            <Command text={hero.run} />
+            <p data-md>{begin.run.after}</p>
+            <h3 data-md>{begin.write.title}</h3>
+            <p data-md set:html={withLinks(begin.write.after)} />
+            <h3 data-md>{begin.agent.title}</h3>
+            <Command text={begin.agent.command} />
+            <p data-md>{begin.agent.after}</p>
+          </div>
+          <div class="langs">
+            <div role="tablist" aria-label={begin.languages}>
+              {
+                tabs.map((t, i) => (
+                  <button
+                    type="button"
+                    role="tab"
+                    id={`t${i}`}
+                    aria-controls={`p${i}`}
+                    aria-selected={i ? "false" : "true"}
+                    tabindex={i ? -1 : undefined}
+                    data-sdk={t.language ? "" : undefined}
+                    set:text={t.label}
+                  />
+                ))
+              }
+            </div>
+            {
+              languages.map((l, i) => (
+                <div role="tabpanel" id={`p${i}`} aria-labelledby={`t${i}`} hidden={i > 0}>
+                  <Command text={l.install} />
+                  <div class="prog">
+                    <button type="button" data-copy-code>Copy</button>
+                    <pre tabindex="0"><code set:html={l.program} /></pre>
+                  </div>
+                </div>
+              ))
+            }
+            <div role="tabpanel" id={`p${languages.length}`} aria-labelledby={`t${languages.length}`} hidden>
+              <p data-md>{begin.kafka.text}</p>
+              <div class="prog">
+                <button type="button" data-copy-code>Copy</button>
+                <pre tabindex="0"><code set:html={kafka} /></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <p data-md set:html={withLinks(foot.text)} />
+      <nav aria-label="More">{foot.links.map((l) => <a href={l.href}>{l.label}</a>)}</nav>
+    </footer>
+  </div>
 </BaseLayout>
+
+<script>
+  import "../scripts/home/main";
+</script>

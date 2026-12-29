@@ -1,0 +1,13 @@
+---
+/** A command with its Copy button. One that needs two lines breaks between words. */
+import { paintCommand } from "@/lib/home-code";
+
+interface Props {
+  text: string;
+}
+
+const { text } = Astro.props;
+const html = await paintCommand(text);
+---
+
+<div class="cmd"><code set:html={html} /><button type="button" data-copy={text}>Copy</button></div>

@@ -48,6 +48,6 @@ Run `pnpm verify` in `webdoc/` before finishing any docs pass:
 
 - **Titles (`check-seo.mjs`):** `<title>` must be 30–65 characters including `" | QueenMQ"` (10 chars), so keep frontmatter `title` between 20 and 55 characters and unique across the site.
 - **Prose (`check-prose.mjs`):** Zero em dashes in docs, figures, landing page, and tour copy.
-- **Landing page parity (`check-markdown.mjs`):** Keep first-screen copy in `src/lib/home.ts` and lower-page copy in `README.md` (via `src/lib/readme.ts`) so `index.astro` and `index.md.ts` stay in sync.
+- **Landing page parity (`check-markdown.mjs`):** Keep the landing page's words in `src/lib/home.ts` (its numbers in `home-runs.ts`, its programs in `home-code.ts`) so `index.astro` and `index.md.ts` stay in sync, and mark what the page says with `data-md`.
 - **Agent brief (`check-brief.mjs`):** `dist/llms-brief.txt` must stay under 30 KB and include every page `digest`.
 - **Freshness (`check-sourceoftruth.mjs`):** Keep `sourceOfTruth` lists intact and accurate when updating pages.

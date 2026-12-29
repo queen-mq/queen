@@ -44,6 +44,8 @@ digest: >-
 # waits, it does not die): facade/groups.rs returns a fetch's records with their room in the answers
 # budget; planner/push.rs answers a push into a queue being deleted 503 retry and creates no
 # partition under a name still being swept. Nothing this page states changes.
+# Edited 2026-12-29 for one sentence, on what the homepage shows since 3.0. The sources above were NOT
+# read again: that day push.rs (2 commits), groups.rs (13) and cluster.rs (2) were newer than the page.
 ---
 
 QueenMQ is an open-source distributed messaging kernel written in Rust, replicated with Raft, and built at Smartness. You can use it for decoupled event pipelines, request/reply, and stream processing, with built-in atomic transactions that let you strip out coordination glue from your services and let the broker handle it instead.
@@ -76,4 +78,4 @@ Every code snippet in these docs is pulled from a real test program that runs ag
 
 ## Try it
 
-The fastest overview is the [homepage](/): every feature in one list, linked straight to its docs page. When you're ready to start a broker locally and build your first app, jump into [Writing applications](/writing-applications/).
+The fastest overview is the [homepage](/), and the [map](/map/) has every feature, linked straight to its docs page. When you're ready to start a broker locally and build your first app, jump into [Writing applications](/writing-applications/).

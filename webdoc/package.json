@@ -37,6 +37,7 @@
     "clsx": "^2.1.1",
     "mermaid": "^12.3.0",
     "satteri": "~0.10.5",
+    "shiki": "^4.6.0",
     "tailwind-merge": "^3.7.0"
   },
   "devDependencies": {

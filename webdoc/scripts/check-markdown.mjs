@@ -38,8 +38,8 @@
  *      against the MDX globals registry in `src/components.ts`.
  *   5. **The landing page reaches the corpus.** `/` is a hand-written
  *      `index.astro`, not a `docs` entry, so nothing above sees it;
- *      `src/pages/index.md.ts` transcribes its copy by hand. This asserts the
- *      transcription still matches, which is what keeps the duplication safe.
+ *      `src/pages/index.md.ts` writes the same words for it. This asserts that
+ *      nothing the page says is missing there.
  *
  * Run after `pnpm build` (`pnpm verify` does).
  */
@@ -397,18 +397,16 @@ for (const source of pages) {
 
 // 5. The landing page, which no content entry covers.
 //
-// `src/pages/index.astro` and `src/pages/index.md.ts` both render the copy in
-// `src/lib/home.ts` and the README's words of `src/lib/readme.ts`, so they
-// cannot drift in what they say. What can still go
+// `src/pages/index.astro` and `src/pages/index.md.ts` both render the words of
+// `src/lib/home.ts`, so they cannot drift in what they say. What can still go
 // wrong is a block the page shows and the twin forgets. The page marks every
 // element whose text must reach the markdown with `data-md`; this reads the
-// built page and looks for each one in `dist/index.md` and the corpus. Links
-// inside a marked element are page furniture and are left out.
+// built page and looks for each one in `dist/index.md` and the corpus. A link
+// inside a marked element is part of its sentence: its words have to be there.
 
 /** Markup, emphasis, entities and line wrapping removed, so HTML and markdown compare. */
 function flatten(text) {
   return text
-    .replace(/<a\b[^>]*>[\s\S]*?<\/a>/g, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/&#39;|&#x27;|&apos;/g, "'")
     .replace(/&quot;/g, '"')
@@ -436,7 +434,7 @@ if (!existsSync(HOME_HTML)) {
   const prose = (md) => md.replace(/^```[^\n]*\n[\s\S]*?^```[ \t]*$/gm, " ").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
   const flatHome = flatten(prose(readFileSync(HOME_MARKDOWN, "utf8")));
   const flatCorpus = corpus ? flatten(prose(corpus)) : null;
-  const marked = [...html.matchAll(/<(h1|h2|h3|p|div)\b[^>]*\bdata-md\b[^>]*>([\s\S]*?)<\/\1>/g)];
+  const marked = [...html.matchAll(/<(h1|h2|h3|p|div|dt|dd|figcaption)\b[^>]*\bdata-md\b[^>]*>([\s\S]*?)<\/\1>/g)];
   if (marked.length < 10) {
     fail("src/pages/index.astro", `only ${marked.length} elements marked data-md: the probe expects the page's copy to be marked`);
   }

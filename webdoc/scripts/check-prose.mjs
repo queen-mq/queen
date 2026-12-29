@@ -30,6 +30,8 @@ const TARGETS = [
   // Figure specs: their alt, caption and labels are printed on the page and
   // carried into the markdown twin.
   { dir: join(WEBDOC, "src", "figures"), exts: [".ts"] },
+  // What the homepage's pictures say when a reader touches them.
+  { dir: join(WEBDOC, "src", "scripts", "home"), exts: [".ts"] },
 ];
 
 /** Authored here, and carrying copy rather than only code. */
@@ -41,9 +43,11 @@ const FILES = [
   join(WEBDOC, "src", "lib", "map.ts"),
   join(WEBDOC, "src", "lib", "figure-markdown.ts"),
   join(WEBDOC, "src", "lib", "home.ts"),
-  // The homepage's frame and the README's words it adds (the docs page of each feature).
-  join(WEBDOC, "src", "lib", "tour.ts"),
+  join(WEBDOC, "src", "lib", "home-runs.ts"),
+  join(WEBDOC, "src", "lib", "home-code.ts"),
+  // The features of the homepage's markdown twin, and the frame the homepage had until 3.0.
   join(WEBDOC, "src", "lib", "readme.ts"),
+  join(WEBDOC, "src", "lib", "tour.ts"),
   join(WEBDOC, "src", "components", "tour", "TourFrame.astro"),
   join(WEBDOC, "src", "components", "tour", "LangChip.astro"),
 ];

@@ -6,27 +6,29 @@
  * collection, so it gets this route instead, and `llms-full.txt.ts` prepends
  * the same block so the corpus opens with what the product is.
  *
- * The words come from the modules the page itself renders, `src/lib/home.ts`
- * (the first screen), `src/lib/readme.ts` (the README's body under it) and
- * `src/lib/tour.ts` (the hero's code), so the two cannot disagree. After the
- * page's words come the facts an agent asks for next: how to add a client in
- * each language, and where to read next. The `scripts/check-markdown.mjs`
- * probe still reads the built page and fails when an element marked `data-md`
- * is missing here.
+ * The words, numbers and programs come from the modules the page itself
+ * renders (src/lib/home.ts, home-runs.ts, home-code.ts), so the two cannot
+ * disagree. What the page draws is written out here: its charts as tables, its
+ * rings as a list. After the page's words come the facts an agent asks for
+ * next: every feature with its docs page, as the README lists them, and where
+ * to read on. The `scripts/check-markdown.mjs` probe reads the built page and
+ * fails when an element marked `data-md` is missing here.
  */
 
 import { config } from "virtual:nimbus/config";
-import { HOME_SUMMARY as SUMMARY, book, closing, hero, nextSection, start, trust, why } from "@/lib/home";
-import { SDK_LANGS } from "@/lib/book-code";
-import { CONSOLE_NUMBERS, benchmarks, consoleWords, features, oneStep, ordering, runNode } from "@/lib/readme";
-import { heroStep } from "@/lib/tour";
+import {
+  GITHUB, HOME_SUMMARY as SUMMARY, begin, book, closing, commit, faults, foot, hero, less, scale, speed, start, tests, theConsole,
+} from "@/lib/home";
+import { APART, GROW, KAFKA, LANGUAGES, MOVE, REPLACES, TOGETHER, type Program } from "@/lib/home-code";
+import { GROWTH, RUNS, SPEED, count, type Point } from "@/lib/home-runs";
+import { features } from "@/lib/readme";
 
 export const prerender = true;
 
 const url = (path: string) => (config.site ? new URL(path, config.site).href : path);
 
 /** The page's `<h1>`, verbatim. */
-export const HOME_HEADLINE = hero.headline;
+export const HOME_HEADLINE = hero.title.join(" ");
 
 /** One line describing the page, for the index and corpus rows that list it. */
 export const HOME_SUMMARY = SUMMARY;
@@ -38,64 +40,79 @@ export const HOME_SUMMARY = SUMMARY;
  */
 export function homepageBody(): string {
   const lines: string[] = [];
-  const link = (l: { label: string; href: string }) => `[${l.label}](${url(l.href)})`;
+  const say = (...paragraphs: string[]) => {
+    // A link in the words is a path of the site: whole here, where nobody is on it.
+    for (const p of paragraphs) lines.push(p.replace(/\]\((\/[^)]*)\)/g, (_, path: string) => `](${url(path)})`), "");
+  };
+  const code = ({ lang, text }: Program) => lines.push(`\`\`\`${lang}`, text, "```", "");
+  const command = (text: string) => code({ lang: "bash", text });
+  const list = (items: string[]) => say(items.map((x) => `- ${x}`).join("\n"));
+  const table = (head: string[], rows: string[][]) =>
+    say([head, head.map(() => "---"), ...rows].map((r) => `| ${r.join(" | ")} |`).join("\n"));
 
-  lines.push(`*${hero.eyebrow}*`, "");
-  lines.push(`${hero.lead.text.join(" ")} **${hero.lead.close}**`, "");
-  lines.push(
-    [
-      link(hero.primary),
-      link(hero.secondary),
-      "[GitHub](https://github.com/queen-mq/queen)",
-    ].join(" · "),
-    "",
+  say(hero.lead, hero.news);
+  command(hero.run);
+  table(["Brokers", "Measured", "The run"], RUNS.map((r) => [String(r.brokers), r.say, r.how]));
+
+  say(`## ${commit.title}`, commit.text, `### ${commit.apart}`);
+  code(APART);
+  say(`### ${commit.together}`);
+  code(TOGETHER);
+  say(commit.outcome, commit.fine);
+
+  say(`## ${scale.title}`, scale.text, `${scale.chart.title} (${scale.chart.conditions}):`);
+  list(GROWTH.flatMap((line) => line.runs.map((r) => r.how)));
+  say(`### ${scale.grow}`);
+  code(GROW);
+  say(`### ${scale.move}`);
+  code(MOVE);
+  say(scale.after, scale.fine);
+
+  const point = (p?: Point) => (p ? `${Math.round(p[0])} ms with ${p[1]} cores` : "not measured");
+  say(`## ${speed.title}`, speed.text, `${speed.chart.title}, at ${speed.chart.conditions}:`);
+  table(
+    ["Queues", "QueenMQ", "Kafka 4.3.1"],
+    SPEED.map((r) => [count(r.queues), point(r.queen), r.lost ? "does not carry the load" : point(r.kafka)]),
   );
-  lines.push(`${hero.talk.label} [${hero.talk.more}](${url(hero.talk.href)})`, "");
+  list(speed.facts.map((f) => `**${f.figure}** ${f.words}`));
+  say(speed.fine);
 
-  // The hero's window: the promise in code, in JavaScript; its docs page has the step in every language.
-  const step = heroStep();
-  lines.push(`One step, one commit, in JavaScript ([${hero.code.more.toLowerCase()} in every language](${url(step.href)})):`, "");
-  lines.push("```js", step.js, "```", "");
+  say(`## ${less.title}`, less.text);
+  for (const x of less.items) {
+    say(`### ${x.name}`, x.text);
+    code(REPLACES[x.id]);
+    say(`[${less.more}](${x.href})`);
+  }
 
-  // The first screen's two cards, as the page shows them.
-  lines.push(`## ${why.title}`, "");
-  for (const l of why.lines) lines.push(l, "");
-  lines.push(`**${why.replaces.label}** ${why.replaces.text}`, "");
-  lines.push(`**${why.keeps.label}** ${why.keeps.text}`, "");
+  say(`## ${tests.title}`, tests.text, `**${tests.held}** By what went wrong:`);
+  list(faults.map((f) => `${f.name}: ${f.tests}`));
 
-  lines.push(`## ${trust.title}`, "");
-  for (const r of trust.rows) lines.push(`- **${link({ label: r.title, href: r.href })}**: ${r.body}`);
-  lines.push("");
+  say(`## ${theConsole.title}`, theConsole.text, `${theConsole.caption} ${theConsole.alt}`);
 
-  // Under the first screen, the README's body, in its order.
-  lines.push("## The console", "", consoleWords().md, "");
-  for (const n of CONSOLE_NUMBERS) lines.push(`- ${n.name}: ${n.value}`);
-  lines.push("");
+  say(`## ${begin.title}`, begin.text, `### ${begin.run.title}`);
+  command(hero.run);
+  say(begin.run.after, `### ${begin.write.title}`, begin.write.after);
+  const [first, ...others] = LANGUAGES;
+  say(`${first.label}:`);
+  command(first.install);
+  code(first.program);
+  say("The same step in every language: [transactions](/writing-applications/transactions/). To add the client:");
+  for (const l of others) {
+    say(`${l.label}${l.needs ? `, ${l.needs}` : ""}:`);
+    command(l.install);
+  }
+  say(`${begin.kafka.label}:`, begin.kafka.text);
+  code(KAFKA);
+  say(`### ${begin.agent.title}`);
+  command(begin.agent.command);
+  say(begin.agent.after);
 
-  lines.push("## Features", "");
-  for (const f of features()) lines.push(`- ${f.md} ([docs](${url(f.href)}))`);
-  lines.push("");
+  say("## Features");
+  list(features().map((f) => `${f.md} ([docs](${url(f.href)}))`));
 
-  const order = ordering();
-  lines.push(`## ${order.title}`, "", order.md, "");
-  const one = oneStep();
-  lines.push(`## ${one.title}`, "", one.md, "");
-
-  const bench = benchmarks();
-  lines.push("## Benchmarks", "", bench.lead.md, "");
-  for (const b of bench.figures) lines.push(`- ${b.md}`);
-  lines.push("", link({ label: "Full details", href: "/benchmarks/" }), "");
-
-  // A reader of the markdown has no language picker: every language's command.
-  const run = runNode();
-  lines.push(`## ${run.title}`, "", "```bash", ...run.commands, "```", "", run.after.md, "", "Or add the client in another language:", "");
-  for (const l of SDK_LANGS) lines.push(`${l.label}:`, "", "```bash", l.install, "```", "");
-
-  lines.push("## Where to go from here", "");
-  lines.push(`**[${book.title}](${url(book.href)})**: ${book.body}`, "");
-  for (const x of start) lines.push(`- [${x.title}](${url(x.href)}): ${x.body}`);
-  lines.push("", "Using a coding agent? Add the MCP server:", "", "```bash", nextSection.mcp, "```");
-  lines.push("", `**${closing}**`);
+  say("## Where to go from here", `**[${book.title}](${book.href})**: ${book.body}`);
+  list(start.map((x) => `[${x.title}](${url(x.href)}): ${x.body}`));
+  say(`The code: [${GITHUB.label}](${GITHUB.href}). ${foot.text}`, `**${closing}**`);
 
   return lines.join("\n").trim();
 }

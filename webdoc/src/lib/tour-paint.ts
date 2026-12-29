@@ -10,6 +10,7 @@
  */
 
 import type { SdkId } from "./book-code";
+import { escapeHtml } from "./home";
 
 export type PaintLang = SdkId | "sh";
 
@@ -57,8 +58,6 @@ function lexer(lang: PaintLang): RegExp {
 
 const LEXERS = new Map<PaintLang, RegExp>();
 const RUN: Record<string, string> = { s: "s", k: "k", f: "f", g: "f", p: "p" };
-
-export const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 function paint(code: string, lang: PaintLang): string {
   let re = LEXERS.get(lang);

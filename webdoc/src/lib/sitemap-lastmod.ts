@@ -12,28 +12,29 @@ import { join } from "node:path";
  * teaches a crawler to ignore the field; one that moves only when a page does
  * tells it which pages to fetch again.
  *
- * The homepage is `src/pages/index.astro`, its first screen's copy in
- * `src/lib/home.ts` and the rest read from the repository's README.md
- * (`src/lib/readme.ts`), drawn in the console's frame. It takes the newest of
- * its sources. A file git does not know yet (a page written but not committed)
+ * The homepage is `src/pages/index.astro`, with its words, numbers, programs
+ * and tests in `src/lib/home*.ts`. It takes the newest of its sources (its
+ * markdown twin adds the features of the repository's README.md). A file git
+ * does not know yet (a page written but not committed)
  * takes its modification time. A shallow clone has no history to read, so it gets no
  * dates at all rather than wrong ones; CI checks out with `fetch-depth: 0`
  * for the same reason.
  */
 
-/** The repository's README, outside webdoc/: the homepage under its first screen. */
+/** The repository's README, outside webdoc/: the features of the homepage's twin. */
 const README = "../README.md";
-/** The homepage and its frame. Directories hold every file under them. */
+/** The homepage. Directories hold every file under them. */
 const HOME_SOURCES = [
   "src/pages/index.astro",
   "src/lib/home.ts",
+  "src/lib/home-code.ts",
+  "src/lib/home-runs.ts",
+  "src/lib/home-tests.ts",
   "src/lib/readme.ts",
   README,
-  "src/lib/tour.ts",
-  "src/lib/tour-paint.ts",
-  "src/components/tour",
-  "src/styles/tour.css",
-  "src/scripts/tour.client.ts",
+  "src/components/home",
+  "src/scripts/home",
+  "src/styles/home.css",
 ];
 const DOCS_DIR = "src/content/docs";
 

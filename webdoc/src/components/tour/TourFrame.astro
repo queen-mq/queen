@@ -1,5 +1,11 @@
 ---
 /**
+ * NO PAGE USES THIS. It was the homepage's frame until 3.0, and it still builds
+ * with the files that only it uses: the rest of this folder, src/lib/tour.ts,
+ * src/lib/tour-paint.ts, src/styles/tour.css and src/scripts/tour.client.ts. A
+ * page that takes it up again needs the hash of its inline script back in
+ * public/_headers (scripts/check-seo.mjs says which).
+ *
  * The console's frame, for the homepage: a top bar (the word, the proof in one
  * capsule, the code language, the site's pages, search, theme), the page, and
  * what floats over it (the language menu, the keys). Until 2026-12-10 it also
@@ -18,10 +24,22 @@ import "../../styles/tour.css";
 import wordmark from "../../assets/queenmq-wordmark.svg?raw";
 import { SITE_NAV } from "@/lib/site-nav";
 import { SDK_LANGS } from "@/lib/book-code";
-import { capsule, capsuleHref } from "@/lib/home";
 import { PROGRAMS } from "@/lib/tour";
 import Ico from "./Ico.astro";
 import LangChip from "./LangChip.astro";
+
+/**
+ * The top bar's capsule: the release and the proof in four words, a link to
+ * the benchmarks. A narrower window drops the last ones (`hideBelow`, in px:
+ * what the bar holds, measured).
+ */
+const capsuleHref = "/benchmarks/";
+const capsule: { key: string; value: string; hideBelow?: 1460 | 900 }[] = [
+  { key: "Version", value: "2.12" },
+  { key: "Jepsen", value: "568 passed" },
+  { key: "3 nodes", value: "3M msg/s", hideBelow: 900 },
+  { key: "In production", value: "Smartness", hideBelow: 1460 },
+];
 
 /** The site's pages a narrower bar drops first; a phone keeps Docs alone. */
 const OPTIONAL = new Set(["Patterns", "Compare", "Benchmarks"]);

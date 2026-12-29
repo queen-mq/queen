@@ -113,6 +113,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0.0-smartness.1): server/Cargo.toml's version moves to
 # 3.0.0-smartness.1, server/server.json with it. The page names server.json as the version's source
 # and 1.88 as the minimum Rust version: neither changes.
+# sourceOfTruth re-read 2026-12-29 (the homepage for 3.0): webdoc/package.json names shiki, which the site
+# already had through Astro, for the colours of the homepage's code, and webdoc/scripts/check-prose.mjs also
+# reads the new homepage's files, which this page does not list. The verify script and the checks the gate
+# sentence names are unchanged. Nothing this page states changes.
 ---
 
 QueenMQ is one repository with one Rust binary at its center: the broker, which links the proxy and

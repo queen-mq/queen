@@ -8,18 +8,20 @@
  * step. It shows from 1400 px up, where its lines fit beside the words
  * (src/styles/tour.css); below that the hero is the words alone.
  */
-import { hero } from "@/lib/home";
 import { heroStep } from "@/lib/tour";
 
 const { variants, href } = heroStep();
+
+/** The window's bar: what the step does, the worker that runs it, and the way to the step in the docs. */
+const bar = { label: "commit", title: "fulfillment: one step, one commit", more: "The step" };
 ---
 
 <div class="hero-code" data-pagefind-ignore>
   <div class="bar">
     <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-    <b>{hero.code.label}</b>
-    <span class="t">{hero.code.title}</span>
-    <a href={href}>{hero.code.more} ›</a>
+    <b>{bar.label}</b>
+    <span class="t">{bar.title}</span>
+    <a href={href}>{bar.more} ›</a>
   </div>
   {
     variants.map((v) =>
