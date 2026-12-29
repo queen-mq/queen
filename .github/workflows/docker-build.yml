@@ -192,7 +192,9 @@ jobs:
           for reg in $REGISTRIES; do
             echo "$reg/queen:$VERSION"
             echo "$reg/queen:sha-$SHA"
-            echo "$reg/queen:latest"
+            # A version with a "-" (3.0.0-smartness.1) is a pre-release: whoever
+            # pulls `latest` stays on the last release.
+            case "$VERSION" in *-*) ;; *) echo "$reg/queen:latest" ;; esac
           done
           echo "TAGS_EOF"
         } >> $GITHUB_OUTPUT
