@@ -17,6 +17,17 @@
 //! that holds a queue the shard leaves whole are scanned, as an unsharded
 //! read scans everything.
 //!
+//! A namespace moves between raft groups, and a reader keeps its position. So
+//! the positions of a namespace go on from group to group
+//! ([`FeedNumbers`]): `position = start + seq`, and one below `start` is of
+//! the group the namespace came from. That group reads on from the copy it
+//! keeps (`QUEEN_MOVE_KEEP_S`), in the order of its log, and ends with the
+//! position from which this one goes on, past the entries that brought the
+//! copy ([`FeedAt`]). A reader sees each message once and in one order through
+//! any number of moves, and is told so when a copy it still needs is gone.
+//! Until 2026-12-29 the number was taken for a place in the new group's log:
+//! messages were skipped or read twice, without an error.
+//!
 //! The leader of a cluster never serves it. A node that leads the tenant's
 //! raft group answers 421 with the followers to ask instead, so the only work
 //! a reader costs the leader is that answer. `QUEEN_FEED_ON_LEADER=true` lifts
@@ -32,7 +43,11 @@ use serde_json::{json, Value};
 use super::json_out::{push_payload, push_str};
 use super::{read_error, ApiOut, RaftFacade, ReqCtx, RsmError};
 use crate::frames::{unpack_frames_ref, uuid_bytes_to_string};
+use crate::namespaces::{WrongGroup, DEFAULT, FEED_BEFORE, FEED_GONE, WRONG_GROUP};
 use crate::obs::panic_policy::LockExt;
+use crate::rsm::moving::{FeedEnd, FeedNumbers, OwnerState, FEED_MARGIN};
+use crate::rsm::owner::namespace_of_config;
+use crate::rsm::planner::catalog::owner_row_committed;
 use crate::rsm::planner::timers::iso_us;
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::qlog::{
@@ -42,7 +57,7 @@ use crate::rsm::qlog::{
 use crate::rsm::replicator::Replicator;
 use crate::rsm::store::heed_store::HeedStore;
 use crate::rsm::store::rows::PartitionRow;
-use crate::rsm::store::{Store, TypedReads};
+use crate::rsm::store::{Reads, Store, TypedReads};
 
 /// Payload bytes one answer carries when the call names no `maxBytes`.
 const DEFAULT_MAX_BYTES: usize = 1 << 20;
@@ -142,6 +157,114 @@ enum Start {
 }
 
 use crate::rsm::route::cond::{self, Cond, Rules, Subject};
+
+/// What this group's rows say of the feed a call asks for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Asked {
+    numbers: FeedNumbers,
+    /// Its queues came by different moves: each has its own numbers. Those of
+    /// the last move stand for all, and nothing tells which group gave a
+    /// position below them.
+    mixed: bool,
+    /// The namespace was given away, and the whole copy of it is still here.
+    kept: Option<FeedEnd>,
+    /// The namespaces the queues it names are in.
+    spaces: Vec<String>,
+}
+
+impl Asked {
+    /// The namespace it names; else those of the queues it names, by the rows
+    /// here; else, for a pattern or for all queues, the tenant's home.
+    fn read<R: Reads + ?Sized>(
+        r: &R,
+        tenant: &str,
+        ask: &FeedAsk,
+    ) -> crate::rsm::store::Result<Asked> {
+        let mut spaces: Vec<String> = Vec::new();
+        match ask.namespace.as_deref().filter(|ns| !ns.is_empty()) {
+            Some(ns) => spaces.push(ns.to_string()),
+            None => {
+                for q in ask.named() {
+                    if let Some(cfg) = r.queue(tenant, q)? {
+                        spaces.push(namespace_of_config(&cfg).to_string());
+                    }
+                }
+            }
+        }
+        if spaces.is_empty() {
+            spaces.push(DEFAULT.to_string());
+        }
+        spaces.sort_unstable();
+        spaces.dedup();
+        let home = owner_row_committed(r, tenant, DEFAULT)?;
+        let mut out: Option<Asked> = None;
+        for ns in &spaces {
+            let row = owner_row_committed(r, tenant, ns)?;
+            let numbers = FeedNumbers::of(row.as_ref(), home.as_ref());
+            let kept = row
+                .as_ref()
+                .or(home.as_ref())
+                .filter(|o| o.state == Some(OwnerState::Moved) && !o.cleaning)
+                .and(numbers.end);
+            out = Some(match out {
+                None => Asked {
+                    numbers,
+                    mixed: false,
+                    kept,
+                    spaces: Vec::new(),
+                },
+                Some(a) if a.numbers == numbers && a.kept == kept => a,
+                Some(a) => Asked {
+                    numbers: FeedNumbers {
+                        first: a.numbers.first.max(numbers.first),
+                        ..match a.numbers.start >= numbers.start {
+                            true => a.numbers,
+                            false => numbers,
+                        }
+                    },
+                    mixed: true,
+                    kept: None,
+                    spaces: Vec::new(),
+                },
+            });
+        }
+        Ok(Asked {
+            spaces,
+            ..out.unwrap_or_default()
+        })
+    }
+
+    /// Whether a copy of namespace `ns` here is one that this call reads. The
+    /// copy of a home holds every namespace that had no row of its own.
+    fn keeps<R: Reads + ?Sized>(
+        &self,
+        r: &R,
+        tenant: &str,
+        ns: &str,
+    ) -> crate::rsm::store::Result<bool> {
+        if self.spaces.iter().any(|s| s == ns) {
+            return Ok(true);
+        }
+        Ok(self.spaces == [DEFAULT] && owner_row_committed(r, tenant, ns)?.is_none())
+    }
+}
+
+/// Where in this group's log a call reads, and by which numbers it answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FeedAt {
+    asked: Asked,
+    /// In entries of this log, not positions.
+    start: Start,
+    /// Read from the copy of a namespace that was given away, up to here.
+    kept: Option<FeedEnd>,
+}
+
+impl FeedAt {
+    /// The position of entry `seq`.
+    fn position(&self, seq: u64) -> u64 {
+        self.asked.numbers.start + seq
+    }
+}
 
 /// The slice of the partitions one shard reads.
 #[derive(Clone, Debug)]
@@ -742,11 +865,21 @@ fn walk_indexed(
     Ok(())
 }
 
+/// What one read found.
+enum FeedRead {
+    Page(FeedPage),
+    /// It starts far above the last entry this node has applied.
+    Ahead {
+        applied: u64,
+    },
+}
+
 /// One answer: its JSON, and what the long poll decides on.
 struct FeedPage {
     json: String,
     empty: bool,
     caught_up: bool,
+    /// A position.
     next: u64,
     /// The queues the read selected, for the long poll's watch.
     selected: Vec<String>,
@@ -825,7 +958,8 @@ fn feed_read(
     encryption: &crate::encryption::Encryption,
     tenant: &str,
     ask: &FeedAsk,
-) -> Result<FeedPage, RsmError> {
+    at: &FeedAt,
+) -> Result<FeedRead, RsmError> {
     // 1. The clock, then the applied index, then the queue rows. Every record
     // of an entry at or below the applied index is in the queue logs and
     // readable (apply writes its meta rows after its payload bytes, and the
@@ -846,6 +980,23 @@ fn feed_read(
             let applied = r.applied_index()?;
             let safe = now.saturating_sub(1).max(0);
             let mut names: Vec<String> = Vec::new();
+            if let Some(end) = at.kept {
+                // Its queues sleep here. The clock went on without them: what
+                // comes after is stamped where they went.
+                let mut of: Vec<(String, String)> = Vec::new();
+                r.scan_queues(tenant, usize::MAX, &mut |name, cfg| {
+                    if ask.selects_queue(name) {
+                        of.push((name.to_string(), namespace_of_config(&cfg).to_string()));
+                    }
+                    true
+                })?;
+                for (name, ns) in of {
+                    if names.len() < MAX_QUEUES && at.asked.keeps(r, tenant, &ns)? {
+                        names.push(name);
+                    }
+                }
+                return Ok((applied, safe.min(end.at_us - 1), names));
+            }
             crate::rsm::moving::scan_awake_queues(r, tenant, usize::MAX, &mut |name, cfg| {
                 if ask.selects_queue(name)
                     && ask
@@ -860,20 +1011,32 @@ fn feed_read(
             Ok((applied, safe, names))
         })
         .map_err(read_error)?;
-    let from = match ask.start {
-        Start::At(p) => p.max(1),
+    let from = match at.start {
+        Start::At(seq) => seq.max(1),
         Start::Now => applied + 1,
         Start::Earliest => 1,
     };
-    if from > applied || selected.is_empty() {
-        let next = from.max(applied + 1);
-        return Ok(FeedPage {
-            json: render(&[], next, applied, true, safe_us),
-            empty: true,
-            caught_up: true,
+    if from > applied + FEED_MARGIN {
+        return Ok(FeedRead::Ahead {
+            applied: at.position(applied),
+        });
+    }
+    // The page of `entries`, read whole up to entry `next`. Of a copy, all
+    // read is not caught up: the reader goes on where the namespace went.
+    let page = |entries: &[Entry], next: u64, caught_up: bool, resolved: i64, selected| {
+        let end = at.kept.filter(|_| caught_up);
+        let next = end.map_or(at.position(next), |end| end.position);
+        let caught_up = caught_up && end.is_none();
+        FeedRead::Page(FeedPage {
+            json: render(entries, next, at.position(applied), caught_up, resolved),
+            empty: entries.is_empty(),
+            caught_up,
             next,
             selected,
-        });
+        })
+    };
+    if from > applied || selected.is_empty() {
+        return Ok(page(&[], from.max(applied + 1), true, safe_us, selected));
     }
 
     let wanted: HashSet<&str> = selected.iter().map(String::as_str).collect();
@@ -1055,7 +1218,7 @@ fn feed_read(
                 None => None,
             };
             let entry = Entry {
-                position: c.seq,
+                position: at.position(c.seq),
                 ts_us: rec.created_at_us,
                 queue: row.queue.clone(),
                 partition: row.partition.clone(),
@@ -1093,7 +1256,7 @@ fn feed_read(
         let weight = entries[i].payload.len().max(1);
         let new_position = i > 0 && entries[i].position != entries[i - 1].position;
         if new_position && (i >= ask.max_records || bytes + weight > ask.max_bytes) {
-            complete = entries[i - 1].position;
+            complete = entries[i - 1].position - at.position(0);
             entries.truncate(i);
             break;
         }
@@ -1103,6 +1266,11 @@ fn feed_read(
     let caught_up = complete >= applied;
     let resolved_us = if caught_up {
         safe_us
+    } else if complete + 1 < at.asked.numbers.first {
+        // The rest of a copy that a move brought: it came a partition at a
+        // time, each record with the stamp it had. Until all of it is read,
+        // one of any age can follow.
+        0
     } else {
         // Every later entry is stamped strictly above every stamp before it,
         // so every record stamped at or below the newest one read is in. An
@@ -1122,14 +1290,13 @@ fn feed_read(
             .max()
             .map_or(safe_us, |ts| ts.min(safe_us))
     };
-    let next = complete + 1;
-    Ok(FeedPage {
-        json: render(&entries, next, applied, caught_up, resolved_us),
-        empty: entries.is_empty(),
+    Ok(page(
+        &entries,
+        complete + 1,
         caught_up,
-        next,
+        resolved_us,
         selected,
-    })
+    ))
 }
 
 impl RaftFacade {
@@ -1212,25 +1379,99 @@ impl RaftFacade {
         &self,
         tenant: &str,
         ask: &FeedAsk,
+        at: &FeedAt,
         qlog: &QLogReader,
-    ) -> Result<FeedPage, RsmError> {
+    ) -> Result<FeedRead, RsmError> {
         let store = self.store.clone();
         let encryption = self.encryption.clone();
         let qlog = qlog.clone();
         let tenant = tenant.to_string();
-        let ask = ask.clone();
-        tokio::task::spawn_blocking(move || feed_read(&store, &qlog, &encryption, &tenant, &ask))
-            .await
-            .map_err(|e| RsmError::Internal(format!("feed read task: {e}")))?
+        let (ask, at) = (ask.clone(), at.clone());
+        tokio::task::spawn_blocking(move || {
+            feed_read(&store, &qlog, &encryption, &tenant, &ask, &at)
+        })
+        .await
+        .map_err(|e| RsmError::Internal(format!("feed read task: {e}")))?
     }
 
-    /// `Ok` when this group serves the namespace and the queues `ask` names.
-    /// A pattern names none: it selects among the queues that are here.
+    /// `Ok` when this group serves the namespace and the queues `ask` names,
+    /// and the tenant's home when it names neither. A pattern names none: it
+    /// selects among the queues that are here.
     fn serves_feed(&self, ctx: &ReqCtx, ask: &FeedAsk) -> Result<(), RsmError> {
-        if let Some(ns) = ask.namespace.as_deref().filter(|ns| !ns.is_empty()) {
-            self.serves_namespace(ctx, ns)?;
+        match ask.namespace.as_deref().filter(|ns| !ns.is_empty()) {
+            Some(ns) => self.serves_namespace(ctx, ns)?,
+            None if ask.named().next().is_none() => self.serves_namespace(ctx, DEFAULT)?,
+            None => {}
         }
         self.serves_now(ctx, ask.named())
+    }
+
+    /// Where `ask` is read here, by the rows as they are now, or the refusal
+    /// that says where it is.
+    fn feed_at(&self, ctx: &ReqCtx, ask: &FeedAsk) -> Result<FeedAt, RsmError> {
+        let asked = self
+            .store
+            .read(|r| Asked::read(r, &ctx.tenant, ask))
+            .map_err(read_error)?;
+        let away = match self.serves_feed(ctx, ask) {
+            Ok(()) => None,
+            Err(RsmError::Rejected { code, message }) if code == WRONG_GROUP => {
+                Some(RsmError::Rejected { code, message })
+            }
+            Err(e) => return Err(e),
+        };
+        let n = &asked.numbers;
+        let at = |start, kept| FeedAt {
+            asked: asked.clone(),
+            start,
+            kept,
+        };
+        let Start::At(p) = ask.start else {
+            return away.map_or(Ok(at(ask.start, None)), Err);
+        };
+        let gone = |why: &str| RsmError::Rejected {
+            code: FEED_GONE.to_string(),
+            message: format!("position {p} is {why}"),
+        };
+        let seq =
+            match (n.from, n.back) {
+                _ if p >= n.start => p - n.start,
+                _ if asked.mixed => {
+                    return Err(gone(
+                        "from before the last move of these queues, which came here by different \
+                     moves: read the feed of one namespace at a time",
+                    ))
+                }
+                // This log, by the numbers it had before.
+                (_, Some(b)) if (b.start..b.end).contains(&p) => p - b.start,
+                // All that was before the namespace came here, or before it left
+                // for the group that was lost, has been read.
+                (_, Some(b)) if p == b.end => b.first,
+                (Some(_), None) if p + 1 == n.start => n.first,
+                (Some(group), back) if back.is_none_or(|b| p < b.start) => {
+                    let before = WrongGroup {
+                        group,
+                        namespace: None,
+                        queue: None,
+                        placed: true,
+                        version: None,
+                    };
+                    return Err(RsmError::Rejected {
+                        code: FEED_BEFORE.to_string(),
+                        message: before.message(),
+                    });
+                }
+                _ => return Err(gone(
+                    "of the sub-cluster that was lost, and the namespace was taken back from it: \
+                     what that one had is lost, and what was pushed since is after it. Start the \
+                     reader over from \"earliest\", with `since` for a time",
+                )),
+            };
+        match (away, asked.kept) {
+            (None, _) => Ok(at(Start::At(seq), None)),
+            (Some(_), Some(end)) if p < end.position => Ok(at(Start::At(seq), Some(end))),
+            (Some(e), _) => Err(e),
+        }
     }
 
     /// `POST /api/v1/feed`.
@@ -1244,9 +1485,6 @@ impl RaftFacade {
             Ok(x) => x,
             Err(msg) => return Ok(bad(msg)),
         };
-        if let Some(out) = self.feed_refusal() {
-            return Ok(out);
-        }
         let qlog = self.reader.clone();
         let deadline = Instant::now() + Duration::from_millis(max_wait);
         let mut armed = false;
@@ -1254,9 +1492,18 @@ impl RaftFacade {
         // The last empty page: what a re-read that gets no slot answers.
         let mut last: Option<String> = None;
         loop {
-            if let Err(refused) = self.serves_feed(&ctx, &ask) {
+            let at = match self.feed_at(&ctx, &ask) {
+                Ok(at) => at,
                 // A move ended the wait: the next call reads where it went.
-                return last.map(|json| ApiOut::json(200, json)).ok_or(refused);
+                Err(refused) => return last.map(|json| ApiOut::json(200, json)).ok_or(refused),
+            };
+            // After it: a leader says too that another group has the feed. Its
+            // followers would, and a reader would go from one to the other. A
+            // node that becomes the leader ends the wait it has.
+            if last.is_none() {
+                if let Some(out) = self.feed_refusal() {
+                    return Ok(out);
+                }
             }
             // 2.12: a heavy-read slot around the read only, not the wait
             // (`heavy_slot`).
@@ -1278,9 +1525,33 @@ impl RaftFacade {
                     }
                     Err(e) => return Err(e),
                 };
-            let page = self.feed_once(&ctx.tenant, &ask, &qlog).await;
+            let read = self.feed_once(&ctx.tenant, &ask, &at, &qlog).await;
             drop(slot);
-            let page = page?;
+            let page = match read? {
+                FeedRead::Page(page) => page,
+                FeedRead::Ahead { applied } => {
+                    let Start::At(p) = ask.start else {
+                        return Err(RsmError::Internal("a feed read ahead of now".into()));
+                    };
+                    return Ok(ApiOut::json(
+                        503,
+                        json!({
+                            "error": format!(
+                                "position {p} is far above {applied}, the last this node has: it is \
+                                 of another log (another cluster, or this one before it was \
+                                 restored), or this node is far behind"
+                            ),
+                            "code": "feed_position_ahead",
+                        })
+                        .to_string(),
+                    ));
+                }
+            };
+            // The rows are read live: a move that ended while they were read
+            // took queues out of the page, and the page would pass them over.
+            if self.feed_at(&ctx, &ask).ok().as_ref() != Some(&at) {
+                continue;
+            }
             let now = Instant::now();
             if !page.empty || !page.caught_up || max_wait == 0 || now >= deadline {
                 let mut out = ApiOut::json(200, page.json);

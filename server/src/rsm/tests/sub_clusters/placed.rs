@@ -519,7 +519,15 @@ async fn a_namespace_with_no_queue_yet_is_placed_too() {
     assert_eq!(out, recorded("audit", 1));
     placed_in(&nodes, "audit", 1).await;
     let row = owner_row(&group_through(&nodes, 1), "audit").await;
-    assert_eq!(row, Some(OwnerRow::active(1, 2)));
+    // Its feed was the home's until now: a reader of it keeps its place.
+    let home = owner_row(&group_through(&nodes, 1), "").await;
+    let feed = home.expect("the home's row").feed;
+    assert!(feed.is_some(), "the home came by a move");
+    let placed = OwnerRow {
+        feed,
+        ..OwnerRow::active(1, 2)
+    };
+    assert_eq!(row, Some(placed));
     done(root, nodes).await;
 }
 

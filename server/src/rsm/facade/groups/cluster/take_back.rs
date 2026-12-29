@@ -1287,6 +1287,7 @@ impl GroupRouter {
             let take = MoveOp::Take {
                 spec: t.spec(),
                 kv_next: row.kv_next.unwrap_or(0),
+                feed: None,
             };
             mover::write(here, &t.tenant, take).await?;
             self.catalogs.forget(&t.tenant);

@@ -1455,3 +1455,137 @@ async fn every_node_answers_one_routing_map_and_names_who_served_and_leads() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+/// One page of `ns`'s feed from position `from`, read as the SDKs do: from
+/// the node they are given, then from the followers that a leader's 421 names,
+/// each in its turn, for no more tries than there are nodes to ask and three.
+async fn feed_page(nodes: &[Node], first: usize, known: &mut Vec<usize>, from: &Value) -> Value {
+    let body = json!({"namespace": "billing", "from": from, "maxRecords": 3});
+    let (mut at, mut tries) = (0, 0);
+    while tries < known.len() + 3 {
+        let node = known.get(at % known.len().max(1)).copied().unwrap_or(first);
+        let out = api(
+            &nodes[node].router,
+            "POST",
+            "/api/v1/feed",
+            Some(body.clone()),
+        )
+        .await;
+        let page = parse(&out.body);
+        if out.status == 200 {
+            // The next page is asked where this one was served.
+            known.sort_by_key(|n| *n != node);
+            return page;
+        }
+        assert_eq!((out.status, &page["code"]), (421, &json!("feed_on_leader")));
+        for f in page["followers"].as_array().expect("followers") {
+            let n = f["nodeId"].as_u64().expect("nodeId") as usize - 1;
+            if !known.contains(&n) {
+                known.push(n);
+            }
+        }
+        (at, tries) = (at + 1, tries + 1);
+    }
+    panic!("from {from}, first node {first}: every node asked is a leader: {known:?}");
+}
+
+/// A feed is read from followers, also from the copy that a move left in the
+/// sub-cluster the namespace came from. Whichever node a reader begins at, it
+/// gets every message once: no leader sends it to followers that would send it
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn followers_serve_a_feed_through_a_move_whichever_node_is_asked() {
+    /// Two sub-clusters: no node has both groups.
+    const APART: [&[u64]; 2] = [&[1, 2], &[3, 4]];
+    let _one = ONE_AT_A_TIME.lock().await;
+    a_feed_through_a_move(&MEMBERS).await;
+    a_feed_through_a_move(&APART).await;
+}
+
+async fn a_feed_through_a_move(members: &'static [&'static [u64]]) {
+    use crate::rsm::facade::groups::mover::{self, MoveGroups, MoveOptions};
+    let (mut nodes, dirs, ports) = open_cluster_in(false, members).await;
+    // A node without a group asks its leader first, as the catalog of a cluster
+    // names it.
+    let mut asked: Vec<Vec<u64>> = Vec::new();
+    for (g, m) in members.iter().enumerate() {
+        let leader = leading(&nodes, g).await as u64 + 1;
+        let mut m = m.to_vec();
+        m.sort_by_key(|n| *n != leader);
+        asked.push(m);
+    }
+    let asked: Vec<&[u64]> = asked.iter().map(Vec::as_slice).collect();
+    for n in &mut nodes {
+        n.router = router_of(&n.local, &ports, &asked);
+    }
+    let r = &nodes[0].router;
+    configure_through(r, json!({"queue": "invoices", "namespace": "billing"})).await;
+    let push_all = |from: u64, to: u64| async move {
+        for n in from..to {
+            let out = push(r, json!([item("invoices", n, &format!("t{n}"))])).await;
+            assert_eq!(out[0]["status"], "queued", "{out:?}");
+        }
+    };
+    push_all(0, 12).await;
+    let mut readers: Vec<(usize, Vec<usize>, Value, Vec<u64>)> = (0..nodes.len())
+        .map(|n| (n, Vec::new(), json!("earliest"), Vec::new()))
+        .collect();
+    let take = |page: &Value, at: &mut Value, seen: &mut Vec<u64>| {
+        let entries = page["entries"].as_array().expect("entries");
+        seen.extend(entries.iter().map(|e| e["payload"]["n"].as_u64().unwrap()));
+        // A follower that is behind says "caught up" at what it has applied.
+        if page["next"].as_u64() > at.as_u64() {
+            *at = page["next"].clone();
+        }
+    };
+    for (first, known, at, seen) in &mut readers {
+        let end = Instant::now() + Duration::from_secs(20);
+        while seen.len() < 6 {
+            assert!(Instant::now() < end, "node {first}: {seen:?}");
+            let page = feed_page(&nodes, *first, known, at).await;
+            take(&page, at, seen);
+        }
+    }
+    let spec = crate::rsm::moving::MoveSpec {
+        id: "m-feed-nodes".into(),
+        tenant: TENANT.into(),
+        namespace: "billing".into(),
+        from: 0,
+        to: 1,
+        version: 0,
+    };
+    // Through its members, whichever leads.
+    let group = |g: usize| -> Arc<dyn Rsm> {
+        let addr = |n: &u64| {
+            let node = format!("127.0.0.1:{}", ports[*n as usize - 1]);
+            group_raft_addr(&node, g).expect("addr")
+        };
+        let addrs = members[g].iter().map(addr).collect();
+        Arc::new(RemoteGroup::new(g, addrs, Some(TOKEN.into())))
+    };
+    let groups = MoveGroups {
+        source: group(0),
+        target: group(1),
+        home: group(0),
+    };
+    mover::run(&groups, spec, MoveOptions::default(), &|_p| {})
+        .await
+        .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    drop(groups);
+    push_all(12, 20).await;
+    for (first, known, at, seen) in &mut readers {
+        // Begun again on its node: a process that starts knows no follower.
+        known.clear();
+        let end = Instant::now() + Duration::from_secs(20);
+        while seen.len() < 20 {
+            assert!(Instant::now() < end, "node {first}, at {at}: {seen:?}");
+            let page = feed_page(&nodes, *first, known, at).await;
+            take(&page, at, seen);
+        }
+        assert_eq!(*seen, (0..20).collect::<Vec<_>>(), "node {first}");
+    }
+    close(nodes).await;
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

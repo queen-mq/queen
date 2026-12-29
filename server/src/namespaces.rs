@@ -206,6 +206,15 @@ pub fn parse_cross_pin_key(key: &str) -> Option<(u64, &str)> {
 /// retryable, the router looks the namespace up again and sends it on.
 pub const WRONG_GROUP: &str = "wrong_group";
 
+/// The refusal of a feed read whose position is from before the namespace came
+/// to this group: the group that gave it reads on from the copy it keeps. The
+/// message is a [`WrongGroup::message`]; the router alone sees it.
+pub const FEED_BEFORE: &str = "feed_before_move";
+
+/// The refusal of a feed read whose position is from before a move, with the
+/// copy the move left behind deleted.
+pub const FEED_GONE: &str = "feed_position_gone";
+
 /// The `code` of an ack, and of a transaction, that names a partition this
 /// raft group does not have. The group did nothing with it, and cannot tell
 /// where the partition is: the router asks the other groups. In an answer to a

@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 use crate::rsm::catalog::MoveRow;
 use crate::rsm::facade::{Deadline, ReqCtx, Rsm, RsmError};
 use crate::rsm::moving::{
-    self as mv, MoveOp, MoveOut, MoveReq, MoveSpec, OwnerRow, OwnerState, RowCursor, Survey,
-    WireRow,
+    self as mv, FeedEnd, MoveOp, MoveOut, MoveReq, MoveSpec, OwnerRow, OwnerState, RowCursor,
+    Survey, WireRow,
 };
 use crate::rsm::store::{keys, rows, Keyspace};
 
@@ -772,7 +772,11 @@ impl Run<'_> {
 enum Said {
     /// It gave the namespace to the move's target, at this version, with its
     /// KV counter there.
-    Gave { version: u64, kv_next: u64 },
+    Gave {
+        version: u64,
+        kv_next: u64,
+        feed: Option<FeedEnd>,
+    },
     /// The move is off for good: the source refuses its freeze and its
     /// give-away from now on.
     Off,
@@ -797,6 +801,7 @@ fn says(spec: &MoveSpec, o: &OwnerRow) -> Said {
         return Said::Gave {
             version: o.version,
             kv_next: o.kv_next.unwrap_or(0),
+            feed: o.feed.as_ref().and_then(|f| f.end),
         };
     }
     if ours && matches!(o.state, Some(OwnerState::Frozen | OwnerState::Moved)) {
@@ -1163,8 +1168,13 @@ pub async fn watch(
                     // froze the namespace ([`run`]). This copy came after its
                     // end, or came back with a restore.
                     Said::Open if !called_off(id) => {}
-                    Said::Gave { kv_next, .. } => {
-                        write(here, &l.tenant, MoveOp::Take { spec, kv_next }).await?;
+                    Said::Gave { kv_next, feed, .. } => {
+                        let take = MoveOp::Take {
+                            spec,
+                            kv_next,
+                            feed,
+                        };
+                        write(here, &l.tenant, take).await?;
                         w.taken += 1;
                     }
                     Said::Off | Said::Open => {
@@ -1299,13 +1309,18 @@ pub async fn settle(g: &MoveGroups, spec: &MoveSpec, limit: u32) -> Result<Settl
         ..spec.clone()
     };
     match call_off(g, &spec).await? {
-        Said::Gave { version, kv_next } => {
+        Said::Gave {
+            version,
+            kv_next,
+            feed,
+        } => {
             // A source marked after a restore has the version it had then.
             let version = version.max(spec.version);
             let spec = MoveSpec { version, ..spec };
             let take = MoveOp::Take {
                 spec: spec.clone(),
                 kv_next,
+                feed,
             };
             write(&*g.target, &spec.tenant, take).await?;
             record(g, &spec, version).await;
@@ -1989,12 +2004,12 @@ async fn finish(run: &mut Run<'_>) -> Result<Moved, MoveFailed> {
     // The take needs the source's KV counter as it gave the namespace away:
     // without it a key's version could go back, so it is read until it is.
     let take_end = Instant::now() + Duration::from_secs(600);
-    let kv_next = loop {
+    let (kv_next, feed) = loop {
         match owner_in(&*run.g.source, &spec)
             .await
             .map(|o| o.map(|o| says(&spec, &o)))
         {
-            Ok(Some(Said::Gave { kv_next, .. })) => break kv_next,
+            Ok(Some(Said::Gave { kv_next, feed, .. })) => break (kv_next, feed),
             _ if Instant::now() < take_end => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -2014,6 +2029,7 @@ async fn finish(run: &mut Run<'_>) -> Result<Moved, MoveFailed> {
         let take = MoveOp::Take {
             spec: spec.clone(),
             kv_next,
+            feed,
         };
         match write(&*run.g.target, &spec.tenant, take).await {
             Ok(_) => break,

@@ -15,7 +15,8 @@ use crate::namespaces::{self, CATALOG_KV_NS};
 use crate::rsm::effect::{cluster_allows, Effect, GarbageScope, ImportedRow, VERSION_10};
 use crate::rsm::entry::Outcome;
 use crate::rsm::moving::{
-    moving_flag, moving_flag_value, ImportAppend, MoveOp, MoveSpec, OwnerRow, OwnerState,
+    moving_flag, moving_flag_value, FeedBack, FeedEnd, FeedNumbers, ImportAppend, MoveOp, MoveSpec,
+    OwnerRow, OwnerState, FEED_MARGIN,
 };
 use crate::rsm::owner::{self, NsKey};
 use crate::rsm::store::{Reads, TypedReads};
@@ -154,7 +155,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 appends,
             } => self.plan_import(ov, spec, rows, appends),
             MoveOp::Clear { spec, limit, copy } => self.plan_clear(ov, spec, *limit, *copy),
-            MoveOp::Take { spec, kv_next } => self.plan_take(ov, spec, *kv_next),
+            MoveOp::Take {
+                spec,
+                kv_next,
+                feed,
+            } => self.plan_take(ov, spec, *kv_next, *feed),
             MoveOp::DropArrived { spec, limit } => self.plan_drop_arrived(ov, spec, *limit),
             MoveOp::Freeze { spec, max_ms } => self.plan_freeze(
                 ov,
@@ -306,8 +311,19 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         Ok(effects)
     }
 
+    /// The numbers of the namespace's feed here ([`FeedNumbers::of`]).
+    fn feed_numbers(&self, ov: &Overlay, k: &NsKey) -> Result<FeedNumbers, Refusal> {
+        let (row, _) = self.owner_row(ov, &k.tenant, &k.namespace)?;
+        let home = match row {
+            Some(_) => None,
+            None => self.owner_row(ov, &k.tenant, namespaces::DEFAULT)?.0,
+        };
+        Ok(FeedNumbers::of(row.as_ref(), home.as_ref()))
+    }
+
     /// The effects that write owner row `row` alone: a row whose state, and
-    /// so the namespace's flag, stays as it is.
+    /// so the namespace's flag, stays as it is. The numbers of its feed stay
+    /// too, unless `row` says others.
     fn owner_put(
         &self,
         ov: &Overlay,
@@ -315,7 +331,12 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         row: Option<&OwnerRow>,
     ) -> Result<Vec<Effect>, Refusal> {
         let key = namespaces::namespace_key(&k.namespace);
-        let op = match row {
+        let mut row = row.cloned();
+        if let Some(r) = row.as_mut().filter(|r| r.feed.is_none()) {
+            let kept = self.feed_numbers(ov, k)?;
+            r.feed = (kept != FeedNumbers::default()).then_some(kept);
+        }
+        let op = match &row {
             Some(r) => KvOp::Put {
                 ns: CATALOG_KV_NS.to_string(),
                 key,
@@ -955,7 +976,13 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         self.logged(ov, effects)
     }
 
-    fn plan_take(&self, ov: &mut Overlay, spec: &MoveSpec, kv_next: u64) -> Planned {
+    fn plan_take(
+        &self,
+        ov: &mut Overlay,
+        spec: &MoveSpec,
+        kv_next: u64,
+        feed: Option<FeedEnd>,
+    ) -> Planned {
         let me = self.me();
         let k = spec.key();
         let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
@@ -964,17 +991,61 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 return Ok(Plan::Empty(Outcome::Empty));
             }
         }
-        if self.arriving(ov, spec)?.cleaning {
+        let arriving = self.arriving(ov, spec)?;
+        if arriving.cleaning {
             return Err(refuse(
                 MOVE_NOT_HERE,
                 "the move was called off, and its copy of the namespace is being deleted here",
             ));
         }
+        let numbers = if arriving.undoes.is_some() {
+            // The rows were here all along, in the same log. Nobody can tell
+            // which positions the lost group gave: these begin above them, at
+            // this group's clock, as its KV versions do.
+            let before = arriving.feed.unwrap_or_default();
+            let end = before.end.map(|e| e.position);
+            FeedNumbers {
+                start: end.unwrap_or(0).max(self.now_us.max(0) as u64) + 1,
+                first: before.first,
+                from: before.from,
+                back: match end {
+                    Some(end) => Some(FeedBack {
+                        start: before.start,
+                        end,
+                        first: self.reads().applied_index().map_err(store_err)? + 1,
+                    }),
+                    None => None,
+                },
+                end: None,
+            }
+        } else {
+            // The source's readers know its clock: no message here is of a
+            // time that a feed there said was over. The two clocks agree
+            // within the tolerance, so this waits for no longer than that.
+            let behind = feed.map_or(0, |f| f.at_us.saturating_sub(self.now_us));
+            if behind > 0 && behind <= crate::rsm::moving::max_skew_us() {
+                return Err(Refusal::retry(
+                    "unavailable",
+                    format!("this sub-cluster's clock is {behind} µs behind the source's"),
+                ));
+            }
+            FeedNumbers {
+                // Not known: no group ever gave out a position a microsecond.
+                start: feed.map_or(self.now_us.max(0) as u64, |f| f.position) + 1,
+                // The copy was closed before the give-away: all of it is
+                // applied, and no push is before this entry.
+                first: self.reads().applied_index().map_err(store_err)? + 1,
+                from: Some(spec.from),
+                back: None,
+                end: None,
+            }
+        };
         // The row keeps the move's id: which move brought the namespace here
         // is asked long after it (`mover::settle`, once the source's row says
         // it no more, and `mover::check_after_restore`).
         let mut row = OwnerRow::active(me, spec.version);
         row.move_id = Some(spec.id.clone());
+        row.feed = Some(numbers);
         let mut effects = self.owner_effects(ov, &k, Some(&row))?;
         // The counter rises after this entry: the batcher ends the entry
         // here (`Command::cuts_entry`), so no version of it is drawn above.
@@ -1364,6 +1435,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 "the freeze passed its deadline: the move is off",
             ));
         }
+        let feed = self.feed_numbers(ov, &k)?;
         let saved = ov.save();
         let res = (|| -> Planned {
             let mut effects = self.assign_home_queues(ov, &k)?;
@@ -1373,6 +1445,15 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 state: Some(OwnerState::Moved),
                 move_id: Some(spec.id.clone()),
                 kv_next: Some(ov.next_kv_version),
+                feed: Some(FeedNumbers {
+                    end: Some(FeedEnd {
+                        position: feed.start
+                            + self.reads().applied_index().map_err(store_err)?
+                            + FEED_MARGIN,
+                        at_us: self.now_us,
+                    }),
+                    ..feed
+                }),
                 keep_until_us: Some(
                     self.now_us
                         .saturating_add((crate::rsm::moving::keep_seconds() as i64) * 1_000_000),
@@ -1818,7 +1899,14 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             if_absent: false,
         };
         let ops = [
-            put(ns, &OwnerRow::active(me, 2)),
+            // A part of the home until now: its feed keeps the numbers.
+            put(
+                ns,
+                &OwnerRow {
+                    feed: home.feed.clone(),
+                    ..OwnerRow::active(me, 2)
+                },
+            ),
             put(namespaces::DEFAULT, &home),
         ];
         let plan = self.plan_kv_writes(ov, tenant, &ops)?;

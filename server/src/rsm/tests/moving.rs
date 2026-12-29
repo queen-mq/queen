@@ -36,6 +36,7 @@ use crate::rsm::owner::{for_each_row, NsKey};
 use super::retry::until_answered;
 
 mod dropped_everywhere;
+mod feeds;
 pub(super) mod given_names;
 mod home_timers;
 mod kept_copy_goes;
@@ -5221,6 +5222,7 @@ async fn a_restored_target_does_not_take_half_a_copy() {
         let take = MoveOp::Take {
             spec: s.clone(),
             kv_next: 1,
+            feed: None,
         };
         let took = write_briefly(&*gs[1], take).await;
         assert!(took.is_err(), "{what}: held: {took:?}");
@@ -6781,6 +6783,7 @@ fn take_raising_kv_version_pipelined_and_serial_apply_without_i18() {
         op: CatalogOp::Move(MoveOp::Take {
             spec: spec("m-i18", "billing", 0, 1),
             kv_next: RAISED,
+            feed: None,
         }),
     });
     let kv_cmd = Command::Kv(KvCommand {
@@ -8242,6 +8245,7 @@ fn guard_and_pre_propose_backstop_stop_writes_before_import_lands() {
                 &MoveOp::Take {
                     spec: sp,
                     kv_next: 100,
+                    feed: None,
                 },
             )
             .expect("take");

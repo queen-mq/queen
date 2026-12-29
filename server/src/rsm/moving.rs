@@ -346,6 +346,13 @@ pub fn freeze_max_ms() -> u64 {
     crate::config::env_u64("QUEEN_MOVE_FREEZE_MAX_MS").unwrap_or(10_000)
 }
 
+/// How far apart the clocks of two sub-clusters may be
+/// (`QUEEN_RAFT_MAX_CLOCK_SKEW_MS`, default 500), in µs.
+pub fn max_skew_us() -> i64 {
+    let ms = crate::config::env_u64("QUEEN_RAFT_MAX_CLOCK_SKEW_MS").unwrap_or(500);
+    i64::try_from(ms).unwrap_or(i64::MAX).saturating_mul(1000)
+}
+
 /// How long a move waits to freeze while steps across namespaces are open
 /// on its namespace (`QUEEN_MOVE_STEPS_WAIT_MS`, default 30 s): each part
 /// finishes in milliseconds unless its router died, when the resolver
@@ -427,6 +434,74 @@ pub struct OwnerRow {
     /// nobody takes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleaning: bool,
+    /// The positions of the namespace's feed in this group. None: it never
+    /// moved, and a position is the log entry's own number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<FeedNumbers>,
+}
+
+/// How the feed of a namespace numbers its positions in one group
+/// (`facade/real/phase2/feed.rs`).
+///
+/// A position is a place in the log of one raft group, and a reader keeps it
+/// while the namespace moves. So the numbers go on from group to group: those
+/// of the target begin above every one the source gave. A position below them
+/// is of the source, which reads on from the copy it keeps, in the order of
+/// its log. At the end of it the source answers [`FeedEnd::position`], and the
+/// target goes on from there with what was pushed after the move.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FeedNumbers {
+    /// Entry `seq` of this group's log is position `start + seq`.
+    pub start: u64,
+    /// The first entry after the ones that brought the copy.
+    pub first: u64,
+    /// The group that gave the positions below `start`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<usize>,
+    /// Taken back from a lost group: the positions this one gave before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub back: Option<FeedBack>,
+    /// Once given away.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<FeedEnd>,
+}
+
+/// The positions a group gave of a namespace before it gave it to a group that
+/// was then lost: entry `seq` of the same log was `start + seq` then, and `end`
+/// was above them all. The lost group gave the ones after `end`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedBack {
+    pub start: u64,
+    pub end: u64,
+    /// The first entry after it was taken back.
+    pub first: u64,
+}
+
+/// Where the positions that a group gave of a namespace end.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedEnd {
+    /// Above every position the group gave: "all read here".
+    pub position: u64,
+    /// The group's clock when it gave the namespace away (µs).
+    pub at_us: i64,
+}
+
+/// How far above the last entry a planner knows as applied no node of its
+/// group has given a position: the entries in flight are far fewer. A reader
+/// that asks for more than this above what its node has applied holds a
+/// position of another log, or its node is far behind.
+pub const FEED_MARGIN: u64 = 1 << 20;
+
+impl FeedNumbers {
+    /// The numbers of a namespace by its own row in this group, or by the
+    /// home's when it has none.
+    pub fn of(row: Option<&OwnerRow>, home: Option<&OwnerRow>) -> FeedNumbers {
+        let row = row.or(home);
+        row.and_then(|r| r.feed.clone()).unwrap_or_default()
+    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -469,6 +544,7 @@ impl OwnerRow {
             copy: 0,
             undoes: None,
             cleaning: false,
+            feed: None,
         }
     }
 
@@ -1255,6 +1331,12 @@ pub enum MoveOut {
     },
 }
 
+/// The last field of a call, which a node from before the field does not send:
+/// the call ends there. (A node that does not know it passes over it.)
+fn none_at_the_end<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<FeedEnd>, D::Error> {
+    Ok(Option::deserialize(d).unwrap_or(None))
+}
+
 /// The commands of a move, planned by `planner/moving.rs` in the group they
 /// name.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1282,8 +1364,15 @@ pub enum MoveOp {
         limit: u32,
         copy: u32,
     },
-    /// Target: the namespace is active here, at the source's KV counter.
-    Take { spec: MoveSpec, kv_next: u64 },
+    /// Target: the namespace is active here, at the source's KV counter, its
+    /// feed after `feed`, where the source's ends (None: not known, or taken
+    /// back from a lost group).
+    Take {
+        spec: MoveSpec,
+        kv_next: u64,
+        #[serde(deserialize_with = "none_at_the_end")]
+        feed: Option<FeedEnd>,
+    },
     /// Target, a move called off: what was copied goes, then the row.
     DropArrived { spec: MoveSpec, limit: u32 },
     /// Source: the namespace is frozen for at most `max_ms`, by the source's

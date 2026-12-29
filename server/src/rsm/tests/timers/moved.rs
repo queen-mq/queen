@@ -107,6 +107,7 @@ pub(in crate::rsm::tests) fn take(spec: MoveSpec) -> MoveOp {
     MoveOp::Take {
         spec,
         kv_next: 10_000,
+        feed: None,
     }
 }
 

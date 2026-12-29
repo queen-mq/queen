@@ -572,6 +572,17 @@ pub(super) fn wrong_of_rsm(e: &RsmError) -> Option<WrongGroup> {
     }
 }
 
+/// The group that gave the position a feed read asks for, when the group the
+/// namespace is in says that it is from before it came there.
+fn feed_before(out: &Result<ApiOut, RsmError>) -> Option<usize> {
+    match out {
+        Err(RsmError::Rejected { code, message }) if code == namespaces::FEED_BEFORE => {
+            WrongGroup::parse(message).map(|w| w.group)
+        }
+        _ => None,
+    }
+}
+
 /// An error that can say that the call's objects live in another group.
 pub(super) trait Elsewhere: From<RsmError> {
     fn elsewhere(&self) -> Option<WrongGroup>;
@@ -2279,15 +2290,20 @@ impl GroupRouter {
         match target_of(&req) {
             Target::Queue(q) => self.api_of_queue(ctx, req, &q).await,
             Target::Body(queues, ns) => {
-                self.routed(
-                    &ctx,
-                    |r, cat| r.one_group(cat, &tenant, &queues, ns.as_deref()),
-                    |g, ctx| {
-                        let req = req.clone();
-                        async move { g.api(ctx, req).await }
-                    },
-                )
-                .await
+                let out = self
+                    .routed(
+                        &ctx,
+                        |r, cat| r.one_group(cat, &tenant, &queues, ns.as_deref()),
+                        |g, ctx| {
+                            let req = req.clone();
+                            async move { g.api(ctx, req).await }
+                        },
+                    )
+                    .await;
+                match feed_before(&out) {
+                    Some(g) => self.feed_from_the_copy(ctx, req, g).await,
+                    None => out,
+                }
             }
             Target::Entries(queues) => self.api_entries(ctx, req, &queues).await,
             Target::Partition(id) => {
@@ -2303,6 +2319,44 @@ impl GroupRouter {
             Target::Subscription => self.api_subscription(ctx, req).await,
             Target::Default => self.serve(&tenant).api(ctx, req).await,
         }
+    }
+
+    /// A feed read whose position is from before the namespace came where it
+    /// is: group `g`, which gave the position, reads on from the copy it keeps,
+    /// or names the group before it.
+    async fn feed_from_the_copy(
+        &self,
+        ctx: ReqCtx,
+        req: ApiReq,
+        mut g: usize,
+    ) -> Result<ApiOut, RsmError> {
+        let mut asked: Vec<usize> = Vec::new();
+        while !asked.contains(&g) {
+            if g >= self.group_count() {
+                // It is there, and this node has no way to it yet.
+                return Err(lost_its_way());
+            }
+            if !self.in_service(g) {
+                break;
+            }
+            asked.push(g);
+            let out = self.group(g).api(ctx.clone(), req.clone()).await;
+            match feed_before(&out) {
+                Some(before) => g = before,
+                // The copy is gone.
+                None if out.as_ref().err().and_then(wrong_of_rsm).is_some() => break,
+                None => return out,
+            }
+        }
+        Err(RsmError::Rejected {
+            code: namespaces::FEED_GONE.to_string(),
+            message: format!(
+                "this position is from before the namespace moved to the sub-cluster it lives in, \
+                 and the copy that sub-cluster {g} kept to read on from is gone \
+                 (QUEEN_MOVE_KEEP_S). Nothing was skipped so far: start the reader over from \
+                 \"earliest\", with `since` for a time"
+            ),
+        })
     }
 
     /// A call about one thing only its group can find: a partition, or a dead
