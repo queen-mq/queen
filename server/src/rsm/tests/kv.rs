@@ -28,6 +28,7 @@ use crate::rsm::store::{Keyspace, Reads, Store, TypedReads};
 use super::planner_harness::{rid, txn, Cell, Cmd, BASE_US, TENANT};
 
 mod moved;
+mod steps;
 
 const SEC: i64 = 1_000_000;
 /// LMDB's default key ceiling, what the store reports.

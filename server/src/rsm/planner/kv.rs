@@ -1150,6 +1150,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         mine: Option<&[usize]>,
     ) -> Result<KvEach, Refusal> {
         let now = self.now_us;
+        let judged = self.kv_judged_us();
         let max_key = self.reads().max_key_len();
         // The ordinal of the one write per (ns, key) (pass 1 guaranteed one).
         let writes: HashMap<(&str, &str), usize> = ops
@@ -1252,7 +1253,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     ns, key, expect, ..
                 } => {
                     let cur = self.kv_row(ov, tenant, ns, key)?;
-                    delete_verdict(tenant, ns, key, *expect, cur, now)
+                    delete_verdict(tenant, ns, key, *expect, cur, judged)
                 }
                 KvOp::Incr {
                     ns,
@@ -1280,7 +1281,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     ns, key, expect, ..
                 } => {
                     let cur = self.kv_row(ov, tenant, ns, key)?;
-                    check_verdict(*expect, cur, now)
+                    check_verdict(*expect, cur, judged)
                 }
             };
             match verdict {
@@ -1319,7 +1320,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         next_version: &mut u64,
     ) -> Verdict {
         let now = self.now_us;
-        let live = cur.as_ref().filter(|r| r.live(now));
+        let live = cur.as_ref().filter(|r| r.live(self.kv_judged_us()));
         // `Ok(created_at)` to write, `Err(reason)` to lose.
         let decided: Result<i64, KvReason> = match expect {
             // Unconditional upsert: replaces value AND expiry, never inherits
@@ -1395,7 +1396,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let within = |v: KvNum| {
             min.is_none_or(|m| v.cmp_num(m) != Less) && max.is_none_or(|m| v.cmp_num(m) != Greater)
         };
-        let live = cur.as_ref().filter(|r| r.live(now));
+        let live = cur.as_ref().filter(|r| r.live(self.kv_judged_us()));
         // `kv_num_v1`: the number of a LIVE numeric row, else zero.
         let cur_num = live.and_then(|r| KvNum::of_json(&r.value));
         let effective = cur_num.unwrap_or(KvNum::ZERO);
@@ -1545,6 +1546,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let mut walk = std::mem::take(&mut ov.expiry_walk);
         walk.begin(self.owners().changes());
         let mut judged = Judged::default();
+        let mut held = Vec::new();
         let walked = self.walk_due(
             Keyspace::KvExpiry,
             &mut walk,
@@ -1571,10 +1573,19 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 if row.is_none_or(|row| row.version != version || row.live(now)) {
                     return Ok(false);
                 }
+                // A key that a step across namespaces holds stays as its
+                // prepare judged it until the step finishes (`cross.rs`).
+                if self.cross_hold(ov, &tenant, &ns, &key)?.is_some() {
+                    held.push(k.to_vec());
+                    return Ok(false);
+                }
                 effects.push(Effect::KvDelete { tenant, ns, key });
                 Ok(true)
             },
         )?;
+        for key in held {
+            walk.remember(key);
+        }
         ov.expiry_walk = walk;
         Ok((effects, walked.more))
     }

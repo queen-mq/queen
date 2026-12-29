@@ -25,11 +25,12 @@
 //!    win. This is the one place a step is decided, so no group decides
 //!    alone and none waits forever on another.
 //! 3. **Finish**, in every group that prepared ([`Planner::plan_cross_finish`]):
-//!    on commit, the part planned for real with its preconditions taken off
-//!    (its held keys did not change) and duplicates accepted (the other groups
-//!    committed: this one must too); on abort, nothing of it. Either way its
-//!    holds, its part and its index line go, and `f/<step>` says it finished,
-//!    so a prepare or a finish sent again changes nothing.
+//!    on commit, the part planned for real, its KV conditions judged as of its
+//!    prepare (its held keys did not change: the same verdicts) and duplicates
+//!    accepted (the other groups committed: this one must too); on abort,
+//!    nothing of it. Either way its holds, its part and its index line go, and
+//!    `f/<step>` says it finished, so a prepare or a finish sent again changes
+//!    nothing.
 //!
 //! A part's acks and positions (its CONSUMPTION half) are the consumption
 //! engine's, which serves them from the leader's memory: the leader's intake
@@ -238,34 +239,17 @@ fn unsupported(cmd: &TxnCommand) -> Option<&'static str> {
     None
 }
 
-/// `op` without its precondition: what a part's KV op does at its finish,
-/// where the step's holds kept the key as the prepare judged it.
-fn unconditional(op: &KvOp) -> Option<KvOp> {
-    match op {
-        KvOp::Check { .. } => None,
-        KvOp::Put {
-            ns,
-            key,
-            value,
-            expiry,
-            ..
-        } => Some(KvOp::Put {
-            ns: ns.clone(),
-            key: key.clone(),
-            value: value.clone(),
-            expiry: *expiry,
-            expect: None,
-            required: false,
-            if_absent: false,
-        }),
-        KvOp::Delete { ns, key, .. } => Some(KvOp::Delete {
-            ns: ns.clone(),
-            key: key.clone(),
-            expect: None,
-            required: false,
-        }),
-        other => Some(other.clone()),
-    }
+/// Whether a part's plan writes nothing because a `required` KV condition of it
+/// does not hold.
+fn lost_condition(outcome: &Outcome) -> bool {
+    crate::rsm::batcher::TxnOutcome::from_outcome(outcome).is_some_and(|o| o.kv.failed.is_some())
+}
+
+/// The step a planner finishes, while it plans that step's part.
+pub(crate) struct Finishing {
+    step: String,
+    /// When its part was prepared here.
+    prepared_us: i64,
 }
 
 /// The step a hold row's value names.
@@ -413,6 +397,25 @@ fn delete(ns: &str, key: String) -> KvOp {
 }
 
 impl<'a, R: Reads + ?Sized> Planner<'a, R> {
+    /// Whether this planner is finishing step `step`.
+    pub(crate) fn is_finishing(&self, step: &str) -> bool {
+        self.finishing
+            .borrow()
+            .as_ref()
+            .is_some_and(|f| f.step == step)
+    }
+
+    /// The time a KV condition is judged at: now, and for a part that its step
+    /// finishes the time of its prepare. No command wrote its keys since (they
+    /// are held, and the sweep leaves them), so each condition gets the verdict
+    /// the prepare voted on, also when a key's time came in between. Judged
+    /// now, a `required` one could fail with the step committed in its other
+    /// groups.
+    pub(super) fn kv_judged_us(&self) -> i64 {
+        let finishing = self.finishing.borrow();
+        finishing.as_ref().map_or(self.now_us, |f| f.prepared_us)
+    }
+
     /// The step that holds KV key `key` of `kv_ns`, when it is not the one
     /// this planner is finishing: a write or a check of it waits.
     /// The step that holds partition `partition` of queue `queue`, if any
@@ -456,7 +459,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             .ok()
             .and_then(|v| v.get("step").and_then(|s| s.as_str()).map(str::to_string))
             .unwrap_or_default();
-        if self.cross_owner.borrow().as_deref() == Some(holder.as_str()) {
+        if self.is_finishing(&holder) {
             return Ok(None);
         }
         Ok(Some(holder))
@@ -490,16 +493,13 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             }
             KvOp::GetPrefix {
                 ns, prefix, after, ..
-            } => {
-                let owner = self.cross_owner.borrow().clone();
-                Ok(
-                    holds_under(self.reads(), tenant, ns, prefix, after.as_deref())
-                        .map_err(super::store_err)?
-                        .into_iter()
-                        .map(|(_, step)| step)
-                        .find(|step| owner.as_deref() != Some(step.as_str())),
-                )
-            }
+            } => Ok(
+                holds_under(self.reads(), tenant, ns, prefix, after.as_deref())
+                    .map_err(super::store_err)?
+                    .into_iter()
+                    .map(|(_, step)| step)
+                    .find(|step| !self.is_finishing(step)),
+            ),
             _ => Ok(None),
         }
     }
@@ -735,9 +735,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         match planned {
             Ok(Plan::Logged { .. }) => {}
             Ok(Plan::Empty(outcome)) => {
-                let failed = crate::rsm::batcher::TxnOutcome::from_outcome(&outcome)
-                    .is_some_and(|o| o.kv.failed.is_some());
-                if failed {
+                if lost_condition(&outcome) {
                     return Err(Refusal::client(
                         VOTE_NO,
                         "kv_precondition: a required KV precondition does not hold",
@@ -942,9 +940,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 .map_err(|e| Refusal::client("bad_request", format!("a step's part: {e}")))?;
             held = held_keys(&cmd.kv);
             if commit {
-                // As prepared: its keys held since, its preconditions judged
-                // then. Duplicates are taken: every other group committed.
-                cmd.kv = cmd.kv.iter().filter_map(unconditional).collect();
+                // Duplicates are taken: every other group committed.
                 cmd.allow_duplicate = true;
                 // Its consumption half as the prepare computed it (the cursors
                 // held for the step since): a row of a partition deleted
@@ -965,10 +961,30 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                         cmd.extra_effects.push(e.clone());
                     }
                 }
-                *self.cross_owner.borrow_mut() = Some(step.to_string());
+                let prepared_us = prep.get("preparedUs").and_then(|v| v.as_i64());
+                *self.finishing.borrow_mut() = Some(Finishing {
+                    step: step.to_string(),
+                    prepared_us: prepared_us.unwrap_or(self.now_us),
+                });
                 let planned = self.plan_transaction(ov, &cmd);
-                *self.cross_owner.borrow_mut() = None;
+                *self.finishing.borrow_mut() = None;
                 match planned {
+                    // Its prepare found it true, and nothing may change a held
+                    // key: said, never taken for a part with nothing to write.
+                    Ok(Plan::Empty(o)) if lost_condition(&o) => {
+                        tracing::error!(
+                            target: "rsm",
+                            tenant,
+                            step,
+                            "a step across namespaces committed elsewhere cannot finish here: \
+                             a KV condition that held at its prepare is lost. It stays \
+                             prepared, its keys held",
+                        );
+                        return Err(Refusal::retry(
+                            "unavailable",
+                            "a KV condition that held at a step's prepare is lost",
+                        ));
+                    }
                     Ok(Plan::Logged {
                         effects: e,
                         outcome: o,
@@ -1094,20 +1110,5 @@ mod tests {
                 ("b".to_string(), "n".to_string())
             ]
         );
-        // At its finish: no precondition, no check.
-        let finished: Vec<KvOp> = ops.iter().filter_map(unconditional).collect();
-        assert_eq!(finished.len(), 3);
-        assert!(finished.iter().all(|op| match op {
-            KvOp::Put {
-                expect,
-                required,
-                if_absent,
-                ..
-            } => expect.is_none() && !required && !if_absent,
-            KvOp::Delete {
-                expect, required, ..
-            } => expect.is_none() && !required,
-            _ => true,
-        }));
     }
 }

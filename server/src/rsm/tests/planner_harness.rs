@@ -25,6 +25,7 @@ use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify, StateDig
 use crate::rsm::dedup::DedupFront;
 use crate::rsm::effect::{CursorRow, Effect, GarbageScope, Pid, QueueConfig};
 use crate::rsm::entry::{Entry, Outcome, RequestId};
+use crate::rsm::planner::catalog::CatalogCommand;
 use crate::rsm::planner::timers::{FireReport, TimerFireConfig, TimersCommand};
 use crate::rsm::planner::txn::TxnCommand;
 use crate::rsm::planner::{
@@ -104,6 +105,8 @@ pub enum Cmd {
     /// A transaction: pushes, KV, timers, positions on new partitions, and
     /// the consumption engine's riders.
     Txn(TxnCommand),
+    /// A catalog command: here, those of a step across namespaces.
+    Catalog(CatalogCommand),
 }
 
 impl Cmd {
@@ -115,6 +118,7 @@ impl Cmd {
             Cmd::KvSweep { id, .. } => rid(*id),
             Cmd::Timers(c) => c.request_id,
             Cmd::Txn(c) => c.request_id,
+            Cmd::Catalog(c) => c.request_id,
         }
     }
 
@@ -137,6 +141,7 @@ impl Cmd {
             }
             Cmd::Timers(c) => p.plan_timers(ov, c),
             Cmd::Txn(c) => p.plan_transaction(ov, c),
+            Cmd::Catalog(c) => p.plan_catalog(ov, c),
         }
     }
 }

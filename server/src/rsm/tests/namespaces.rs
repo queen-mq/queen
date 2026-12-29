@@ -1164,6 +1164,82 @@ async fn a_step_across_namespaces_commits_everywhere_or_nowhere() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A condition without `required` decides its own op, never the step: the same
+/// ops answer the same in a step over two groups as in one group, each at its
+/// place, and change the same keys. Until 2026-12-29 the step wrote over a
+/// value the condition did not match, and answered `applied: true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_condition_that_is_not_required_holds_in_a_step_as_in_one_group() {
+    let dir = scratch("cross-conditions");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    assert_eq!(place(&r, "shop", 2).await.0, 200);
+    let mut answers = Vec::new();
+    for kind in ["one", "step"] {
+        let at = |key: &str| format!("{kind}-{key}");
+        let mut seen = std::collections::HashMap::new();
+        for (key, v) in [
+            ("a", 1),
+            ("b", 2),
+            ("c", 3),
+            ("d", 4),
+            ("e", 5),
+            ("g", 6),
+            ("l", 7),
+        ] {
+            let put = kv(&r, json!([put_kv("billing", &at(key), v)]));
+            let put = put.await.expect("seed").remove(0);
+            seen.insert(key, put["version"].as_u64().expect("version"));
+        }
+        let mut ops = vec![
+            json!({"op":"check","ns":"billing","key":at("l"),"expect":seen["l"],"required":true}),
+            json!({"op":"put","ns":"billing","key":at("a"),"value":100,"ttlSeconds":600,"expect":777_777}),
+            json!({"op":"putIfAbsent","ns":"billing","key":at("b"),"value":100,"ttlSeconds":600}),
+            json!({"op":"delete","ns":"billing","key":at("c"),"expect":777_777}),
+            json!({"op":"incr","ns":"billing","key":at("d"),"delta":100,"max":50,"ttlSeconds":600}),
+            json!({"op":"check","ns":"billing","key":at("g"),"expect":0}),
+            json!({"op":"put","ns":"billing","key":at("e"),"value":100,"ttlSeconds":600,"expect":seen["e"]}),
+            json!({"op":"putIfAbsent","ns":"billing","key":at("f"),"value":100,"ttlSeconds":600}),
+        ];
+        if kind == "step" {
+            ops.push(put_kv("shop", "other-group", 1));
+        }
+        let out = txn(&r, json!({ "kv": ops })).await;
+        assert!(out.committed, "{}", out.body);
+        let body = parse(&out.body);
+        assert_eq!(
+            body["groups"],
+            if kind == "step" {
+                json!(2)
+            } else {
+                Value::Null
+            }
+        );
+        let results = body["results"].as_array().expect("results");
+        let said: Vec<Value> = results[..8]
+            .iter()
+            .map(|r| json!([r["op"], r["applied"], r["reason"], r["value"]]))
+            .collect();
+        let mut left = Vec::new();
+        for key in ["a", "b", "c", "d", "e", "f"] {
+            left.push(get(&r, "billing", &at(key)).await["value"].clone());
+        }
+        assert_eq!(left, [1, 2, 3, 4, 100, 100], "{kind}: {body}");
+        answers.push(said);
+    }
+    assert_eq!(answers[0], answers[1], "one group, then the step");
+    let applied: Vec<&Value> = answers[1].iter().map(|r| &r[1]).collect();
+    assert_eq!(
+        applied,
+        [true, false, false, false, false, false, true, true]
+    );
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_prepared_step_holds_its_keys_until_the_resolver_lets_it_go() {
     let dir = scratch("cross-hold");

@@ -2974,7 +2974,7 @@ pub struct Planner<'a, R: Reads + ?Sized> {
     /// The step across namespaces this planner is finishing, while it plans
     /// that step's part ([`cross`]): the keys that step holds are its own,
     /// not a conflict. `None` everywhere else.
-    cross_owner: RefCell<Option<String>>,
+    finishing: RefCell<Option<cross::Finishing>>,
 }
 
 /// The keys the footprint scheduler (`rsm/batcher_scheduler.rs`) groups and
@@ -3111,7 +3111,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             seg_ctx_cache: RefCell::new(HashMap::new()),
             touches: None,
             base_pid: None,
-            cross_owner: RefCell::new(None),
+            finishing: RefCell::new(None),
         }
     }
 

@@ -83,7 +83,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // finishes here appends to its own.
         if route {
             if let Some(step) = self.cross_part_hold(ov, &cmd.tenant, &cmd.queue, &cmd.partition)? {
-                if self.cross_owner.borrow().as_deref() != Some(step.as_str()) {
+                if !self.is_finishing(&step) {
                     return Err(super::Refusal::retry(
                         "unavailable",
                         format!(
