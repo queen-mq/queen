@@ -1,0 +1,58 @@
+---
+/**
+ * /blog/: every published post, newest first, in the docs frame with the
+ * sidebar's "Blog" row marked.
+ *
+ * The header is this page's own (heading, line, feed link) instead of the docs
+ * title block: a list has no "Updated" line and no Markdown twin. Its
+ * `<title>` is longer than its heading, since "Blog" alone says nothing in a
+ * result list.
+ */
+import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
+import { getSidebar } from "@cloudflare/nimbus-docs/runtime";
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import PostList from "../../components/blog/PostList.astro";
+import { BLOG, FEED_HEAD, blogPosts } from "../../lib/blog";
+import { lastModified } from "../../lib/sitemap-lastmod";
+
+export const prerender = true;
+
+const posts = await blogPosts();
+const sidebar = await getSidebar("/blog");
+const breadcrumbs = [{ label: "Home", href: "/" }, { label: BLOG.heading }];
+// The sitemap's <lastmod> for /blog/: the newest of this page and the posts.
+// The build runs in webdoc/, the root that function reads git from.
+const updated = lastModified(process.cwd(), "/blog/");
+const lastUpdated = updated ? new Date(updated) : undefined;
+
+const linkClass =
+  "inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-transparent px-2 py-1 text-muted-foreground no-underline transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2";
+---
+
+<DocsLayout
+  title={BLOG.title}
+  description={BLOG.description}
+  sidebar={sidebar}
+  headings={false}
+  breadcrumbs={breadcrumbs}
+  prevNext={{}}
+  head={[FEED_HEAD]}
+  socialImage="/og/blog.png"
+  lastUpdated={lastUpdated}
+  article={{ type: "Blog" }}
+>
+  <Fragment slot="page-title">
+    <div class="flex items-center gap-3 flex-wrap mt-6">
+      <h1
+        class="text-foreground mb-0 leading-tight [text-wrap:balance]"
+        style="font-size:var(--nb-h1-size);font-weight:var(--nb-h1-weight);letter-spacing:var(--nb-h1-tracking)"
+      >{BLOG.heading}</h1>
+    </div>
+    <p class="text-[0.9375rem] sm:text-[1.0625rem] text-muted-foreground leading-relaxed mt-2 mb-2 [text-wrap:pretty]">{BLOG.description}</p>
+    <div class="not-prose -ml-2 flex flex-wrap items-center gap-y-1 text-[0.8125rem]">
+      <a href={BLOG.feed} class={linkClass}><Icon name="ph:rss" class="w-3.5 h-3.5" />RSS feed</a>
+    </div>
+    <div class="mt-3 mb-5" role="none"></div>
+  </Fragment>
+  <PostList posts={posts} />
+</DocsLayout>

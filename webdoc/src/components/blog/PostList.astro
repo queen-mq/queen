@@ -1,0 +1,52 @@
+---
+/**
+ * The blog's list: one row per post, newest first. Plain rows on hairlines,
+ * no cards, like the docs' reference lists. The day and the reading time sit
+ * in a column on the left, the title and its one-line description on the
+ * right; on a phone the day and the time go above the title.
+ *
+ * Every element carries a class, so the docs' prose styles (which touch only
+ * class-less lists and links) leave it alone.
+ */
+import { Badge } from "@/components/ui/badge";
+import { BLOG, formatDate, isoDay, postUrl, readingMinutes, type Post } from "@/lib/blog";
+
+interface Props {
+  posts: Post[];
+}
+
+const { posts } = Astro.props;
+---
+
+{posts.length === 0 ? (
+  <p class="text-muted-foreground">{BLOG.empty}</p>
+) : (
+  <ol class="m-0 list-none border-t border-line p-0">
+    {posts.map((post) => (
+      <li class="m-0 border-b border-line p-0">
+        <a
+          href={postUrl(post)}
+          class="group grid grid-cols-1 items-baseline gap-x-6 gap-y-1.5 rounded-md py-5 no-underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring sm:grid-cols-[7rem_minmax(0,1fr)]"
+        >
+          <span class="flex gap-2 whitespace-nowrap text-[0.8125rem] tabular-nums text-muted-foreground sm:flex-col sm:gap-1">
+            <time datetime={isoDay(post.data.date)}>{formatDate(post.data.date)}</time>
+            <span>
+              <span aria-hidden="true" class="mr-2 select-none opacity-50 sm:hidden">·</span>{readingMinutes(post.body)} min read
+            </span>
+          </span>
+          <span class="block min-w-0">
+            <span class="block text-[1.0625rem] font-semibold leading-[1.45] tracking-[-0.011em] text-foreground decoration-1 underline-offset-[0.2em] [text-wrap:pretty] group-hover:underline">
+              {post.data.title}
+              {post.data.draft && <Badge text="Draft" variant="warning" size="small" class="ml-2 align-middle" />}
+            </span>
+            {post.data.description && (
+              <span class="mt-1.5 block text-[0.9375rem] leading-relaxed text-muted-foreground [text-wrap:pretty]">
+                {post.data.description}
+              </span>
+            )}
+          </span>
+        </a>
+      </li>
+    ))}
+  </ol>
+)}

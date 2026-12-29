@@ -1,0 +1,85 @@
+---
+/**
+ * /blog/<slug>/: one post, in the docs frame with the sidebar's "Blog" row
+ * marked. The docs title block, with the byline (author, day, reading time)
+ * where a docs page has its "Updated" line. At the foot, the author line where
+ * a docs page has "Edit this page". The pager walks to the older post
+ * (Previous) and the newer one (Next).
+ */
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import AuthorLine from "../../components/blog/AuthorLine.astro";
+import {
+  getCollectionPageProps,
+  getCollectionStaticPaths,
+  getLastUpdated,
+  getRouteFlags,
+  getSidebar,
+  getTOC,
+} from "@cloudflare/nimbus-docs/runtime";
+import { components } from "../../components";
+import { BLOG, FEED_HEAD, authorOf, blogPosts, postUrl, readingMinutes } from "../../lib/blog";
+
+export const prerender = true;
+export const getStaticPaths = getCollectionStaticPaths("blog");
+
+const { entry, Content, headings } = await getCollectionPageProps(Astro, "blog");
+
+const sidebar = await getSidebar("/blog");
+
+const posts = await blogPosts();
+const at = posts.findIndex((post) => post.id === entry.id);
+const older = at >= 0 ? posts[at + 1] : undefined;
+const newer = at > 0 ? posts[at - 1] : undefined;
+const prevNext = {
+  ...(older ? { prev: { label: older.data.title, href: postUrl(older) } } : {}),
+  ...(newer ? { next: { label: newer.data.title, href: postUrl(newer) } } : {}),
+};
+
+const breadcrumbs = [
+  { label: "Home", href: "/" },
+  { label: BLOG.heading, href: "/blog/" },
+  { label: entry.data.title },
+];
+
+const author = authorOf(entry);
+// Frontmatter wins, git is the fallback, as on a docs page. A post not
+// committed yet has no git date: its own day stands in.
+const lastUpdated = entry.data.lastUpdated ?? (await getLastUpdated(entry)) ?? entry.data.date;
+
+const { tableOfContents: tocOn } = await getRouteFlags(entry);
+const tocConfig = entry.data.tableOfContents;
+const toc = tocOn && tocConfig !== false ? getTOC(headings, tocConfig) : false;
+
+const markdownPath = `/blog/${entry.id}/index.md`;
+const markdownUrl = Astro.site ? new URL(markdownPath, Astro.site).href : markdownPath;
+const socialImage = entry.data.socialImage ?? `/og/blog/${entry.id}.png`;
+---
+
+<DocsLayout
+  title={entry.data.title}
+  metaTitle={entry.data.metaTitle}
+  description={entry.data.description}
+  sidebar={sidebar}
+  headings={toc}
+  breadcrumbs={breadcrumbs}
+  prevNext={prevNext}
+  banner={entry.data.banner}
+  head={[...(entry.data.head ?? []), FEED_HEAD]}
+  searchable={entry.data.searchable}
+  noindex={entry.data.noindex}
+  markdownUrl={markdownUrl}
+  socialImage={socialImage}
+  lastUpdated={lastUpdated}
+  draft={entry.data.draft}
+  collection="blog"
+  entryId={entry.id}
+  byline={{ name: author.name, date: entry.data.date, minutes: readingMinutes(entry.body) }}
+  article={{
+    type: "BlogPosting",
+    datePublished: entry.data.date,
+    author: { name: author.name, url: author.link.url },
+  }}
+>
+  <Content components={components} />
+  <AuthorLine slot="content-footer" author={author} />
+</DocsLayout>

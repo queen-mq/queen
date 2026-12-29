@@ -23,6 +23,8 @@ import {
 } from "../lib/home";
 import { APART, GROW, KAFKA, LANGUAGES, MOVE, REPLACES, TOGETHER, paint, paintLines } from "../lib/home-code";
 import { LAST, RUNS } from "../lib/home-runs";
+// The blog's feed in the head, so a feed reader given queenmq.com finds it.
+import { FEED_HEAD } from "../lib/blog";
 
 const [apart, together, grow, move, kafka] = await Promise.all([
   paintLines(APART),
@@ -37,7 +39,7 @@ const tabs = [...languages.map((l) => ({ label: l.label, language: true })), { l
 const { wide, phone } = theConsole.picture;
 ---
 
-<BaseLayout title={HOME_TITLE} description={config.description}>
+<BaseLayout title={HOME_TITLE} description={config.description} head={[FEED_HEAD]}>
   <div class="home">
     <nav class="nav" aria-label="Site">
       <a class="logo" href="/" aria-label="QueenMQ" set:html={logo} />

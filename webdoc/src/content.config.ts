@@ -3,6 +3,7 @@ import { defineCollection } from "astro:content";
 // `astro/zod` (the pattern nimbus-docs' own schema helpers document).
 import { z } from "astro/zod";
 import { docsCollection, partialsCollection } from "@cloudflare/nimbus-docs/content";
+import { AUTHOR_IDS } from "./lib/blog-authors";
 
 /**
  * Queen MQ docs frontmatter.
@@ -68,4 +69,26 @@ export const collections = {
     }),
   ),
   partials: defineCollection(partialsCollection()),
+  /**
+   * Blog posts: `src/content/blog/<slug>.mdx`, served at `/blog/<slug>/` by
+   * src/pages/blog/[...slug].astro. The docs schema (so `description`,
+   * `draft` and the rest behave as on a docs page) plus:
+   *
+   *   date       the day the post is published, `2026-12-18`. Orders the list
+   *              and the feed, and is the date in the byline.
+   *   author     a key of src/lib/blog-authors.ts.
+   *   metaTitle  the `<title>` a search result shows, when `title` is longer
+   *              than 55 characters (the result cuts it near 65, with
+   *              " | QueenMQ" added). The heading keeps the full title.
+   */
+  blog: defineCollection(
+    docsCollection({
+      base: "blog",
+      schemaFields: {
+        date: z.coerce.date(),
+        author: z.enum(AUTHOR_IDS),
+        metaTitle: z.string().max(55).optional(),
+      },
+    }),
+  ),
 };

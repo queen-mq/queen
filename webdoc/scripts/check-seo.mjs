@@ -22,7 +22,8 @@
  *      as the site name, carried the homepage's page title instead.
  *
  * Section 1 also asserts what was added with these fixes: every doc page has a
- * TechArticle with its `dateModified`.
+ * TechArticle with its `dateModified`. The blog has its own types: the list
+ * page a Blog, each post a BlogPosting that also carries its `datePublished`.
  *
  * Run after `pnpm build`.
  */
@@ -211,13 +212,22 @@ for (const page of htmlPages) {
 
 // 1. Structured data: breadcrumb trails, the site's name, one article per page --
 
-/** Content files git tracks, as URL paths (`manage/backups.mdx` -> `/manage/backups/`). */
+/**
+ * Content files git tracks, as URL paths (`manage/backups.mdx` -> `/manage/backups/`,
+ * a post `src/content/blog/first.mdx` -> `/blog/first/`).
+ */
 const tracked = new Set(
-  execFileSync("git", ["ls-files", "src/content/docs"], { cwd: WEBDOC, encoding: "utf8" })
+  execFileSync("git", ["ls-files", "src/content/docs", "src/content/blog"], { cwd: WEBDOC, encoding: "utf8" })
     .split("\n")
-    .filter(Boolean)
-    .map((f) => `/${f.replace(/^src\/content\/docs\//, "").replace(/(\/index)?\.mdx?$/, "")}/`),
+    .filter((f) => /\.mdx?$/.test(f))
+    .map((f) =>
+      f.startsWith("src/content/blog/")
+        ? `/blog/${f.replace(/^src\/content\/blog\//, "").replace(/(\/index)?\.mdx?$/, "")}/`
+        : `/${f.replace(/^src\/content\/docs\//, "").replace(/(\/index)?\.mdx?$/, "")}/`,
+    ),
 );
+/** The node that says what a page is: a docs page, the blog's list, a post. */
+const ARTICLE_TYPES = new Set(["TechArticle", "Blog", "BlogPosting"]);
 const isTracked = (urlPath) => tracked.has(urlPath);
 const undatedLocal = [];
 
@@ -247,13 +257,19 @@ for (const page of indexable) {
   }
 
   if (page.urlPath !== "/") {
-    const article = nodes.find((n) => n["@type"] === "TechArticle");
-    if (!article) fail(rel(page.abs), "no TechArticle node. See src/layouts/DocsLayout.astro.");
-    else if (!article.dateModified) {
-      // The date is git's, so a page written but not committed has none yet.
-      // That is a local state, not a defect: CI builds committed pages only.
-      if (isTracked(page.urlPath)) fail(rel(page.abs), "the TechArticle has no dateModified.");
-      else undatedLocal.push(page.urlPath);
+    const article = nodes.find((n) => ARTICLE_TYPES.has(n["@type"]));
+    if (!article) {
+      fail(rel(page.abs), "no TechArticle node (Blog or BlogPosting on the blog). See src/layouts/DocsLayout.astro.");
+    } else {
+      if (article["@type"] === "BlogPosting" && !article.datePublished) {
+        fail(rel(page.abs), "the BlogPosting has no datePublished: the post's `date:`.");
+      }
+      if (!article.dateModified) {
+        // The date is git's, so a page written but not committed has none yet.
+        // That is a local state, not a defect: CI builds committed pages only.
+        if (isTracked(page.urlPath)) fail(rel(page.abs), `the ${article["@type"]} has no dateModified.`);
+        else undatedLocal.push(page.urlPath);
+      }
     }
   }
 

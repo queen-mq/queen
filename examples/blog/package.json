@@ -1,0 +1,12 @@
+{
+  "name": "queen-examples-blog",
+  "private": true,
+  "type": "module",
+  "description": "The programs of the posts on queenmq.com/blog/.",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "queen-mq": "file:../../clients/client-js"
+  }
+}

@@ -25,9 +25,23 @@ type Props = DocsPageProps & {
   sourceOfTruth?: string[];
   /** Repo-relative paths of the tests or examples that execute what it shows. */
   verifiedBy?: string[];
+  /** The `<title>`, when it differs from the heading: a long blog title. */
+  metaTitle?: string;
+  /** A blog post's author, day and reading time, in place of the "Updated" line. */
+  byline?: { name: string; date: Date; minutes: number };
+  /**
+   * What the page is to a search engine, when it is not a TechArticle: the
+   * blog's list page (`Blog`) and its posts (`BlogPosting`, which also have an
+   * author and a publication day).
+   */
+  article?: {
+    type: "Blog" | "BlogPosting";
+    datePublished?: Date;
+    author?: { name: string; url: string };
+  };
 };
 
-const { title, description, sidebar, headings, breadcrumbs, prevNext, mode = "doc", banner, head = [], searchable, noindex, markdownUrl, socialImage, lastUpdated, editUrl, draft, audience, collection, entryId, sourceOfTruth = [], verifiedBy = [] } = Astro.props;
+const { title, description, sidebar, headings, breadcrumbs, prevNext, mode = "doc", banner, head = [], searchable, noindex, markdownUrl, socialImage, lastUpdated, editUrl, draft, audience, collection, entryId, sourceOfTruth = [], verifiedBy = [], metaTitle, byline, article } = Astro.props;
 
 // `sourceOfTruth` and `verifiedBy` are the site's own evidence trail: dozens of
 // pages carry them and until now nothing rendered them, so a reader could not
@@ -118,7 +132,8 @@ const breadcrumbLd =
 // the software that astro.config.ts declares site-wide. The framework's own
 // WebPage node carries no @id, so this is the node that joins each page to
 // that graph. `dateModified` is the same git date as the "Updated" line and
-// the sitemap's <lastmod>. No `datePublished`: nothing records it.
+// the sitemap's <lastmod>. No `datePublished` on a docs page: nothing records
+// it. A blog post records it (its `date`), and names a person as its author.
 // A `mode: custom` page (the map, /map/) draws its own body without the
 // title block, and is still an article: scripts/check-seo.mjs wants this node
 // on every indexable page but the homepage.
@@ -127,16 +142,19 @@ const pageUrl = Astro.site ? new URL(Astro.url.pathname, Astro.site).href : null
 const articleLd =
   siteUrl && pageUrl
     ? {
-        "@type": "TechArticle",
+        "@type": article?.type ?? "TechArticle",
         "@id": `${pageUrl}#article`,
         headline: title,
         ...(description ? { description } : {}),
         url: pageUrl,
         mainEntityOfPage: pageUrl,
         inLanguage: config.locale ?? "en",
+        ...(article?.datePublished ? { datePublished: article.datePublished.toISOString() } : {}),
         ...(lastUpdated ? { dateModified: new Date(lastUpdated).toISOString() } : {}),
         ...(socialImage ? { image: new URL(socialImage, siteUrl).href } : {}),
-        author: { "@id": `${siteUrl}#org` },
+        author: article?.author
+          ? { "@type": "Person", name: article.author.name, url: article.author.url }
+          : { "@id": `${siteUrl}#org` },
         publisher: { "@id": `${siteUrl}#org` },
         about: { "@id": `${siteUrl}#software` },
         isPartOf: { "@id": `${siteUrl}#website` },
@@ -166,7 +184,7 @@ const hasContentFooter = Astro.slots.has("content-footer");
 const hasPagination = Astro.slots.has("pagination");
 ---
 
-<BaseLayout title={title} description={description} noindex={noindex || draft} markdownUrl={markdownUrl} socialImage={socialImage} lastUpdated={lastUpdated} head={headWithBreadcrumbs} collection={collection} entryId={entryId}>
+<BaseLayout title={metaTitle ?? title} description={description} noindex={noindex || draft} markdownUrl={markdownUrl} socialImage={socialImage} lastUpdated={lastUpdated} head={headWithBreadcrumbs} collection={collection} entryId={entryId}>
   <div class="flex flex-col min-h-screen">
     {hasHeader ? <slot name="header" /> : <Header collection={collection} entryId={entryId} showSidebar={showSidebar} sidebarUnder={showSidebar && !isCustom} title={isCustom ? title : undefined} panelUnder={isCustom} />}
 
@@ -280,7 +298,7 @@ const hasPagination = Astro.slots.has("pagination");
                     {description && (
                       <p class="text-[0.9375rem] sm:text-[1.0625rem] text-muted-foreground leading-relaxed mt-2 mb-2 [text-wrap:pretty]">{description}</p>
                     )}
-                    <PageActions markdownUrl={markdownUrl} lastUpdated={lastUpdated} class={description ? undefined : "mt-3"} />
+                    <PageActions markdownUrl={markdownUrl} lastUpdated={lastUpdated} byline={byline} class={description ? undefined : "mt-3"} />
                     {headings !== false && headings.length > 0 && (
                       <div class="bg-background/95 supports-[backdrop-filter]:bg-background/85 sticky top-14 z-20 -mx-4 mt-3 px-4 py-2 backdrop-blur lg:-mx-6 lg:px-6 xl:hidden">
                         <MobileTOC headings={headings} />

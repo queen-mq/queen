@@ -63,6 +63,15 @@
     "/benchmarks/transactions",
     "/benchmarks/transactions/index.md",
     "/benchmarks/transactions/index.mdx",
+    "/blog",
+    "/blog/llms.txt",
+    "/blog/rate-limiting-without-redis",
+    "/blog/rate-limiting-without-redis/index.md",
+    "/blog/rss.xml",
+    "/blog/slow-ai-answers",
+    "/blog/slow-ai-answers/index.md",
+    "/blog/write-ahead-log-for-your-app",
+    "/blog/write-ahead-log-for-your-app/index.md",
     "/book",
     "/book/cover.webp",
     "/book/edition.json",
@@ -377,6 +386,10 @@
     "/og/benchmarks/queen-vs-kafka.png",
     "/og/benchmarks/soak.png",
     "/og/benchmarks/transactions.png",
+    "/og/blog.png",
+    "/og/blog/rate-limiting-without-redis.png",
+    "/og/blog/slow-ai-answers.png",
+    "/og/blog/write-ahead-log-for-your-app.png",
     "/og/book.png",
     "/og/integrations.png",
     "/og/integrations/kafka-frameworks.png",
@@ -539,6 +552,8 @@
     "/reference/transaction/index.md",
     "/reference/transaction/index.mdx",
     "/robots.txt",
+    "/screenshots/console-60-brokers-phone.png",
+    "/screenshots/console-60-brokers.png",
     "/screenshots/console-overview.png",
     "/screenshots/dashboard-overview.png",
     "/screenshots/dashboard-queue-dark.webp",
@@ -4837,8 +4852,9 @@
   "redirectPages": [],
   "redirectRules": "cloudflare",
   "mounts": {
-    "docs": ""
+    "docs": "",
+    "blog": "/blog"
   },
   "opaqueNamespaces": [],
-  "builtAt": "2026-12-21T10:46:23.759Z"
+  "builtAt": "2026-12-29T11:13:17.380Z"
 }

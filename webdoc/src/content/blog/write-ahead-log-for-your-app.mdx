@@ -1,0 +1,166 @@
+---
+title: Use QueenMQ as the write-ahead log of your app
+description: A small app keeps its state in memory and writes every change to QueenMQ first. After a crash it reads the state back, from a snapshot and the events after it.
+date: 2026-12-16
+author: alice-viola
+---
+
+A database does not change its tables first. It writes the change to a log, waits until the log is on disk, and only then says "done". The tables change later. If the database crashes, it reads the log again when it starts, so nothing it said "done" to is lost. This log is the write-ahead log, or WAL.
+
+An app can work the same way. Some apps keep their state in memory because memory is fast: a booking service, a game server, an auction. They can't lose that state when the process dies, so they write every change somewhere safe before they make it. Here that place is QueenMQ. We build a small app in one JavaScript file, and then we crash it.
+
+## The app
+
+The app sells the seats of a concert. Its state is who has which seat, and it lives in memory:
+
+```js
+let state = { seats: {}, next: 0 }
+
+function apply (event) {
+  state.seats[event.seat] = event.name
+  state.next += 1
+}
+```
+
+Every change is an event, like "carla gets seat 3", and `apply` is the only code that changes the state.
+
+The journal is one partition, `concert`, in a queue called `journal`. A partition keeps its messages in order and numbers them: 0, 1, 2, with no gaps. That number is the offset. `next` counts the events applied, so it is also the offset of the next event.
+
+## Write first, then change memory
+
+```js
+async function book (name, seat) {
+  const owner = state.seats[seat]
+  if (owner) return log(`${name} wants seat ${seat}: taken by ${owner}`)
+
+  const event = { id: `${name}-${seat}`, name, seat }
+
+  // 1. Write the event to the journal. The answer comes when it is
+  // on disk, and only while we hold the lock.
+  try {
+    await queen.transaction().guard(lock)
+      .queue('journal').partition('concert')
+      .push([{ transactionId: event.id, data: event }])
+      .commit()
+  } catch (err) {
+    // A retry of a write that got in: it is in the journal already.
+    // Any other error stops the program. The next start reads the
+    // journal and knows what happened.
+    if (err.reason !== 'duplicate') throw err
+  }
+
+  // 2. Change the state in memory.
+  apply(event)
+  log(`${name} gets seat ${seat}`)
+
+  // 3. Every 5 events, save a snapshot, so a start reads less.
+  if (state.next % 5 === 0) {
+    await queen.kv.put('snapshots', 'concert', state, { forever: true })
+    log(`snapshot saved at event ${state.next}`)
+  }
+}
+```
+
+The order is the whole idea. QueenMQ answers the write when the event is on disk. On a cluster, it answers when most of the nodes have it on disk. Only then does the app change its memory.
+
+If the app dies before the write is answered, the booking did not happen, and carla never heard "yes". If it dies after, the event is in the journal, and the next start applies it. Memory can be lost at any moment. The journal can't.
+
+The event's id comes from the booking: `carla-3`. If the answer to a write gets lost on the network, the client sends the write again by itself. QueenMQ sees the same id, keeps one copy, and answers that it is a duplicate. For us that means the event is in the journal. Any other error stops the program, because we no longer know what the journal holds. The next start reads it and finds out.
+
+`book` handles one booking at a time. Two bookings for seat 3 at the same moment could both pass the check at the top. So a real server keeps its bookings in a line and handles them one after the other, like the loop at the end of the file.
+
+## Start: the snapshot, then the journal
+
+```js
+async function load () {
+  const saved = await queen.kv.get('snapshots', 'concert')
+  if (saved.found) state = saved.value
+  const from = state.next
+
+  const read = await queen.queue('journal')
+    .fetch('concert', { offsets: { concert: from } })
+  const events = read.get('concert').records
+  for (const record of events) apply(record.payload)
+
+  const where = saved.found
+    ? `snapshot at event ${from}` : 'no snapshot'
+  const taken = Object.keys(state.seats).length
+  log(`${where}, then ${events.length} events from the journal:` +
+    ` ${taken} seats sold`)
+}
+```
+
+The start reads the last snapshot from QueenMQ's key-value store, then every event after it. `fetch` reads a partition by offset: no consumer group, no lease, nothing to ack. Without the snapshots, every start would read the journal from the beginning, and the journal only grows.
+
+A value in the key-value store can be up to 64 KiB by default (`QUEEN_KV_MAX_VALUE_BYTES`). A bigger state can go in a file or in S3, as long as its offset is saved with it.
+
+## One writer at a time
+
+If two copies of the app run at once, each one has its own memory, and both can sell seat 3. This happens more often than you'd think: during a deploy, Kubernetes starts the new copy before it stops the old one. So a copy takes a lock before it starts:
+
+```js
+const lock = queen.lock('concert-writer', { ttl: '10s' })
+```
+
+```js
+if (!(await lock.acquire({ wait: '1m' }))) {
+  throw new Error('another copy still holds the lock')
+}
+```
+
+The lock is a lease. While the app runs, the client renews it in the background. If the app dies, the lock runs out 10 seconds later, and the next copy takes it.
+
+A lock alone is not enough, though. A copy can stop for a while, in a long pause or behind a network cut, lose its lock without knowing it, and then wake up and write. This is why the write has `.guard(lock)`: QueenMQ commits it only if this copy still holds the lock. If not, the write is refused, and the program stops.
+
+## Crash it
+
+Start a broker in one terminal:
+
+```bash
+docker run -p 6632:6632 ghcr.io/queen-mq/queen
+```
+
+In another terminal, install the client with `npm install queen-mq` (it needs Node 24 or newer). Seven people book a seat. Then the app crashes, before its next snapshot and without giving the lock back:
+
+```bash
+node journal.mjs ana:1 ben:2 carla:3 dan:4 eva:5 finn:6 gus:7 --crash
+```
+
+```text
+0.0s  waiting for the lock
+0.2s  got the lock
+0.2s  no snapshot, then 0 events from the journal: 0 seats sold
+0.2s  ana gets seat 1
+0.3s  ben gets seat 2
+0.3s  carla gets seat 3
+0.3s  dan gets seat 4
+0.3s  eva gets seat 5
+0.3s  snapshot saved at event 5
+0.4s  finn gets seat 6
+0.4s  gus gets seat 7
+0.4s  crash
+```
+
+Start it again. Hana wants seat 3, and Ivo wants seat 8:
+
+```bash
+node journal.mjs hana:3 ivo:8
+```
+
+```text
+0.0s  waiting for the lock
+9.9s  got the lock
+9.9s  snapshot at event 5, then 2 events from the journal: 7 seats sold
+9.9s  hana wants seat 3: taken by carla
+10.0s  ivo gets seat 8
+```
+
+The new copy waited ten seconds, until the dead copy's lock ran out. Then it read the snapshot taken after five events, and the two events after it: finn and gus. Nobody lost a seat, and Hana can't have Carla's.
+
+## What it costs
+
+- **Every change waits for the disk.** On a laptop, with one broker in Docker, a write took about 2 ms. On a cluster it also waits for the other nodes. If you need more changes a second, write several events in one push.
+- **The journal stays as long as you keep it.** By default QueenMQ keeps every message. If you turn retention on, keep at least the events after your oldest snapshot.
+- **One partition is one line of changes.** If your app has parts that don't depend on each other, like one game per room, give each room its own partition, snapshot and lock. Then the rooms write at the same time.
+
+The program is about 100 lines, in [`examples/blog/journal.mjs`](https://github.com/queen-mq/queen/blob/master/examples/blog/journal.mjs). The docs say more about [reads by offset](/writing-applications/pop/#read-it-again), the [key-value store and locks](/writing-applications/kv-locks-timers/), and what an answered write [promises](/introduction/guarantees/).
