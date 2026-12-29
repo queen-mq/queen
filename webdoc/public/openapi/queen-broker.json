@@ -45,6 +45,12 @@
       "name": "Ephemeral queues"
     },
     {
+      "name": "Sub-clusters and moves"
+    },
+    {
+      "name": "Namespaces"
+    },
+    {
       "name": "Operator"
     },
     {
@@ -806,8 +812,15 @@
           }
         ],
         "responses": {
-          "200": {
-            "description": "OK"
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "x-queen-access-level": "read-write",
@@ -820,22 +833,17 @@
           }
         ],
         "requestBody": {
-          "required": false,
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {
-                  "seconds": {
-                    "type": "integer",
-                    "format": "int32"
-                  }
-                }
+                "additionalProperties": true
               }
             }
           },
-          "x-queen-schema": "derived",
-          "x-queen-schema-source": "RenewBody"
+          "x-queen-schema": "opaque",
+          "description": "The handler reads this body as a dynamic JSON document, so the exact shape is not recoverable from a type. The listed keys are the ones the handler reads by name."
         }
       }
     },
@@ -1846,6 +1854,31 @@
         "x-queen-note": "Query parameters are not read by name in this handler (it hands the request on), so they are not recoverable from it. See the reference page for this route."
       }
     },
+    "/api/v1/system/raft/probe": {
+      "put": {
+        "operationId": "raft_probe",
+        "tags": [
+          "Operator"
+        ],
+        "summary": "PUT /api/v1/system/raft/probe",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "x-queen-access-level": "admin",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/handlers/raft.rs::handle_raft_probe",
+        "x-queen-query-params": "forwarded",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-queen-note": "Query parameters are not read by name in this handler (it hands the request on), so they are not recoverable from it. See the reference page for this route."
+      }
+    },
     "/auth/me": {
       "get": {
         "operationId": "auth_me",
@@ -1991,6 +2024,9 @@
                   "partition": {
                     "type": "string"
                   },
+                  "namespace": {
+                    "type": "string"
+                  },
                   "messages": {
                     "type": "array",
                     "items": {
@@ -2093,6 +2129,14 @@
             }
           },
           {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "x-queen-tenant",
             "in": "header",
             "required": false,
@@ -2163,6 +2207,9 @@
                     "type": "string"
                   },
                   "group": {
+                    "type": "string"
+                  },
+                  "namespace": {
                     "type": "string"
                   },
                   "acks": {
@@ -2248,6 +2295,9 @@
                 "properties": {
                   "queue": {
                     "type": "string"
+                  },
+                  "namespace": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -2269,6 +2319,14 @@
         ],
         "summary": "GET /api/v1/ephemeral/queues",
         "parameters": [
+          {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "x-queen-tenant",
             "in": "header",
@@ -2296,7 +2354,7 @@
         "x-queen-access-level": "read-only",
         "x-queen-tenant-scoped": true,
         "x-queen-handler": "server/src/handlers/ephemeral.rs::handle_ephemeral_queues",
-        "x-queen-query-params": "none",
+        "x-queen-query-params": "adhoc",
         "security": [
           {
             "bearerAuth": []
@@ -2322,6 +2380,14 @@
           },
           {
             "name": "group",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "namespace",
             "in": "query",
             "required": false,
             "schema": {
@@ -2390,6 +2456,14 @@
             }
           },
           {
+            "name": "namespace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "x-queen-tenant",
             "in": "header",
             "required": false,
@@ -2416,7 +2490,7 @@
         "x-queen-access-level": "read-write",
         "x-queen-tenant-scoped": true,
         "x-queen-handler": "server/src/handlers/ephemeral.rs::handle_ephemeral_delete_queue",
-        "x-queen-query-params": "none",
+        "x-queen-query-params": "adhoc",
         "security": [
           {
             "bearerAuth": []
@@ -2653,6 +2727,58 @@
         "x-queen-access-level": "read-write",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/handlers/ephemeral.rs::handle_ephemeral_ready",
+        "x-queen-query-params": "none",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/kafka/_txn/stage": {
+      "post": {
+        "operationId": "txn_stage",
+        "tags": [
+          "Other"
+        ],
+        "summary": "POST /api/v1/kafka/_txn/stage",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The credential's access level does not cover this route.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/kafka_inproc.rs::handle_txn_stage",
         "x-queen-query-params": "none",
         "security": [
           {
@@ -3398,7 +3524,7 @@
         },
         "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": true,
-        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_quota_set",
+        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_limits_set",
         "x-queen-query-params": "adapter",
         "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
         "security": [
@@ -3462,7 +3588,7 @@
         },
         "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
-        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_quota_set",
+        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_limits_set",
         "x-queen-query-params": "adapter",
         "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
         "security": [
@@ -3526,7 +3652,7 @@
         },
         "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
-        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_quota_set",
+        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_limits_set",
         "x-queen-query-params": "adapter",
         "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
         "security": [
@@ -5442,7 +5568,7 @@
         },
         "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
-        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_flag_set",
+        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_limits_set",
         "x-queen-query-params": "adapter",
         "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
         "security": [
@@ -5557,7 +5683,7 @@
         },
         "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
-        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_flag_set",
+        "x-queen-handler": "server/src/rsm/facade/real/phase2.rs::api_limits_set",
         "x-queen-query-params": "adapter",
         "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
         "security": [
@@ -7667,6 +7793,1409 @@
             "bearerAuth": []
           }
         ]
+      }
+    },
+    "/api/v1/cluster": {
+      "get": {
+        "operationId": "get_api_v1_cluster",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "GET /api/v1/cluster",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/cluster/history": {
+      "get": {
+        "operationId": "get_api_v1_cluster_history",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "GET /api/v1/cluster/history",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/cluster/sub-clusters": {
+      "get": {
+        "operationId": "get_api_v1_cluster_sub_clusters",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "GET /api/v1/cluster/sub-clusters",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/cluster/sub-clusters/{subCluster}/retire": {
+      "post": {
+        "operationId": "post_api_v1_cluster_sub_clusters_subCluster_retire",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "POST /api/v1/cluster/sub-clusters/:subCluster/retire",
+        "parameters": [
+          {
+            "name": "subCluster",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/cluster/moves": {
+      "get": {
+        "operationId": "get_api_v1_cluster_moves",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "GET /api/v1/cluster/moves",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "operationId": "post_api_v1_cluster_moves",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "POST /api/v1/cluster/moves",
+        "parameters": [
+          {
+            "name": "x-queen-tenant",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Tenant to scope this request to. Read only when QUEEN_TENANCY_HEADER is on; unauthenticated by design, so the broker must not be reachable directly by tenants."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": true,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/cluster/moves/{id}": {
+      "get": {
+        "operationId": "get_api_v1_cluster_moves_id",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "GET /api/v1/cluster/moves/:id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/cluster/moves/{id}/cancel": {
+      "post": {
+        "operationId": "post_api_v1_cluster_moves_id_cancel",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "POST /api/v1/cluster/moves/:id/cancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/cluster/moves/{id}/undo": {
+      "post": {
+        "operationId": "post_api_v1_cluster_moves_id_undo",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "POST /api/v1/cluster/moves/:id/undo",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/cluster/moves/{id}/take-back": {
+      "post": {
+        "operationId": "post_api_v1_cluster_moves_id_take_back",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "POST /api/v1/cluster/moves/:id/take-back",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/cluster/moves/{id}/release": {
+      "post": {
+        "operationId": "post_api_v1_cluster_moves_id_release",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "POST /api/v1/cluster/moves/:id/release",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/cluster/homes": {
+      "get": {
+        "operationId": "get_api_v1_cluster_homes",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "GET /api/v1/cluster/homes",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/cluster/homes/move": {
+      "post": {
+        "operationId": "post_api_v1_cluster_homes_move",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "POST /api/v1/cluster/homes/move",
+        "parameters": [
+          {
+            "name": "x-queen-tenant",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Tenant to scope this request to. Read only when QUEEN_TENANCY_HEADER is on; unauthenticated by design, so the broker must not be reachable directly by tenants."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": true,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/cluster/homes/default": {
+      "put": {
+        "operationId": "put_api_v1_cluster_homes_default",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "PUT /api/v1/cluster/homes/default",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/cluster/advice": {
+      "get": {
+        "operationId": "get_api_v1_cluster_advice",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "GET /api/v1/cluster/advice",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/cluster/advice/{id}/start": {
+      "post": {
+        "operationId": "post_api_v1_cluster_advice_id_start",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "POST /api/v1/cluster/advice/:id/start",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/cluster/advice/{id}/dismiss": {
+      "post": {
+        "operationId": "post_api_v1_cluster_advice_id_dismiss",
+        "tags": [
+          "Sub-clusters and moves"
+        ],
+        "summary": "POST /api/v1/cluster/advice/:id/dismiss",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": false,
+        "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/namespaces": {
+      "get": {
+        "operationId": "get_api_v1_namespaces",
+        "tags": [
+          "Namespaces"
+        ],
+        "summary": "GET /api/v1/namespaces",
+        "parameters": [
+          {
+            "name": "x-queen-tenant",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Tenant to scope this request to. Read only when QUEEN_TENANCY_HEADER is on; unauthenticated by design, so the broker must not be reachable directly by tenants."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": true,
+        "x-queen-handler": "server/src/rsm/facade/groups/nsroute.rs::namespaces_api",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/namespaces/{namespace}": {
+      "get": {
+        "operationId": "get_api_v1_namespaces_namespace",
+        "tags": [
+          "Namespaces"
+        ],
+        "summary": "GET /api/v1/namespaces/:namespace",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-queen-tenant",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Tenant to scope this request to. Read only when QUEEN_TENANCY_HEADER is on; unauthenticated by design, so the broker must not be reachable directly by tenants."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": true,
+        "x-queen-handler": "server/src/rsm/facade/groups/nsroute.rs::namespaces_api",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "put_api_v1_namespaces_namespace",
+        "tags": [
+          "Namespaces"
+        ],
+        "summary": "PUT /api/v1/namespaces/:namespace",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-queen-tenant",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Tenant to scope this request to. Read only when QUEEN_TENANCY_HEADER is on; unauthenticated by design, so the broker must not be reachable directly by tenants."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": true,
+        "x-queen-handler": "server/src/rsm/facade/groups/nsroute.rs::namespaces_api",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
+      }
+    },
+    "/api/v1/namespaces/{namespace}/aliases": {
+      "put": {
+        "operationId": "put_api_v1_namespaces_namespace_aliases",
+        "tags": [
+          "Namespaces"
+        ],
+        "summary": "PUT /api/v1/namespaces/:namespace/aliases",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-queen-tenant",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Tenant to scope this request to. Read only when QUEEN_TENANCY_HEADER is on; unauthenticated by design, so the broker must not be reachable directly by tenants."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Shape not derivable from a Rust type. See the route's page under /reference/http for the field-by-field contract."
+                }
+              }
+            },
+            "x-queen-schema": "opaque"
+          },
+          "400": {
+            "description": "Malformed request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No leader is known (an election, or a cluster without its majority), or the command timed out: retry after the Retry-After seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-queen-access-level": "read-write",
+        "x-queen-tenant-scoped": true,
+        "x-queen-handler": "server/src/rsm/facade/groups/nsroute.rs::namespaces_api",
+        "x-queen-query-params": "adapter",
+        "x-queen-note": "Served by the broker's generic adapter, which reads its own query string and body: parameters and body are documented on the reference page for this route, not derived here.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "x-queen-schema": "opaque"
+        }
       }
     }
   }

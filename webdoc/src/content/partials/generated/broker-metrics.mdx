@@ -15,7 +15,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
       - server/src/rsm/facade/real/phase2/link.rs
 */}
 
-`GET /metrics/prometheus` exposes **181 families**. Every one describes the node that answered: `queen_process_*` counts what this node did since it started, and the `queen_raft_*` families describe its replicated log, its store and its pipeline. Scrape every node. The pipeline timing, admission and forwarding families are skipped when `QUEEN_RAFT_METRICS` is `0`, `false`, `off` or `no`; it is on by default. The per-queue families are written only for queues that have something to report. 27 families are declared but not written by this release; their Help says so.
+`GET /metrics/prometheus` exposes **177 families**. Every one describes the node that answered: `queen_process_*` counts what this node did since it started, and the `queen_raft_*` families describe its replicated log, its store and its pipeline. Scrape every node. The pipeline timing, admission and forwarding families are skipped when `QUEEN_RAFT_METRICS` is `0`, `false`, `off` or `no`; it is on by default. The per-queue families are written only for queues that have something to report. 24 families are declared but not written by this release; their Help says so.
 
 ### Process (this broker instance)
 
@@ -94,9 +94,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | --- | --- | --- |
 | `queen_raft_apply_channel_depth` | summary | Apply channel depth at receive |
 | `queen_raft_apply_entry_seconds` | summary | Per-entry apply duration (total) |
-| `queen_raft_apply_other_seconds` | summary | Per-entry apply remainder (store puts + dispatch + derived) |
 | `queen_raft_apply_receives_total` | counter | Apply-channel receives |
-| `queen_raft_apply_segment_seconds` | summary | Per-entry segment write_all duration |
 | `queen_raft_apply_stats` | counter | Apply thread counters (ApplyStats) |
 | `queen_raft_arrival_to_proposed_seconds` | summary | Command arrival to its entry proposed |
 | `queen_raft_checkpoint_rows` | summary | Rows per async checkpoint cut |
@@ -105,9 +103,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | `queen_raft_drain_commands` | summary | Drain size in commands |
 | `queen_raft_drain_messages` | summary | Drain size in messages |
 | `queen_raft_drain_to_propose_seconds` | summary | Cycle drain to its entry proposed (PERF-G leg 2) |
-| `queen_raft_durable_dir_fsync_seconds` | summary | Durable point directory fsync duration |
 | `queen_raft_durable_point_seconds` | summary | Durable point duration (total) |
-| `queen_raft_durable_seg_fsync_seconds` | summary | Durable point segment-file fsync duration |
 | `queen_raft_group_bytes` | summary | Log group size in bytes |
 | `queen_raft_group_entries` | summary | Log group size in entries |
 | `queen_raft_keep_overlay_total` | counter | Planning cycles by what the kept overlay did |
@@ -122,7 +118,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | `queen_raft_planner_plan_seconds` | summary | Per-command planning duration, by kind |
 | `queen_raft_planner_slow_total` | counter | Slow-planned commands, by kind (O18) |
 | `queen_raft_pop_h_total_seconds` | summary | PERF-J: whole raft pop handler (entry to response), pop-only |
-| `queen_raft_pop_read_seconds` | summary | Pop payload read (segment render) latency |
+| `queen_raft_pop_read_seconds` | summary | Pop payload read (render) latency |
 | `queen_raft_propose_roundtrip_seconds` | summary | Entry proposed to its waiters answered (commit+apply+notify) |
 | `queen_raft_proposed_to_committed_seconds` | summary | Entry proposed to its group fsynced |
 | `queen_raft_push_h_await_seconds` | summary | PERF-J: push reply wait (propose+commit+apply+answer), push-only |
@@ -197,13 +193,13 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | `queen_sweeper_skip_locked_total` | counter | Rows another broker was already holding. Nothing in this release writes it, so it reads 0. |
 | `queen_sweeper_sleep_milliseconds` | gauge | Sleep the sweeper chose after the last cycle. Nothing in this release writes it, so it reads 0. |
 | `queen_timers_dlq_total` | counter | Timers dead-lettered after exhausting attempts. Nothing in this release writes it, so it reads 0. |
-| `queen_timers_due` | gauge | Timers due now, from the sweep probe (capped). Nothing in this release writes it, so it reads 0. |
-| `queen_timers_due_capped` | gauge | 1 when the due count hit its cap and is a floor. Nothing in this release writes it, so it reads 0. |
+| `queen_timers_due` | gauge | Timers past their due time, not fired yet: counted up to 10000, by the raft leader |
+| `queen_timers_due_capped` | gauge | 1 when the due count hit its cap and is a floor |
 | `queen_timers_fire_failures_total` | counter | Failed fire transactions by SQLSTATE class. Nothing in this release writes it, so it reads 0. |
 | `queen_timers_fire_lag_seconds` | gauge | Delivery lateness of fired timers, per tenant. Nothing in this release writes it, so it has no samples. |
 | `queen_timers_fire_lag_tenants_dropped_total` | counter | Fire-lag samples dropped because the tenant cap was reached. Nothing in this release writes it, so it reads 0. |
 | `queen_timers_fired_total` | counter | Fired timer segments by outcome. Nothing in this release writes it, so it reads 0. |
-| `queen_timers_oldest_late_seconds` | gauge | Lateness of the oldest due timer. Nothing in this release writes it, so it reads 0. |
+| `queen_timers_oldest_late_seconds` | gauge | Lateness of the oldest due timer |
 | `queen_timers_poisoned_total` | counter | Batches replayed one segment per call after a permanent error. Nothing in this release writes it, so it reads 0. |
 | `queen_timers_schedule_rejected_total` | counter | Timer schedules refused |
 

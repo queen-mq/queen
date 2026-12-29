@@ -87,7 +87,7 @@ const STATUS_TEXT = {
 function indexHandlers(files) {
   const out = new Map();
   for (const { path: file, text } of files) {
-    const re = /pub(?:\([^)]*\))? async fn (\w+)\s*\(([\s\S]*?)\)\s*->\s*Response\s*\{/g;
+    const re = /pub(?:\([^)]*\))? async fn (\w+)\s*\(([\s\S]*?)\)\s*->\s*(?:axum::response::)?Response\s*\{/g;
     let m;
     while ((m = re.exec(text))) {
       const [, name, args] = m;
@@ -551,6 +551,9 @@ const TAGS = [
   // EPHEMERAL_QUEUES.md §3.1 — its own tag, not folded into the message plane:
   // the two families share no storage, no durability contract and no verbs.
   ["Ephemeral queues", (p) => /^\/api\/v1\/ephemeral(\/|$)/.test(p)],
+  // The group router's two families, as gen-routes.mjs groups them.
+  ["Sub-clusters and moves", (p) => /^\/api\/v1\/cluster(\/|$)/.test(p)],
+  ["Namespaces", (p) => /^\/api\/v1\/namespaces(\/|$)/.test(p)],
   ["Operator", (p) => p.startsWith("/api/v1/system")],
   ["Cluster", (p) => p.startsWith("/api/v1/raft/")],
   ["Reads by offset", (p) =>
@@ -625,7 +628,7 @@ const TENANT_HEADER = {
 };
 
 /**
- * An operation the generic adapter serves (`api_impl` / `api_dynamic`). Its
+ * An operation the generic adapter serves (`api_once` / `api_dynamic`). Its
  * handler reads the raw query string and body itself, so neither is derivable
  * from a Rust type: the operation asserts the path, the method, the access
  * level and the tenant scoping, and points at the reference page for the rest.
@@ -658,7 +661,7 @@ function adapterOperation(r, oapiPath, params, level, tenantScoped) {
     },
     "x-queen-access-level": level,
     "x-queen-tenant-scoped": tenantScoped,
-    "x-queen-handler": `${RAFT_ADAPTER}::${r.handler}`,
+    "x-queen-handler": `${r.file ?? RAFT_ADAPTER}::${r.handler}`,
     "x-queen-query-params": "adapter",
     "x-queen-note":
       "Served by the broker's generic adapter, which reads its own query string and body: " +
@@ -687,7 +690,7 @@ function brokerSpec(handlers, structs) {
   let opaqueBodies = 0;
 
   for (const r of routes) {
-    if (r.via === "adapter") {
+    if (r.via !== "router") {
       const { oapiPath, params } = toOpenApiPath(r.path);
       const level = accessLevel(r.method, r.path);
       const tenantScoped =

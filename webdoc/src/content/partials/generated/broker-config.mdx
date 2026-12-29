@@ -8,7 +8,6 @@ description: "Every environment variable the broker reads, with the default the 
     Source of truth:
       - server/src/config.rs
       - server/src/handlers/kv.rs
-      - server/src/handlers/raft.rs
       - server/src/handlers/timers.rs
       - server/src/kafka_inproc.rs
       - server/src/proxy_embed.rs
@@ -29,7 +28,7 @@ description: "Every environment variable the broker reads, with the default the 
       - server/src/s3_inproc.rs
 */}
 
-The broker is configured entirely through environment variables: 120 of them, listed below with the defaults the code actually applies. Booleans go through one strict parser: an unparseable value is a fatal boot error, while unset and empty both fall back to the default.
+The broker is configured entirely through environment variables: 121 of them, listed below with the defaults the code actually applies. Booleans go through one strict parser: an unparseable value is a fatal boot error, while unset and empty both fall back to the default.
 
 **Also read as** is an older name for the same setting: either name configures the same thing, and the row's name wins when both are set.
 
@@ -50,6 +49,7 @@ The broker is configured entirely through environment variables: 120 of them, li
 | `QUEEN_KV_MAX_OPS_PER_CALL` | integer | `256` |  |
 | `QUEEN_KV_MAX_TENANTS` | integer | `10_000` |  |
 | `QUEEN_KV_MAX_VALUE_BYTES` | integer | `65536 (64 KiB)` |  |
+| `QUEEN_KV_QUOTA_COUNT_S` | integer | `10` |  |
 | `QUEEN_KV_QUOTA_HOT_PERCENT` | integer | `80` |  |
 | `QUEEN_KV_QUOTA_RELEASE_PERCENT` | integer | `90` |  |
 | `QUEEN_KV_READ_BURST` | integer | `400` |  |

@@ -20,9 +20,11 @@ import {
   assertFingerprint,
   brokerRoutes,
   cell,
+  CLUSTER_ROUTES,
   emitPartial,
   fnBody,
   isCheck,
+  NAMESPACE_ROUTES,
   RAFT_ADAPTER,
   RAFT_ADAPTER_DYNAMIC,
   RAFT_ROUTER,
@@ -250,6 +252,10 @@ const GROUPS = [
   // EPHEMERAL_QUEUES.md §3.1. Registered unconditionally like the eight above;
   // without this entry the family lands in "Ungrouped".
   ["Ephemeral queues", (p) => /^\/api\/v1\/ephemeral(\/|$)/.test(p)],
+  // Answered by the group router (`rsm/facade/groups`), in a cluster made of
+  // sub-clusters; `404 no_catalog` in any other.
+  ["Sub-clusters and moves", (p) => /^\/api\/v1\/cluster(\/|$)/.test(p)],
+  ["Namespaces", (p) => /^\/api\/v1\/namespaces(\/|$)/.test(p)],
   ["Operator surfaces", (p) => p.startsWith("/api/v1/system")],
   ["Cluster (raft)", (p) => p.startsWith("/api/v1/raft/")],
   ["Reads by offset", (p) =>
@@ -298,6 +304,7 @@ function main() {
   const adapterKnown = adapterHandlers();
   const ignoresCtx = adapterIgnoresCtx();
   const missing = routes
+    .filter((r) => r.via !== "groups")
     .filter((r) => (r.via === "router" ? !known.has(r.handler) : !adapterKnown.has(r.handler)))
     .map((r) => r.handler);
   if (missing.length) {
@@ -323,7 +330,7 @@ function main() {
   const lines = [];
   lines.push(
     `QueenMQ's broker serves **${routes.length} method + path pairs**. ` +
-      `Every row below is read out of the router, the generic adapter behind it and the ` +
+      `Every row below is read out of the router, the group router and the generic adapter behind it, and the ` +
       `authorization table at build time.`,
     "",
   );
@@ -356,8 +363,10 @@ function main() {
     description: "Every HTTP route the broker registers, with its access level and whether it is tenant-scoped.",
     sources: [
       `${RAFT_ROUTER} (build_raft_router)`,
-      `${RAFT_ADAPTER} (api_impl)`,
+      `${RAFT_ADAPTER} (api_once)`,
       `${RAFT_ADAPTER_DYNAMIC} (api_dynamic)`,
+      `${CLUSTER_ROUTES} (cluster_route)`,
+      `${NAMESPACE_ROUTES} (namespaces_api)`,
       `${AUTH} (route_access_level)`,
       "server/src/handlers/*.rs (Tenant extension)",
     ],

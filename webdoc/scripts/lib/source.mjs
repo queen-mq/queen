@@ -83,6 +83,11 @@ export const RAFT_ADAPTER_DYNAMIC = "server/src/rsm/facade/real/phase2/reads.rs"
  * published API has always spelled those parameters. Presentation only: the
  * segment position is what the broker matches on.
  */
+/** The routes of a cluster made of sub-clusters, answered by the group router before the adapter. */
+export const CLUSTER_ROUTES = "server/src/rsm/facade/groups/cluster.rs";
+/** The namespaces' routes: the routing map, a namespace's place, its aliases. */
+export const NAMESPACE_ROUTES = "server/src/rsm/facade/groups/nsroute.rs";
+
 const PARAM_NAMES = { pid: "partitionId", txn: "transactionId", part: "partition", name: "traceName" };
 
 /** The text between a call's `(` at `openIdx` and its matching `)`. */
@@ -115,11 +120,13 @@ function adapterCall(text, from) {
  * Every method + path pair the broker serves, read out of the Rust:
  *
  *   via "router"   the `.route(` chain of `build_raft_router`
- *   via "adapter"  the `(method, path)` arms of `api_impl`, the path-pattern
+ *   via "adapter"  the `(method, path)` arms of `api_once`, the path-pattern
  *                  arms of `api_dynamic`, and the mirrored queue-prefix arms
+ *   via "groups"   what the group router answers before the adapter sees it:
+ *                  `/api/v1/cluster` and `/api/v1/namespaces`
  *
  * `{ method, path, handler, via, passesCtx? }`, method upper-case, path in
- * axum's `:param` spelling. `passesCtx` (adapter only) says whether the arm
+ * axum's `:param` spelling. `passesCtx` (not on "router") says whether the arm
  * hands the request context, and with it the tenant, to its handler.
  */
 export function brokerRoutes() {
@@ -144,14 +151,20 @@ export function brokerRoutes() {
 
   // 2. The adapter's literal arms, alternatives (`| (..)`) included.
   const adapter = repoRead(RAFT_ADAPTER);
-  const impl = fnBody(adapter, "async fn api_impl");
+  const impl = fnBody(adapter, "async fn api_once");
   const arm = /\(\s*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*"(\/[^"]*)"\s*\)/g;
+  const before = routes.length;
   while ((m = arm.exec(impl))) {
     const arrow = impl.indexOf("=>", arm.lastIndex);
     if (arrow === -1) continue;
     const call = adapterCall(impl, arrow);
     if (!call) throw new Error(`${RAFT_ADAPTER}: no handler call after the arm for ${m[1]} ${m[2]}`);
     routes.push({ method: m[1], path: m[2], handler: call.handler, via: "adapter", passesCtx: call.passesCtx });
+  }
+  // The arms moved to another function once, and every page lost 52 routes in
+  // silence: the parser found the old function, with no arm in it.
+  if (routes.length - before < 40) {
+    throw new Error(`${RAFT_ADAPTER}: only ${routes.length - before} arms read out of api_once: find where they went`);
   }
 
   // 3. The path-pattern arms (the queue routes among them since 2.0.0, which
@@ -170,6 +183,44 @@ export function brokerRoutes() {
     routes.push({ method: m[2], path: `/${segments.join("/")}`, handler: call.handler, via: "adapter", passesCtx: call.passesCtx });
   }
 
+  routes.push(...groupRouterRoutes());
+  return routes;
+}
+
+/**
+ * The routes the group router answers itself (`rsm/facade/groups`), which
+ * neither the axum chain nor the adapter lists: `/api/v1/cluster`, whose arms
+ * are `("POST", ["moves", id, "cancel"]) =>`, and `/api/v1/namespaces`, whose
+ * arms tell the collection (`true`) from one namespace (`false`).
+ */
+function groupRouterRoutes() {
+  const routes = [];
+  const add = (method, path, handler, file, passesCtx) =>
+    routes.push({ method, path, handler, file, via: "groups", passesCtx });
+
+  const cluster = fnBody(repoRead(CLUSTER_ROUTES), "async fn cluster_route");
+  const arm = /\(\s*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*\[([^\]]*)\]\s*\)\s*=>/g;
+  const arms = [...cluster.matchAll(arm)];
+  arms.forEach((m, i) => {
+    const text = cluster.slice(m.index, arms[i + 1]?.index ?? cluster.length);
+    const parent = m[2].split(",").map((x) => x.trim()).filter(Boolean);
+    const segments = parent.map((x) => (x.startsWith('"') ? x.slice(1, -1) : `:${x === "n" ? "subCluster" : x}`));
+    // One arm takes both actions on a piece of advice; the router refuses any other word.
+    const each = segments.at(-1) === ":action" ? ["start", "dismiss"].map((a) => [...segments.slice(0, -1), a]) : [segments];
+    // A move and a home move name their tenant in the body, else take the request's.
+    for (const s of each) add(m[1], ["/api/v1/cluster", ...s].join("/"), "cluster_route", CLUSTER_ROUTES, text.includes("ctx.tenant"));
+  });
+  if (routes.length < 15) throw new Error(`${CLUSTER_ROUTES}: only ${routes.length} arms read out of cluster_route`);
+
+  const ns = fnBody(repoRead(NAMESPACE_ROUTES), "async fn namespaces_api");
+  const shapes = [...ns.matchAll(/\("(GET|POST|PUT|PATCH|DELETE)",\s*(true|false)\)\s*=>/g)].map((m) => `${m[1]} ${m[2]}`);
+  if (shapes.join() !== "GET true,GET false,PUT false" || !/strip_suffix\("\/aliases"\)[\s\S]*?"PUT" =>/.test(ns)) {
+    throw new Error(`${NAMESPACE_ROUTES}: namespaces_api has other arms (${shapes.join(", ")}): read it again and list them here`);
+  }
+  add("GET", "/api/v1/namespaces", "namespaces_api", NAMESPACE_ROUTES, true);
+  add("GET", "/api/v1/namespaces/:namespace", "namespaces_api", NAMESPACE_ROUTES, true);
+  add("PUT", "/api/v1/namespaces/:namespace", "namespaces_api", NAMESPACE_ROUTES, true);
+  add("PUT", "/api/v1/namespaces/:namespace/aliases", "namespaces_api", NAMESPACE_ROUTES, true);
   return routes;
 }
 

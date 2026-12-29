@@ -8,7 +8,7 @@ description: "How the proxy classifies each broker route, and which ones a tenan
     Source of truth:
       - proxy/src/routes.rs (classify, is_operator_route)
       - server/src/handlers/raft.rs (build_raft_router)
-      - server/src/rsm/facade/real/phase2.rs (api_impl, api_dynamic)
+      - server/src/rsm/facade/real/phase2.rs (api_once, api_dynamic)
 */}
 
 The proxy classifies every broker-bound request into exactly one class, and anything API-shaped that matches no rule is blocked. The table below applies that classifier to the broker's own route list.
@@ -166,6 +166,24 @@ The proxy classifies every broker-bound request into exactly one class, and anyt
 | --- | --- |
 | `GET` | `/api/v1/analytics/system-metrics` |
 | `GET` | `/api/v1/analytics/worker-metrics` |
+| `GET` | `/api/v1/cluster` |
+| `GET` | `/api/v1/cluster/advice` |
+| `POST` | `/api/v1/cluster/advice/:id/dismiss` |
+| `POST` | `/api/v1/cluster/advice/:id/start` |
+| `GET` | `/api/v1/cluster/history` |
+| `GET` | `/api/v1/cluster/moves` |
+| `POST` | `/api/v1/cluster/moves` |
+| `GET` | `/api/v1/cluster/moves/:id` |
+| `POST` | `/api/v1/cluster/moves/:id/cancel` |
+| `POST` | `/api/v1/cluster/moves/:id/release` |
+| `POST` | `/api/v1/cluster/moves/:id/take-back` |
+| `POST` | `/api/v1/cluster/moves/:id/undo` |
+| `GET` | `/api/v1/cluster/sub-clusters` |
+| `POST` | `/api/v1/cluster/sub-clusters/:subCluster/retire` |
+| `GET` | `/api/v1/namespaces` |
+| `GET` | `/api/v1/namespaces/:namespace` |
+| `PUT` | `/api/v1/namespaces/:namespace` |
+| `PUT` | `/api/v1/namespaces/:namespace/aliases` |
 | `GET` | `/api/v1/raft/members` |
 | `GET` | `/api/v1/raft/status` |
 | `GET` | `/api/v1/status` |
@@ -175,9 +193,13 @@ The proxy classifies every broker-bound request into exactly one class, and anyt
 
 | Method | Path |
 | --- | --- |
+| `GET` | `/api/v1/cluster/homes` |
+| `PUT` | `/api/v1/cluster/homes/default` |
+| `POST` | `/api/v1/cluster/homes/move` |
 | `POST` | `/api/v1/ephemeral/_adopt` |
 | `POST` | `/api/v1/ephemeral/_leaving` |
 | `GET` | `/api/v1/ephemeral/_ready` |
+| `POST` | `/api/v1/kafka/_txn/stage` |
 | `GET` | `/api/v1/pop` |
 | `GET` | `/api/v1/raft/liveness` |
 | `POST` | `/api/v1/resources/quota` |
@@ -196,8 +218,9 @@ The proxy classifies every broker-bound request into exactly one class, and anyt
 | `DELETE` | `/api/v1/system/raft/membership/members/:id` |
 | `POST` | `/api/v1/system/raft/membership/promote` |
 | `PUT` | `/api/v1/system/raft/membership/voters` |
+| `PUT` | `/api/v1/system/raft/probe` |
 | `GET` | `/api/v1/system/shared-state` |
 | `GET` | `/metrics` |
 | `GET` | `/status` |
 
-88 of the broker's 118 method + path pairs are reachable with a tenant credential; the rest are operator or blocked surfaces.
+88 of the broker's 141 method + path pairs are reachable with a tenant credential; the rest are operator or blocked surfaces.

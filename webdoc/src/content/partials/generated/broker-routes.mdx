@@ -7,13 +7,15 @@ description: "Every HTTP route the broker registers, with its access level and w
     Regenerate with: pnpm --dir webdoc gen
     Source of truth:
       - server/src/handlers/raft.rs (build_raft_router)
-      - server/src/rsm/facade/real/phase2.rs (api_impl)
+      - server/src/rsm/facade/real/phase2.rs (api_once)
       - server/src/rsm/facade/real/phase2/reads.rs (api_dynamic)
+      - server/src/rsm/facade/groups/cluster.rs (cluster_route)
+      - server/src/rsm/facade/groups/nsroute.rs (namespaces_api)
       - server/src/auth.rs (route_access_level)
       - server/src/handlers/*.rs (Tenant extension)
 */}
 
-QueenMQ's broker serves **118 method + path pairs**. Every row below is read out of the router, the generic adapter behind it and the authorization table at build time.
+QueenMQ's broker serves **141 method + path pairs**. Every row below is read out of the router, the group router and the generic adapter behind it, and the authorization table at build time.
 
 ### Message plane
 
@@ -149,6 +151,37 @@ QueenMQ's broker serves **118 method + path pairs**. Every row below is read out
 | `GET` | `/api/v1/ephemeral/queues/:queue/depth` | read-only | yes |
 | `POST` | `/api/v1/ephemeral/reset` | read-write | yes |
 
+### Sub-clusters and moves
+
+| Method | Path | Access level | Tenant-scoped |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/cluster` | read-write | no |
+| `GET` | `/api/v1/cluster/advice` | read-write | no |
+| `POST` | `/api/v1/cluster/advice/:id/dismiss` | read-write | no |
+| `POST` | `/api/v1/cluster/advice/:id/start` | read-write | no |
+| `GET` | `/api/v1/cluster/history` | read-write | no |
+| `GET` | `/api/v1/cluster/homes` | read-write | no |
+| `PUT` | `/api/v1/cluster/homes/default` | read-write | no |
+| `POST` | `/api/v1/cluster/homes/move` | read-write | yes |
+| `GET` | `/api/v1/cluster/moves` | read-write | no |
+| `POST` | `/api/v1/cluster/moves` | read-write | yes |
+| `GET` | `/api/v1/cluster/moves/:id` | read-write | no |
+| `POST` | `/api/v1/cluster/moves/:id/cancel` | read-write | no |
+| `POST` | `/api/v1/cluster/moves/:id/release` | read-write | no |
+| `POST` | `/api/v1/cluster/moves/:id/take-back` | read-write | no |
+| `POST` | `/api/v1/cluster/moves/:id/undo` | read-write | no |
+| `GET` | `/api/v1/cluster/sub-clusters` | read-write | no |
+| `POST` | `/api/v1/cluster/sub-clusters/:subCluster/retire` | read-write | no |
+
+### Namespaces
+
+| Method | Path | Access level | Tenant-scoped |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/namespaces` | read-write | yes |
+| `GET` | `/api/v1/namespaces/:namespace` | read-write | yes |
+| `PUT` | `/api/v1/namespaces/:namespace` | read-write | yes |
+| `PUT` | `/api/v1/namespaces/:namespace/aliases` | read-write | yes |
+
 ### Operator surfaces
 
 | Method | Path | Access level | Tenant-scoped |
@@ -166,6 +199,7 @@ QueenMQ's broker serves **118 method + path pairs**. Every row below is read out
 | `DELETE` | `/api/v1/system/raft/membership/members/:id` | admin | no |
 | `POST` | `/api/v1/system/raft/membership/promote` | admin | no |
 | `PUT` | `/api/v1/system/raft/membership/voters` | admin | no |
+| `PUT` | `/api/v1/system/raft/probe` | admin | no |
 | `GET` | `/api/v1/system/shared-state` | admin | no |
 
 ### Cluster (raft)
@@ -203,4 +237,10 @@ QueenMQ's broker serves **118 method + path pairs**. Every row below is read out
 | `POST` | `/auth/logout` | public | no |
 | `GET` | `/auth/me` | public | no |
 
-89 of these handlers resolve a tenant from the request; 22 `/api/v1/*` routes do not and are therefore cell-wide reads or operator surfaces.
+### Ungrouped
+
+| Method | Path | Access level | Tenant-scoped |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/kafka/_txn/stage` | read-write | no |
+
+95 of these handlers resolve a tenant from the request; 39 `/api/v1/*` routes do not and are therefore cell-wide reads or operator surfaces.

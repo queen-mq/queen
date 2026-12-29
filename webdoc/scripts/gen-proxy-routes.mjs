@@ -150,6 +150,12 @@ const PROXY_ROUTES = "proxy/src/routes.rs";
 // either prefix fails closed as `Blocked`. `is_operator_route` is untouched.
 const CLASSIFY_FINGERPRINT = "6fe21ab31dc0e264";
 const OPERATOR_FINGERPRINT = "0eca43d77dc8c6f2";
+// 2026-12-29: the two shapes `classify` asks about sub-clusters have their own
+// fingerprints. `is_cluster_route` gained `take-back` on 2026-12-23, `classify`
+// did not change, and this file published that route as blocked for six days.
+// `/api/v1/cluster/homes*` is in neither: the proxy blocks it, for an operator too.
+const CLUSTER_FINGERPRINT = "d0ecb465b3fdb39c";
+const NAMESPACES_FINGERPRINT = "79bfeddfe8ee5ed4";
 
 // --- mirror of `is_operator_route` -----------------------------------------
 
@@ -197,7 +203,7 @@ function isClusterRoute(m, p) {
   if (seg.length === 2 && seg[0] === "moves" && seg[1] !== "") return read;
   if (seg.length === 3 && seg[1] !== "") {
     if (seg[0] === "sub-clusters" && seg[2] === "retire") return m === "POST";
-    if (seg[0] === "moves" && ["cancel", "undo", "release"].includes(seg[2])) return m === "POST";
+    if (seg[0] === "moves" && ["cancel", "undo", "take-back", "release"].includes(seg[2])) return m === "POST";
     if (seg[0] === "advice" && ["start", "dismiss"].includes(seg[2])) return m === "POST";
   }
   return false;
@@ -524,6 +530,8 @@ function main() {
 
   assertFingerprint(`${PROXY_ROUTES} :: classify`, fnBody(text, "pub fn classify"), CLASSIFY_FINGERPRINT);
   assertFingerprint(`${PROXY_ROUTES} :: is_operator_route`, fnBody(text, "fn is_operator_route"), OPERATOR_FINGERPRINT);
+  assertFingerprint(`${PROXY_ROUTES} :: is_cluster_route`, fnBody(text, "fn is_cluster_route"), CLUSTER_FINGERPRINT);
+  assertFingerprint(`${PROXY_ROUTES} :: is_namespaces_route`, fnBody(text, "fn is_namespaces_route"), NAMESPACES_FINGERPRINT);
 
   const routes = brokerRoutes().map((r) => ({ ...r, class: classify(r.method, concrete(r.path)) }));
   assertNoWriteInheritsRead(routes);
@@ -570,7 +578,7 @@ function main() {
     sources: [
       `${PROXY_ROUTES} (classify, is_operator_route)`,
       `${RAFT_ROUTER} (build_raft_router)`,
-      `${RAFT_ADAPTER} (api_impl, api_dynamic)`,
+      `${RAFT_ADAPTER} (api_once, api_dynamic)`,
     ],
     body: lines.join("\n"),
     check,
