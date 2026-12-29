@@ -313,9 +313,14 @@
   (str dir "/queen-old"))
 
 (defn upgrade-test?
-  "Does this test upgrade its nodes while it runs (--nemesis upgrade)?"
+  "Does this test upgrade its nodes while it runs (--nemesis upgrade)?
+
+  :faults has the names; :nemesis is the nemesis itself in a test map. This
+  asked :nemesis until 2026-12-29: the answer was always no, every node
+  started on --bin, and nothing was ever upgraded. qn/rollout-checker now
+  fails such a test."
   [test]
-  (boolean (some #{:upgrade} (:nemesis test))))
+  (contains? (:faults test) :upgrade))
 
 (defn- upload-if-changed!
   "Uploads `local` to `remote` unless the node already has the same bytes;
@@ -572,11 +577,14 @@
 (defn graceful-restart!
   "SIGTERM the queen binary (the wrapper then exits: it restarts only on 75),
   wait up to timeout-s for it to exit, start the node again and wait for
-  /health. Returns what happened: the exit code the wrapper logged, how long
-  the exit took, whether it had to be killed, how long until healthy."
+  /health, healthy-s at most (60). Returns what happened: the exit code the
+  wrapper logged, how long the exit took, whether it had to be killed, how
+  long until healthy."
   ([test node timeout-s]
    (graceful-restart! test node timeout-s nil))
   ([test node timeout-s before-start]
+   (graceful-restart! test node timeout-s before-start 60))
+  ([test node timeout-s before-start healthy-s]
   (let [t0      (System/currentTimeMillis)
         lines   (try (parse-long (str/trim (c/su (c/exec :bash :-c (str "wc -l < " log-file)))))
                      (catch Exception _ 0))
@@ -598,7 +606,7 @@
                            (catch Exception _ nil))
               _       (when before-start (before-start))
               _       (start-node! test node)
-              up?     (try (await-healthy! node 60000) true
+              up?     (try (await-healthy! node (* 1000 healthy-s)) true
                            (catch Exception _ false))]
           {:node node, :exit-ms exit-ms, :forced (not exited?), :rc rc
            :healthy-after-ms (when up? (- (System/currentTimeMillis) t0))}))))))
@@ -616,6 +624,38 @@
                                      (c/exec :chmod :+x bin)))
            :from from
            :to   to)))
+
+(defn switch-env
+  "--nemesis switch: what makes a node of a plain cluster one of sub-cluster 0,
+  as the operator's subCluster0 does it. The nodes of the cluster are the
+  catalog's members."
+  [test node]
+  {"QUEEN_SUB_CLUSTER"   "0"
+   "QUEEN_CATALOG_PEERS" (peers test node)
+   "QUEEN_NODE_NAME"     node})
+
+(defn switched?
+  "Does the bound node start as a node of sub-cluster 0?"
+  []
+  (try (c/su (c/exec :grep :-q "^export QUEEN_SUB_CLUSTER=" run-sh)) true
+       (catch Exception _ false)))
+
+(defn switch-node!
+  "--nemesis switch: restart the bound node as one of sub-cluster 0. It stays
+  one, whatever restarts it later. Returns graceful-restart!'s map with
+  :switched.
+
+  With another fault it waits 5 s at most, for the exit and for /health: a
+  frozen node does not exit and a cut-off one does not get healthy until the
+  nemesis, which waits here, ends that fault. The node is killed then."
+  [test node]
+  (let [alone?    (= #{:switch} (:faults test))
+        exit-s    (if alone? 30 5)
+        healthy-s (if alone? 60 5)]
+    (assoc (graceful-restart! test node exit-s
+                              #(write-run-sh! test node (switch-env test node))
+                              healthy-s)
+           :switched true)))
 
 (defn await-healthy!
   "Waits until this node's /health answers 200 (a leader is known)."

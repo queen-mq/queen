@@ -949,6 +949,158 @@
               :color "#E9E0A0"}}}))
 
 ;; ---------------------------------------------------------------------------
+;; A plain cluster becomes sub-cluster 0 (the operator's subCluster0).
+
+(defn- catalog-view
+  "The sub-clusters and the nodes that `node`'s overview lists, or nil."
+  [http node]
+  (try (let [r (qh/request! http :get (str (qh/broker-url node) "/api/v1/cluster") nil 3000)]
+         (when (= 200 (:status r))
+           {:sub-clusters (count (get-in r [:body :subClusters]))
+            :nodes        (->> (get-in r [:body :nodes]) (map :name) sort vec)}))
+       (catch Exception _ nil)))
+
+(defn- await-catalog
+  "Every node's catalog-view, once all of them list this one sub-cluster and
+  all of its nodes, or as they are after 60 s."
+  [test]
+  (let [http  (qh/client)
+        want  {:sub-clusters 1, :nodes (vec (sort (:nodes test)))}
+        until (+ (System/currentTimeMillis) 60000)]
+    (loop []
+      (let [views (into (sorted-map) (map (juxt identity #(catalog-view http %)) (:nodes test)))]
+        (if (or (every? #{want} (vals views)) (< until (System/currentTimeMillis)))
+          views
+          (do (Thread/sleep 1000) (recur)))))))
+
+(defn switch-nemesis
+  "The cluster starts plain, and becomes one of sub-clusters while the clients
+  run, by one restart of each node:
+
+  :switch-node  one node that is still plain (random) restarted as a node of
+                sub-cluster 0; :all-switched when none is left;
+  :switch-all   every node that is still plain, one after another, each
+                healthy before the next, and then what every node's overview
+                lists (:catalog).
+
+  The last one founds the catalog. Until 2026-12-29 the others refused every
+  call before that."
+  []
+  (let [switch! (fn [test node]
+                  (get (c/on-nodes test [node]
+                                   (fn [test node] (qdb/switch-node! test node)))
+                       node))
+        plain   (fn [test]
+                  (->> (c/on-nodes test (fn [_ _] (qdb/switched?)))
+                       (keep (fn [[node switched?]] (when-not switched? node)))
+                       sort
+                       vec))]
+    (reify
+      n/Reflection
+      (fs [_] #{:switch-node :switch-all})
+
+      n/Nemesis
+      (setup! [this test] this)
+
+      (invoke! [this test op]
+        (assoc op :value
+               (case (:f op)
+                 :switch-node (if-let [nodes (seq (plain test))]
+                                (switch! test (rand/nth (vec nodes)))
+                                :all-switched)
+                 :switch-all  (let [steps (mapv #(switch! test %) (plain test))]
+                                {:steps steps, :catalog (await-catalog test)}))))
+
+      (teardown! [this test]))))
+
+(defn switch-package
+  "A step every --switch-interval, not at random times: the last one has to
+  come while the clients still run."
+  [{:keys [faults switch-interval]}]
+  (let [needed? (contains? faults :switch)]
+    {:nemesis (switch-nemesis)
+     :generator
+     (when needed?
+       (gen/delay (or switch-interval 20)
+                  (repeat {:type :info, :f :switch-node, :value nil})))
+     :final-generator
+     (when needed? {:type :info, :f :switch-all, :value nil})
+     :perf #{{:name  "switch"
+              :fs    #{:switch-node :switch-all}
+              :start #{}
+              :stop  #{}
+              :color "#C5A0E9"}}}))
+
+(defn- nemesis-values
+  "The values of the nemesis's :f operations, in order: an operation is there
+  twice, and what it did is the value of the second."
+  [history f]
+  (->> history
+       (filter #(and (= :nemesis (:process %)) (= f (:f %)) (some? (:value %))))
+       (map :value)))
+
+(def longest-gap-s
+  "--nemesis switch without another fault: how long one node may answer none of
+  its clients. Its own restart takes a few seconds of it."
+  20)
+
+(defn- answer-gaps
+  "{node: the longest time, in s, in which none of its clients got an :ok},
+  from the start of the test to the end of the faults."
+  [test history]
+  (let [nodes (vec (:nodes test))
+        end   (or (some #(when (= :switch-all (:f %)) (:time %)) history)
+                  (:time (last history))
+                  0)
+        oks   (->> history
+                   (filter #(and (integer? (:process %)) (= :ok (:type %)) (<= (:time %) end)))
+                   ; A process belongs to a thread, and a thread to a node.
+                   (group-by #(nodes (mod (mod (:process %) (:concurrency test)) (count nodes)))))]
+    (into (sorted-map)
+          (for [node nodes
+                :let [times (concat [0] (map :time (oks node)) [end])]]
+            [node (->> (map - (rest times) times)
+                       (reduce max 0)
+                       (#(/ (Math/round (/ % 1e8)) 10.0)))]))))
+
+(defn rollout-checker
+  "--nemesis upgrade and switch: every node really took its step while the
+  test ran, or at its end. Without this a test that changed nothing is valid:
+  until 2026-12-29 every upgrade test was one (qdb/upgrade-test?).
+
+  switch, too: at the end every node lists the one sub-cluster and all of its
+  nodes; and when nothing else was wrong with the cluster, no node left its
+  clients without an answer for longer than longest-gap-s."
+  []
+  (reify checker/Checker
+    (check [this test history opts]
+      (let [faults (:faults test)
+            nodes  (set (:nodes test))]
+        (merge
+          {:valid? true}
+          (when (contains? faults :upgrade)
+            (let [steps    (filter map? (concat (nemesis-values history :upgrade-node)
+                                                (apply concat (nemesis-values history :upgrade-all))))
+                  upgraded (set (for [s steps :when (= [:old :new] [(:from s) (:to s)])] (:node s)))]
+              {:valid?       (= nodes upgraded)
+               :not-upgraded (vec (sort (set/difference nodes upgraded)))}))
+          (when (contains? faults :switch)
+            (let [final    (last (nemesis-values history :switch-all))
+                  steps    (filter map? (concat (nemesis-values history :switch-node) (:steps final)))
+                  switched (set (map :node (filter :switched steps)))
+                  want     {:sub-clusters 1, :nodes (vec (sort nodes))}
+                  gaps     (answer-gaps test history)
+                  others?  (not= #{:switch} faults)]
+              {:valid?         (and (= nodes switched)
+                                    (= nodes (set (keys (:catalog final))))
+                                    (every? #{want} (vals (:catalog final)))
+                                    (or others? (every? #(<= % longest-gap-s) (vals gaps))))
+               :not-switched   (vec (sort (set/difference nodes switched)))
+               :switched-order (mapv :node steps)
+               :catalog        (:catalog final)
+               :longest-gap-s  gaps})))))))
+
+;; ---------------------------------------------------------------------------
 ;; What the fault ops did, counted (informational: always valid).
 
 (defn group-nemesis

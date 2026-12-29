@@ -92,7 +92,7 @@
 
 (def all-faults
   #{:pause :kill :partition :clock :pause-kill :part-kill :bridge :leader-deaf
-    :snap-kill :corrupt :restart :membership :packet :disk-full :upgrade
+    :snap-kill :corrupt :restart :membership :packet :disk-full :upgrade :switch
     :runner :group-leader :group-quorum :move :move-step})
 
 (def packet-behaviors
@@ -511,6 +511,10 @@
                                      {:nodes (:nodes opts)})))
                    (when (or (pos? (long (:namespace-groups opts 0))) (pos? standby))
                      (throw (ex-info "--sub-clusters excludes --namespace-groups and --standby-nodes" {}))))
+        _        (when (and (some #{:switch} (:nemesis opts))
+                            (or (seq (:sub-clusters opts)) (pos? standby)
+                                (some #{:membership :upgrade :corrupt} (:nemesis opts))))
+                   (throw (ex-info "--nemesis switch starts from one plain cluster whose nodes stay: no --sub-clusters, --standby-nodes, membership, upgrade or corrupt" {})))
         _        (when (pos? (long (:batch-sends opts 0)))
                    (when-not (#{:log :dedup} (:workload opts))
                      (throw (ex-info "--batch-sends is for the log and dedup workloads"
@@ -545,7 +549,8 @@
                   :phase     (:composite-phase opts)
                   :corrupt-classes (:corrupt-classes opts)
                   :upgrade-interval (:upgrade-interval opts)
-                  :upgrade-mode     (:upgrade-mode opts)}
+                  :upgrade-mode     (:upgrade-mode opts)
+                  :switch-interval  (:switch-interval opts)}
         ; Only the fault families in use: the packet and file-corruption
         ; packages are not part of P1, and the clock package's setup steps
         ; every node's clock, so it joins only when clock faults are asked for.
@@ -587,6 +592,9 @@
 
                      (contains? (:faults nopts) :upgrade)
                      (conj (qn/upgrade-package nopts))
+
+                     (contains? (:faults nopts) :switch)
+                     (conj (qn/switch-package nopts))
 
                      (some (:faults nopts) [:group-leader :group-quorum])
                      (conj (qn/group-package nopts))
@@ -642,6 +650,7 @@
                             :planner  (planner-checker)
                             :encryption (encryption-checker)
                             :faults   (qn/fault-summary-checker)
+                            :rollout  (qn/rollout-checker)
                             :owner    (moves/owner-checker)
                             :workload (:checker workload)})
             :perf-opts   {:nemeses (:perf nemesis)}})))
@@ -661,6 +670,10 @@
     :parse-fn keyword
     :validate [#{:once :flap :standby-first :source-first}
                "once, flap, standby-first or source-first"]]
+
+   [nil "--switch-interval SECONDS" "--nemesis switch: seconds between one node's restart into sub-cluster 0 and the next."
+    :default 20
+    :parse-fn read-string]
 
    [nil "--corrupt-nodes N" "The corrupt nemesis damages N nodes at the same time (2 of 5: a minority, which must lose nothing)."
     :default 1
@@ -748,7 +761,7 @@
     :default 256
     :parse-fn parse-long]
 
-   [nil "--nemesis FAULTS" "Comma-separated faults: pause,kill,partition,clock,pause-kill,part-kill,bridge,leader-deaf,snap-kill,corrupt,restart (graceful), membership (remove, wipe, rejoin through the admin API), runner (feedstream: kill or pause the active SDK runner), packet (tc netem: delay, loss, duplication, reordering, corruption, rate), disk-full (the data disk filled to the last block, then freed), upgrade (a rolling upgrade from --bin-old to --bin while the clients run), group-leader / group-quorum (--namespace-groups: one group's leader, or a majority of one group, paused or killed), move (--sub-clusters: namespaces moved between sub-clusters, one at a time, some cancelled or undone), move-step (the same, and a kill or pause of the source's leader, the target's or a catalog node when a move reaches a step it picked), or none/all."
+   [nil "--nemesis FAULTS" "Comma-separated faults: pause,kill,partition,clock,pause-kill,part-kill,bridge,leader-deaf,snap-kill,corrupt,restart (graceful), membership (remove, wipe, rejoin through the admin API), runner (feedstream: kill or pause the active SDK runner), packet (tc netem: delay, loss, duplication, reordering, corruption, rate), disk-full (the data disk filled to the last block, then freed), upgrade (a rolling upgrade from --bin-old to --bin while the clients run), switch (a plain cluster becomes sub-cluster 0 while the clients run, one restart per node), group-leader / group-quorum (--namespace-groups: one group's leader, or a majority of one group, paused or killed), move (--sub-clusters: namespaces moved between sub-clusters, one at a time, some cancelled or undone), move-step (the same, and a kill or pause of the source's leader, the target's or a catalog node when a move reaches a step it picked), or none/all."
     :default #{}
     :parse-fn parse-nemesis-spec
     :validate [(partial every? all-faults)
