@@ -17,7 +17,8 @@
  *   1. the numbers here and in home-runs.ts, measured again on the release;
  *   2. the list of tests, from a campaign where all held (scripts/home-tests.mjs);
  *   3. the console's picture, taken again from those runs, wide and phone;
- *   4. the image below: its tag does not exist yet.
+ *   4. the image below: its tag does not exist yet;
+ *   5. the talk the footer links (webdoc/talks/): it still says 2.8, with that version's numbers.
  */
 
 import { existsSync } from "node:fs";
@@ -279,11 +280,15 @@ export const begin = {
   },
 };
 
+/** The talk for a reader who knows another broker: built by webdoc/talks/, served from public/. */
+const TALK = "/talks/coming-from-another-broker/";
+
 export const foot: { text: string; links: readonly SiteLink[] } = {
   text: "In production at [Smartness](https://www.smartness.com/en), where QueenMQ is built.",
   links: [
     { label: "Docs", href: "/introduction/" },
     { label: "The book", href: "/book/" },
+    { label: "The talk", href: TALK },
     { label: "Patterns", href: "/patterns/" },
     { label: "Compare", href: "/introduction/compare/" },
     { label: "Benchmarks", href: "/benchmarks/" },
@@ -312,8 +317,7 @@ export const start: { title: string; body: string; href: string }[] = [
   { title: "Patterns", body: "Work queues, pub/sub, request/reply, workflows, rate limits, and more.", href: "/patterns/" },
   { title: "Kafka, PostgreSQL, S3", body: "Built-in Kafka protocol port, PostgreSQL connectors, and S3 export.", href: "/integrations/" },
   { title: "Compare", body: "Side by side against Kafka, RabbitMQ, SQS, Pulsar, and Temporal, and when to pick them.", href: "/introduction/compare/" },
-  // The talk (webdoc/talks/, served from public/): the page of 3.0 has no link to it, this list keeps one.
-  { title: "Coming from another broker?", body: "A talk for a reader who knows one.", href: "/talks/coming-from-another-broker/" },
+  { title: "Coming from another broker?", body: "A talk for a reader who knows one.", href: TALK },
 ];
 
 /** The last line of the markdown twin, as of the README. */
