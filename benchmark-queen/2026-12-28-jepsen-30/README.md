@@ -18,7 +18,11 @@ with two sub-clusters of three and for the standby failovers. The list was cut i
 Between `20836b19c` and 3.0.0-smartness.1 (`54935ff89`) the server changed only in that fix, with
 its test, and in its version lines.
 
-The rolling upgrades start on the released 2.12.3.
+**The nine tests with `--nemesis upgrade` upgraded nothing.** They were meant to start on the released
+2.12.3 and restart node by node on the build above. `upgrade-test?` (`test/jepsen/src/jepsen/queen/db.clj`)
+looks for the fault under `:nemesis`, where a test map holds the nemesis itself, so it is always
+false: every node started on the new build, and each `results.edn` says `:upgrades {}`. They are valid
+tests of that build, six of them standby failovers, and no test of an upgrade. Found on 2026-12-29.
 
 ## The list
 
@@ -43,7 +47,7 @@ queueopts 9, feedstream 8, pgsource 6, pgsink 6, scoped 4, lifecycle 4.
 
 By fault (a test can have two): kill 307, move 175, partition 135, pause 82, none 66, restart 65,
 move-step 54, clock 47, leader-deaf 42, membership 39, group-quorum 30, packet 26, group-leader 15,
-bridge 14, upgrade 9, pause-kill 7, part-kill 7, corrupt 6, all 5, runner 5, disk-full 3,
+bridge 14, upgrade 9 (which upgraded nothing), pause-kill 7, part-kill 7, corrupt 6, all 5, runner 5, disk-full 3,
 snap-kill 1. 112 tests run on lazyfs, with power loss.
 
 ## Not valid at their first run, and what became of them

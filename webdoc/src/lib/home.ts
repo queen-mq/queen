@@ -16,8 +16,9 @@
  * talk are written for the release and measured on alphas of it. On the day:
  *   1. the numbers here and in home-runs.ts, measured again on the release, and
  *      with them benchmarks/sub-clusters.mdx, the README and the talk;
- *   2. the list of tests, from a campaign where all held (scripts/home-tests.mjs),
- *      and benchmarks/jepsen.mdx, which names the commit that was tested;
+ *   2. the list of tests, from a campaign where all held and whose upgrade tests
+ *      upgraded (scripts/home-tests.mjs; those of December didn't), and
+ *      benchmarks/jepsen.mdx, which names the commit that was tested;
  *   3. the console's picture, taken again from those runs, wide and phone;
  *   4. the image below, which every command of the docs runs: its tag does not
  *      exist yet, so .github/workflows/terraform-provider.yml still starts 2.12.3;

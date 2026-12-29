@@ -35,9 +35,14 @@ retention 20, duppush 19, feed 18, locks 17, streams 16, register 16, dedup 16, 
 txnelle 13, timers 13, reading 13, filtered 13, semaphore 11, dlq 11, tenants 10, link 10, elle 10,
 queueopts 9, claim 9, s3sink 8, feedstream 8, counter 7, pgsource 6, pgsink 6, dlqops 6, kvttl 5,
 ephemeral 5, seek 4, scoped 4, lifecycle 4. By fault: kill 181, partition 87, pause 55, restart 50,
-none 45, leader-deaf 37, membership 34, clock 31, packet 15, bridge 14, upgrade 9, corrupt 6,
+none 45, leader-deaf 37, membership 34, clock 31, packet 15, bridge 14, upgrade 9 (see the correction), corrupt 6,
 runner 5, all 5, disk-full 3, pause-kill 2, part-kill 2, snap-kill 1; 60 of them on lazyfs, with
 power loss.
+
+**Correction, 2026-12-29:** the nine upgrade tests upgraded nothing. The check that gives the nodes
+the previous release (`upgrade-test?` in `test/jepsen/src/jepsen/queen/db.clj`) was always false, so
+every node started on the build above, and each `results.edn` says `:upgrades {}`. They are valid
+tests of that build, and no test of an upgrade.
 
 ## Not valid at their first run, and what became of them
 

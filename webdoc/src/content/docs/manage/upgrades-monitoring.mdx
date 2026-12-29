@@ -243,7 +243,7 @@ echo "QUEEN_VERSION=<new-version>" >> .env
 for n in 1 2 3; do docker compose up -d --wait queen-$n; done
 ```
 
-We rolled three nodes from 2.12.2 to 3.0 this way while a client pushed a message every 100 ms. All 425 were stored, 423 of them at the first try, and the longest gap between two was one second. Pushing an old one again returned `duplicate`: the deduplication memory survived too.
+We rolled three nodes from 2.12.2 to 3.0 this way while a client pushed a message every 100 ms. All 425 were stored, 423 of them at the first try, and the longest gap between two was one second. Pushing an old one again returned `duplicate`: the deduplication memory survived too. That was one roll by hand: our [Jepsen tests](/benchmarks/jepsen/) don't cover an upgrade yet.
 
 On your own machines, do the same by hand, one machine at a time:
 

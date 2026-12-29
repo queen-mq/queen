@@ -31,15 +31,23 @@ if (!from) {
  */
 const FIXED = ["mv-eph-kill", "ns-pipe-lz-kill"];
 
+/**
+ * The upgrade tests of the campaign above upgraded nothing: every broker
+ * started on the new release (benchmarks/jepsen.mdx tells it). They ran under
+ * load alone, and the page counts them so. Set this to false for the release:
+ * its campaign has to upgrade for real.
+ */
+const UPGRADED_NOTHING = true;
+
 /** The faults, by the name the page gives them. */
 const GROUPS = [
   ["Broker killed", /^(kill|snap-kill|pause-kill|part-kill)$/],
   ["Queues moved during faults", /^move/],
   ["Network cut or lossy", /^(partition|bridge|packet)$/],
   ["Leader lost or deaf", /^(leader-deaf|group-quorum|group-leader)$/],
-  ["Broker frozen", /^pause$/],
-  ["Restart or upgrade", /^(restart|upgrade)$/],
   ["Load only", /^none$/],
+  ["Broker frozen", /^pause$/],
+  ["Broker restarted", /^(restart|upgrade)$/],
   ["Brokers added, removed", /^membership/],
   ["Clocks wrong", /^clock$/],
   ["Disk full or damaged", /^(corrupt|disk-full)$/],
@@ -53,7 +61,12 @@ for (const file of readdirSync(join(from, "matrix"))) {
   for (const line of readFileSync(join(from, "matrix", file), "utf8").split("\n")) {
     if (!line.trim() || line.startsWith("#")) continue;
     const option = (name) => (line.match(new RegExp(`--${name} (\\S+)`)) ?? [])[1] ?? "";
-    rows.push({ name: line.trim().split(/\s+/)[0], workload: option("workload"), fault: option("nemesis") });
+    const fault = option("nemesis");
+    rows.push({
+      name: line.trim().split(/\s+/)[0],
+      workload: option("workload"),
+      fault: fault === "upgrade" && UPGRADED_NOTHING ? "none" : fault,
+    });
   }
 }
 

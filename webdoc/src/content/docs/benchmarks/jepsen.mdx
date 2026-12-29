@@ -151,8 +151,6 @@ node answers for every sub-cluster, which have to say when a part is missing.
 - packets between nodes delayed, lost, duplicated, reordered or corrupted (`tc netem`), alone and
   together, or squeezed to 1 Mbit/s
 - a full disk on one node, which must stop without harm and come back once there is room
-- a rolling upgrade under load: the nodes restarted one at a time from the previous release onto
-  the new one
 - kills of the SDKs' stream runners, which W19 runs as processes under test
 - on a cluster with several raft groups, one group's leader or a majority of one group killed or
   paused while the others go on
@@ -160,6 +158,9 @@ node answers for every sub-cluster, which have to say when a part is missing.
   work, one move at a time, some of them called off or undone. In some tests a node of the source,
   the target or the catalog is killed or paused when the move reaches a step picked at random, and
   in others a node kills itself at a chosen point inside the move
+
+A rolling upgrade under load isn't on the list. Tests for it exist, and until now they upgraded
+nothing, by a [mistake of ours](#what-the-tests-found).
 
 ## The campaigns
 
@@ -183,9 +184,9 @@ node answers for every sub-cluster, which have to say when a part is missing.
 | 2.7.0 | 2026-10-30 and 31 | `f9c9a37f2`, the server code of 2.7.0 without its version lines, the disk fields of `107aaaf9b`, a lint fix in the Kafka facade and the streams list of `97b0f2f8e`; the first 19 tests ran `19f3d492c` | 226: the tests of the 2.6.0 campaign without its 31 standby failovers, the stream tests closing quiet partitions under a claim | 226 valid, all at their first run |
 | Feed | 2026-11-07 | the tenant feed's code before its commit, with the fix for the first resolvedTs bug below | 43: W13 (19: one without faults; kills, power loss, partitions, pauses, clock faults, a deaf leader, restarts, membership changes, partitions with kills, pauses with kills and bridges; kills, power loss and partitions on 256 KiB log files sealed after 10 s; kills and partitions on shared logs; partitions and a deaf leader with the leader serving feed reads), then the log, the queue, the pipeline and streams (24) under kills, partitions, pauses, clock faults, a deaf leader and restarts | 40 valid; the other 3 were the second resolvedTs bug below |
 | Feed, on the fix | 2026-11-07 | the broker code of `a6e85381d`, the tenant feed's commit, with an older copy of three files of the embedded proxy, which no test runs | 21: the 18 W13 tests with faults, and 3 whose every read asks to be relayed, under kills, partitions and a deaf leader | 21 valid, all at their first run |
-| 2.9.0 | 2026-11-16 and 17 | `4b641a866`, the server code of 2.9.0-beta.3; its five reruns ran `72d5e6360`, the code of 2.9.0, which adds the ephemeral fix below | 568: every workload of the harness, 35 of them, the standby failovers (58), power loss (60), rolling upgrades (9), several raft groups (16), several tenants (18), the Kafka facade (30), the embedded proxy (10) and the binary wire forms (18) among them | 568 valid: 561 at their first run; four ephemeral tests on the fix below and a seek test on a fixed test; two with three wrong answers under clock jumps counted, not judged |
+| 2.9.0 | 2026-11-16 and 17 | `4b641a866`, the server code of 2.9.0-beta.3; its five reruns ran `72d5e6360`, the code of 2.9.0, which adds the ephemeral fix below | 568: every workload of the harness, 35 of them, the standby failovers (58), power loss (60), several raft groups (16), several tenants (18), the Kafka facade (30), the embedded proxy (10) and the binary wire forms (18) among them | 568 valid: 561 at their first run; four ephemeral tests on the fix below and a seek test on a fixed test; two with three wrong answers under clock jumps counted, not judged |
 | 2.10.0, 2.11.0 and 2.12.0 | 2026-11-19 and 20, 11-26 and 27, 12-01 and 02 | `b0d3a5c67`, `04541a304` and `1b0a7ab1c`, each before the last commits of its release | 568 each: the tests of the 2.9.0 campaign; then 59 of them on 2.10.0 itself (`930578e2b`) | all valid; in the 2.12.0 campaign the S3 sink under kills ran twice, because its bucket was missing the first time. The [release notes](/reference/changelog/) say what came after each build |
-| 3.0 | 2026-12-28 and 29 | `20836b19c`, the code of 3.0 before its release; the 36 repeats ran it with the ephemeral fix below | 1,006: every workload of the harness, 37 of them; 577 on one group of nodes, 241 on two sub-clusters (229 with namespaces moving between them, 56 of these with the tenant's home as well), 188 with a raft group for each of two namespaces; the standby failovers (58), power loss (112) and rolling upgrades from 2.12.3 (9) among them | 1,004 valid at their first run; an ephemeral test found the last bug below, and a pipeline test had stopped reading too early. 36 of 36 repeats valid |
+| 3.0 | 2026-12-28 and 29 | `20836b19c`, the code of 3.0 before its release; the 36 repeats ran it with the ephemeral fix below | 1,006: every workload of the harness, 37 of them; 577 on one group of nodes, 241 on two sub-clusters (229 with namespaces moving between them, 56 of these with the tenant's home as well), 188 with a raft group for each of two namespaces; the standby failovers (58) and power loss (112) among them | 1,004 valid at their first run; an ephemeral test found the last bug below, and a pipeline test had stopped reading too early. 36 of 36 repeats valid |
 
 The unknown of 2026-10-02 is W9 under bridge partitions. After the last heal, a follower's pops
 kept timing out for about 90 seconds although it had caught up, so the final reads did not finish
@@ -463,6 +464,16 @@ read sent only once, which met such a transaction (`0c3e1e39f`) or a 500 of the 
 server (`68bcda0be`), and a rule of the log checker that took a partition a fetch hadn't got to in
 time for a hole (`35fae79f2`).
 
+One mistake ran through every campaign from 2.9.0 to 3.0, and we found it on 2026-12-29. Nine tests
+in each were written to upgrade the cluster while the clients work: every node starts on the
+previous release, then they restart on the new one, one at a time. The check that decides which
+release a node starts with looked for the fault's name in the wrong place, so every node started on
+the new one and nothing was left to upgrade. The nine remain valid tests of the new release, six of
+them with a standby's failover, but no Jepsen test has covered an upgrade yet. The upgrades to 2.4,
+2.5, 2.6 and 2.7 ran under load with scripts of our own, next to the campaigns above. For 3.0 there
+is [one roll of three nodes](/manage/upgrades-monitoring/#upgrade-one-node-at-a-time) from 2.12.2,
+with a client pushing ten messages a second.
+
 ## Limits
 
 This is testing. A valid run shows that these histories, under these faults, broke no rule a
@@ -489,8 +500,8 @@ campaign, standby failovers included, last ran on `20836b19c`, before the epheme
 36 repeats ran. No test sets a completed retention above its queue's
 dedup window, so none of them checks the rule of 2.2.0 by which a queue's completed retention no
 longer extends how long a push keeps its row. A standby's failover has its own workload since
-2026-10-08; since the 2.9.0 campaign it also runs on a seeded standby and across a rolling
-upgrade, but two clusters in different places weren't part of it.
+2026-10-08, and since the 2.9.0 campaign it also runs on a seeded standby, but two clusters in
+different places weren't part of it. No test covers a rolling upgrade.
 
 What each API guarantees, written for the developer using it, is on
 [guarantees](/introduction/guarantees/).
