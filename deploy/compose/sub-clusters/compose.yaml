@@ -1,0 +1,100 @@
+# Sub-clusters on one machine: sub-cluster 0 with three nodes, then sub-cluster 1
+# with three more, added while the first one works. For trying placement, moves
+# and a node's death; walkthrough in README.md next to this file and at
+# https://queenmq.com/manage/sub-clusters/.
+#
+#   echo "QUEEN_RAFT_TOKEN=$(openssl rand -hex 32)" > .env
+#   docker compose up -d --wait                  # sub-cluster 0
+#   docker compose --profile sc1 up -d --wait    # and sub-cluster 1
+#
+# Node M of sub-cluster N answers on localhost:70NM: 7001, 7002, 7003 and 7011,
+# 7012, 7013. Any of the six takes any call. Each node keeps its state in its own
+# volume; `docker compose --profile sc1 down -v` deletes them.
+
+name: queen-sub-clusters
+
+x-node: &node
+  image: ghcr.io/queen-mq/queen:${QUEEN_VERSION:-3.0.0}
+  # A node that was away long enough to need a snapshot exits with code 75 to
+  # load it at start; the restart policy brings it back.
+  restart: unless-stopped
+  # On SIGTERM a node hands over what it leads, then lets the long polls in
+  # flight finish (30 s by default). Docker's 10 s would kill it halfway.
+  stop_grace_period: 60s
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:6632/health"]
+    interval: 5s
+    timeout: 3s
+    retries: 3
+    start_period: 60s
+
+# The same on every node of every sub-cluster.
+x-env: &env
+  QUEEN_RAFT_REPLICATOR: openraft
+  QUEEN_RAFT_TOKEN: ${QUEEN_RAFT_TOKEN:?put QUEEN_RAFT_TOKEN in .env next to compose.yaml, see the header}
+  QUEEN_RAFT_DIR: /var/lib/queen/raft
+  # The nodes that keep the catalog: always those of sub-cluster 0. A node
+  # finds every other sub-cluster through them, so nothing here names one.
+  QUEEN_CATALOG_PEERS: "1=sc0-1:7400/sc0-1:6632,2=sc0-2:7400/sc0-2:6632,3=sc0-3:7400/sc0-3:6632"
+
+# What a sub-cluster is made of: its number and its own nodes, numbered from 1.
+x-sc0: &sc0
+  <<: *env
+  QUEEN_SUB_CLUSTER: "0"
+  QUEEN_RAFT_PEERS: "1=sc0-1:7400/sc0-1:6632,2=sc0-2:7400/sc0-2:6632,3=sc0-3:7400/sc0-3:6632"
+
+x-sc1: &sc1
+  <<: *env
+  QUEEN_SUB_CLUSTER: "1"
+  QUEEN_RAFT_PEERS: "1=sc1-1:7400/sc1-1:6632,2=sc1-2:7400/sc1-2:6632,3=sc1-3:7400/sc1-3:6632"
+
+services:
+  sc0-1:
+    <<: *node
+    hostname: sc0-1
+    environment: { <<: *sc0, QUEEN_RAFT_NODE_ID: "1" }
+    # The broker port has no authentication of its own: published on loopback.
+    ports: ["127.0.0.1:7001:6632"]
+    volumes: ["sc0-1:/var/lib/queen/raft"]
+  sc0-2:
+    <<: *node
+    hostname: sc0-2
+    environment: { <<: *sc0, QUEEN_RAFT_NODE_ID: "2" }
+    ports: ["127.0.0.1:7002:6632"]
+    volumes: ["sc0-2:/var/lib/queen/raft"]
+  sc0-3:
+    <<: *node
+    hostname: sc0-3
+    environment: { <<: *sc0, QUEEN_RAFT_NODE_ID: "3" }
+    ports: ["127.0.0.1:7003:6632"]
+    volumes: ["sc0-3:/var/lib/queen/raft"]
+
+  sc1-1:
+    <<: *node
+    hostname: sc1-1
+    profiles: [sc1]
+    environment: { <<: *sc1, QUEEN_RAFT_NODE_ID: "1" }
+    ports: ["127.0.0.1:7011:6632"]
+    volumes: ["sc1-1:/var/lib/queen/raft"]
+  sc1-2:
+    <<: *node
+    hostname: sc1-2
+    profiles: [sc1]
+    environment: { <<: *sc1, QUEEN_RAFT_NODE_ID: "2" }
+    ports: ["127.0.0.1:7012:6632"]
+    volumes: ["sc1-2:/var/lib/queen/raft"]
+  sc1-3:
+    <<: *node
+    hostname: sc1-3
+    profiles: [sc1]
+    environment: { <<: *sc1, QUEEN_RAFT_NODE_ID: "3" }
+    ports: ["127.0.0.1:7013:6632"]
+    volumes: ["sc1-3:/var/lib/queen/raft"]
+
+volumes:
+  sc0-1:
+  sc0-2:
+  sc0-3:
+  sc1-1:
+  sc1-2:
+  sc1-3:

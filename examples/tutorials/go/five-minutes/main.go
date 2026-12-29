@@ -6,7 +6,7 @@
 //
 // Run it against the node that step 1 of the guide starts:
 //
-//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 //	GOWORK=off go run ./five-minutes
 //
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
@@ -53,7 +53,7 @@ func main() {
 	}
 
 	_, err = client.Queue("orders").
-		Namespace("shop"). // groups queues in the dashboard
+		Namespace("shop"). // the application that owns this queue
 		Config(queen.QueueConfig{
 			LeaseTime:        30,    // seconds a worker holds a message before it is redelivered
 			RetryLimit:       3,     // failures before the message goes to the dead-letter queue

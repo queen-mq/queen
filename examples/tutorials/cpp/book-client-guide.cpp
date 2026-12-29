@@ -18,7 +18,7 @@
 //       -lssl -lcrypto -lzstd -lpthread
 //
 // Run it against the node that the book's first section starts:
-//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 //   ./build/book-client-guide
 // run.sh builds a copy with localhost:6632 replaced by $QUEEN_URL.
 
@@ -122,7 +122,7 @@ private:
 int main() try {
     queen::Queen client("http://localhost:6632");
     for (const char* q : {"jobs", "emails", "events", "reviews", "prices", "metrics", "tasks",
-                          "payments", "invoices"}) {
+                          "payments", "invoices", "bills", "receipts"}) {
         try {
             client.queue(q).del();
         } catch (const std::exception&) {
@@ -504,6 +504,48 @@ int main() try {
         check(queen::kv_int64(capped["value"]) == 1,
               "and the counter keeps its value: " + capped.dump());
         std::cout << "ok: kv" << std::endl;
+    }
+
+    // --- Namespaces -------------------------------------------------------------
+    client.kv("billing").del("bill-118");
+    // guide:start(namespaces)
+    // What billing owns carries its name: its queues, its lock, its KV keys.
+    client.queue("bills").namespace_name("billing").configure(queen::QueueConfig());
+    client.queue("receipts").namespace_name("billing").configure(queen::QueueConfig());
+    queen::LockOptions in_billing;
+    in_billing.ns = "billing";
+    queen::Lock run = client.lock("bills-run", 30, in_billing);
+
+    // From here on a queue's name is enough: the broker knows its namespace.
+    client.queue("bills").partition("customer-42").push({{"amount", 90}}, "bill-118");
+
+    if (run.acquire()) {
+        const queen::Message bill = client.queue("bills").group("payer")
+            .subscription_mode("all").pop().at(0);
+        client.transaction()                             // one namespace: one log entry
+            .guard(run)
+            .ack(bill)
+            .kv("billing").put(bill.transaction_id, {{"state", "paid"}}, queen::KvTtl::forever())
+            .queue("receipts").partition(bill.partition)
+                .push(bill.data, "receipt-" + bill.transaction_id)
+            .commit();
+        run.release();
+    }
+    // guide:end
+    {
+        for (const std::string q : {"bills", "receipts"}) {
+            json got = client.admin().queue(q);
+            check(got["namespace"] == "billing", q + " is in billing: " + got.dump());
+        }
+        json paid = client.kv("billing").get("bill-118");
+        check(paid["value"] == json({{"state", "paid"}}), "the bill is paid: " + paid.dump());
+        auto receipts = client.queue("receipts").group("archive").subscription_mode("all").pop();
+        check(receipts.size() == 1 && receipts[0].transaction_id == "receipt-bill-118", "one receipt");
+        check(run.acquire(), "the lock is free again");
+        check(client.locks().get_in("billing", "bills-run")["held"] == true, "the lock is in the namespace");
+        check(client.locks().get("bills-run")["held"] == false, "and nowhere else");
+        run.release();
+        std::cout << "ok: namespaces" << std::endl;
     }
 
     client.close();

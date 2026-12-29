@@ -8,7 +8,7 @@
 //
 // Run it against the node that the book's first section starts:
 //
-//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 //	GOWORK=off go run ./book-client-guide
 //
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
@@ -210,7 +210,7 @@ func main() {
 	}
 	for _, q := range []string{"jobs", "emails", "events", "reviews", "prices", "metrics", "tasks",
 		"payments", "logins", "login-rate", "clicks", "sales", "sales-per-hour", "outgoing-sms",
-		"invoices",
+		"invoices", "bills", "receipts",
 		// the feed streams' (end of this program)
 		"orders", "orders-it", "orders-IT", "orders-FR", "per-minute", "order-followups", "shipments",
 		"order-status", "parts", "batches", "bookings", "property-settings", "bookings-priced", "bursts",
@@ -729,6 +729,70 @@ func main() {
 		check(capped.Reason == queen.KVReasonLimit, "with reason limit: "+capped.Reason)
 		check(capped.Value == 1, fmt.Sprintf("and the counter keeps its value (%d)", capped.Value))
 		fmt.Println("ok: kv")
+	}
+
+	// --- Namespaces -------------------------------------------------------------
+	_, _ = client.KV().Delete(ctx, "billing", "bill-118")
+	// guide:start(namespaces)
+	// What billing owns carries its name: its queues, its lock, its KV keys.
+	for _, q := range []string{"bills", "receipts"} {
+		if _, err := client.Queue(q).Namespace("billing").Create().Execute(ctx); err != nil {
+			log.Fatal(err)
+		}
+	}
+	run := client.Lock("bills-run", 30*time.Second, queen.LockOptions{Namespace: "billing"})
+
+	// From here on a queue's name is enough: the broker knows its namespace.
+	_, err = client.Queue("bills").Partition("customer-42").
+		Push(map[string]interface{}{"amount": 90}).TransactionID("bill-118").Execute(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	mine, err := run.TryAcquire(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if mine {
+		bills, err := client.Queue("bills").Group("payer").
+			SubscriptionMode(queen.SubscriptionModeAll).Pop(ctx)
+		if err != nil || len(bills) == 0 {
+			log.Fatal("no bill to pay: ", err)
+		}
+		bill := bills[0]
+		// one namespace: one log entry
+		_, err = client.Transaction().
+			Guard(run).
+			Ack(bill, queen.AckStatusCompleted, queen.AckOptions{ConsumerGroup: "payer"}).
+			KV(queen.KVPutOp("billing", bill.TransactionID,
+				map[string]string{"state": "paid"}, queen.Forever())).
+			Queue("receipts").Partition(bill.Partition).
+			Push(queen.PushItem{TransactionID: "receipt-" + bill.TransactionID, Payload: bill.Data}).
+			Commit(ctx)
+		_, _ = run.Release(ctx)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	// guide:end
+	{
+		for _, q := range []string{"bills", "receipts"} {
+			got, err := client.Admin().GetQueue(ctx, q)
+			check(err == nil && got["namespace"] == "billing", fmt.Sprint(q, " is in billing: ", got["namespace"], err))
+		}
+		paid, err := client.KV().Get(ctx, "billing", "bill-118")
+		check(err == nil && jsonEqual(paid.Value, `{"state":"paid"}`), "the bill is paid: "+string(paid.Value))
+		receipts, err := client.Queue("receipts").Group("archive").
+			SubscriptionMode(queen.SubscriptionModeAll).Pop(ctx)
+		check(err == nil && len(receipts) == 1 && receipts[0].TransactionID == "receipt-bill-118", "one receipt")
+		mine, err := run.TryAcquire(ctx)
+		check(err == nil && mine, fmt.Sprint("the lock is free again: ", err))
+		in, err := client.Locks().GetIn(ctx, "billing", "bills-run")
+		check(err == nil && in.Held, "the lock is in the namespace")
+		out, err := client.Locks().Get(ctx, "bills-run")
+		check(err == nil && !out.Held, "and nowhere else")
+		_, _ = run.Release(ctx)
+		fmt.Println("ok: namespaces")
 	}
 
 	// --- Streams ----------------------------------------------------------------

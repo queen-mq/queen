@@ -13,7 +13,7 @@
 // with a note. consume-run needs ext-pcntl and ext-posix, to stop on SIGTERM.
 //
 // Run it against the node that the book's first section starts:
-//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 //   php book-client-guide.php
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
 
@@ -31,7 +31,7 @@ function check(bool $ok, string $what): void
 
 $queen = new Queen('http://localhost:6632');
 foreach (['jobs', 'emails', 'events', 'reviews', 'prices', 'metrics', 'tasks', 'payments',
-    'invoices'] as $q) {
+    'invoices', 'bills', 'receipts'] as $q) {
     try {
         $queen->queue($q)->delete()->execute();
     } catch (Throwable) {
@@ -73,12 +73,6 @@ $answers = $queen->queue('emails')
     ->onDuplicate(fn ($items) => printf("already stored %s\n", $items[0]['transactionId']))
     ->onError(fn ($items, $error) => error_log("refused {$error->getMessage()}"))
     ->execute();
-// In PHP an item the broker refuses alone reaches no callback: read its status.
-foreach ((array) $answers as $answer) {
-    if (($answer['status'] ?? null) === 'error') {
-        error_log("refused {$answer['transaction_id']}");
-    }
-}
 // guide:end
 check(($answers[0]['status'] ?? null) === 'queued', 'the push answered per item: ' . json_encode($answers));
 $duplicate = null;
@@ -417,6 +411,46 @@ if (!$hit['applied']) echo "over the limit\n";          // reason: 'limit'
     check(($capped['reason'] ?? null) === 'limit', 'reason: ' . json_encode($capped));
     check($capped['value'] === 1, 'and the counter keeps its value: ' . json_encode($capped));
     echo "ok: kv\n";
+}
+
+// --- Namespaces -------------------------------------------------------------
+$queen->kv()->delete('billing', 'bill-118');
+// guide:start(namespaces)
+// What billing owns carries its name: its queues, its lock, its KV keys.
+$queen->queue('bills')->namespace('billing')->create()->execute();
+$queen->queue('receipts')->namespace('billing')->create()->execute();
+$run = $queen->lock('bills-run', ['namespace' => 'billing', 'ttlSeconds' => 30]);
+
+// From here on a queue's name is enough: the broker knows its namespace.
+$queen->queue('bills')->partition('customer-42')
+    ->push([['transactionId' => 'bill-118', 'data' => ['amount' => 90]]])
+    ->execute();
+
+if ($run->acquire()) {
+    [$bill] = $queen->queue('bills')->group('payer')->subscriptionMode('all')->pop();
+    $queen->transaction()                                // one namespace: one log entry
+        ->guard($run)
+        ->ack($bill, 'completed', ['consumerGroup' => 'payer'])
+        ->kv('billing')->put($bill['transactionId'], ['state' => 'paid'], ['forever' => true])
+        ->queue('receipts')->partition($bill['partition'])
+        ->push([['transactionId' => "receipt-{$bill['transactionId']}", 'data' => $bill['data']]])
+        ->commit();
+    $run->release();
+}
+// guide:end
+{
+    foreach (['bills', 'receipts'] as $q) {
+        check($queen->admin()->getQueue($q)['namespace'] === 'billing', "{$q} is in billing");
+    }
+    $paid = $queen->kv()->get('billing', 'bill-118');
+    check($paid['value'] === ['state' => 'paid'], 'the bill is paid: ' . json_encode($paid));
+    $receipts = $queen->queue('receipts')->group('archive')->subscriptionMode('all')->pop();
+    check(count($receipts) === 1 && $receipts[0]['transactionId'] === 'receipt-bill-118', 'one receipt');
+    check($run->acquire(), 'the lock is free again');
+    check($queen->locks()->getIn('billing', 'bills-run')['held'] === true, 'the lock is in the namespace');
+    check($queen->locks()->get('bills-run')['held'] === false, 'and nowhere else');
+    $run->release();
+    echo "ok: namespaces\n";
 }
 
 // --- Streams ----------------------------------------------------------------

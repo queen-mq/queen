@@ -96,7 +96,7 @@ func (r *queueResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				MarkdownDescription: "The queue's name. Changing it makes another queue.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
-			"namespace": label("A label a discovery pop matches on."),
+			"namespace": label("The namespace the queue belongs to, which can live in a sub-cluster of its own. A discovery pop matches on it too."),
 			"task":      label("A label a discovery pop matches on."),
 			"lease_time": seconds(
 				"Seconds a pop's lease lasts unless the pop asks for another."),

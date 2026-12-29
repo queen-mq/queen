@@ -7,7 +7,7 @@
 # says it does.
 #
 # Run it against the node that the book's first section starts:
-#   docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+#   docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 #   PYTHONPATH=clients/client-py python3 examples/tutorials/py/book_client_guide.py
 # The wire-forms example needs zstd: Python 3.14, or pip install "queen-mq[zstd]".
 # run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
@@ -23,6 +23,7 @@ from queen import Queen, Stream
 
 QUEUES = ["jobs", "emails", "events", "reviews", "prices", "metrics", "tasks", "payments",
           "logins", "login-rate", "clicks", "sales", "sales-per-hour", "outgoing-sms", "invoices",
+          "bills", "receipts",
           # the feed streams' (end of this program)
           "orders", "orders-it", "orders-IT", "orders-FR", "per-minute", "order-followups", "shipments",
           "order-status", "parts", "batches", "bookings", "property-settings", "bookings-priced", "bursts",
@@ -478,6 +479,43 @@ async def main() -> None:
     assert capped["reason"] == "limit", capped
     assert capped["value"] == 1, f"and the counter keeps its value: {capped}"
     print("ok: kv")
+
+    # --- Namespaces -------------------------------------------------------------
+    await queen.kv.delete("billing", "bill-118")
+    # guide:start(namespaces)
+    # What billing owns carries its name: its queues, its lock, its KV keys.
+    await queen.queue("bills").namespace("billing").create()
+    await queen.queue("receipts").namespace("billing").create()
+    run = queen.lock("bills-run", namespace="billing", ttl_seconds=30)
+
+    # From here on a queue's name is enough: the broker knows its namespace.
+    await queen.queue("bills").partition("customer-42").push([
+        {"transactionId": "bill-118", "data": {"amount": 90}},
+    ])
+
+    if await run.acquire():
+        [bill] = await queen.queue("bills").group("payer").subscription_mode("all").pop()
+        await (
+            queen.transaction()                                # one namespace: one log entry
+            .guard(run)
+            .ack(bill, "completed", {"consumer_group": "payer"})
+            .kv.put("billing", bill["transactionId"], {"state": "paid"}, forever=True)
+            .queue("receipts").partition(bill["partition"])
+            .push([{"transactionId": f"receipt-{bill['transactionId']}", "data": bill["data"]}])
+            .commit()
+        )
+        await run.release()
+    # guide:end
+    for q in ("bills", "receipts"):
+        assert (await queen.admin.get_queue(q))["namespace"] == "billing", q
+    assert (await queen.kv.get("billing", "bill-118"))["value"] == {"state": "paid"}
+    [receipt] = await queen.queue("receipts").group("archive").subscription_mode("all").pop()
+    assert receipt["transactionId"] == "receipt-bill-118", receipt
+    assert await run.acquire()
+    assert (await queen.locks.get_in("billing", "bills-run"))["held"], "the lock is in the namespace"
+    assert not (await queen.locks.get("bills-run"))["held"], "and nowhere else"
+    await run.release()
+    print("ok: namespaces")
 
     # --- Streams ----------------------------------------------------------------
     # guide:start(stream-sliding)

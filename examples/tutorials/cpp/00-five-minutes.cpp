@@ -12,7 +12,7 @@
 //       -L"$(brew --prefix openssl)/lib" -lssl -lcrypto -lpthread
 //
 // Run it against the node that step 1 of the guide starts:
-//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 //   ./build/00-five-minutes
 // run.sh builds a copy with localhost:6632 replaced by $QUEEN_URL.
 
@@ -54,7 +54,7 @@ int main() try {
     options.retention_enabled = true;   // retention runs only when this is on
     options.retention_seconds = 86400;  // then messages older than a day are removed
     client.queue("orders")
-        .namespace_name("shop")         // groups queues in the dashboard
+        .namespace_name("shop")         // the application that owns this queue
         .configure(options);
     // guide:end
     {

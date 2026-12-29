@@ -1,8 +1,9 @@
 # Three Queen nodes with Docker Compose
 
 A real three-node Raft cluster on one machine, to watch replication, a leader hand-off and a
-rolling upgrade happen. The walkthrough with the output to expect is on the docs site at
-[/operate/cluster/](https://queenmq.com/manage/docker/).
+rolling upgrade happen. The walkthrough with the output to expect is on the docs site:
+[Docker](https://queenmq.com/manage/docker/). For a cluster with several leaders, see
+[sub-clusters](../sub-clusters/README.md).
 
 ```bash
 cd deploy/compose/three-node
@@ -53,8 +54,8 @@ trying the cluster out. For servers, read the production notes on the same docs 
 
 `compose.kafka.yaml` turns on the Kafka facade on every node, as one Kafka cluster with three
 brokers (node N listens on `127.0.0.1:N6092`). The raft leader leads every partition and coordinates
-every group and transaction; the rest is described at
-[/guides/kafka/](https://queenmq.com/integrations/kafka/).
+every group and transaction; the rest is described in
+[Kafka clients](https://queenmq.com/integrations/kafka/).
 
 ```bash
 docker compose -f compose.yaml -f compose.kafka.yaml up -d --wait

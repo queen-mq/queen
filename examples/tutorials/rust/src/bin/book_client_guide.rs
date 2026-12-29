@@ -7,7 +7,7 @@
 // says it does.
 //
 // Run it against the node that the book's first section starts:
-//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 //   cargo run --bin book_client_guide
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
 
@@ -26,6 +26,9 @@ use tokio::signal::unix::{signal, SignalKind};
 // guide:end
 // guide:start(kv)
 use queen_mq::Expiry;
+// guide:end
+// guide:start(namespaces)
+use queen_mq::{LockOptions, TxnPushItem};
 // guide:end
 // guide:start(stream-hourly)
 use queen_mq::streams::ops::parse_iso_ms;
@@ -285,7 +288,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let queues = [
         "jobs", "emails", "events", "reviews", "prices", "metrics", "tasks", "payments",
         "logins", "login-rate", "clicks", "sales", "sales-per-hour", "outgoing-sms",
-        "invoices",
+        "invoices", "bills", "receipts",
         // the feed streams' (end of this program)
         "orders", "orders-it", "orders-IT", "orders-FR", "per-minute", "order-followups", "shipments",
         "order-status", "parts", "batches", "bookings", "property-settings", "bookings-priced", "bursts",
@@ -834,6 +837,71 @@ async fn main() -> Result<(), Box<dyn Error>> {
         check(capped.reason == Some(KvReason::Limit), &format!("reason: {:?}", capped.reason));
         check(capped.counter() == Ok(1), &format!("and the counter keeps its value: {:?}", capped.value));
         println!("ok: kv");
+    }
+
+    // --- Namespaces -------------------------------------------------------------
+    queen.kv().delete("billing", "bill-118").send().await?;
+    // guide:start(namespaces)
+    // What billing owns carries its name: its queues, its lock, its KV keys.
+    for q in ["bills", "receipts"] {
+        queen.queue(q).namespace("billing").configure(QueueOptions::default()).await?;
+    }
+    let run = queen.lock_with(
+        "bills-run",
+        LockOptions::new(Duration::from_secs(30)).namespace("billing"),
+    );
+
+    // From here on a queue's name is enough: the broker knows its namespace.
+    queen
+        .queue("bills")
+        .push_items(vec![PushItem::new("bills", json!({ "amount": 90 }))
+            .partition("customer-42")
+            .transaction_id("bill-118")])
+        .await?;
+
+    if run.acquire().await? {
+        let bills = queen
+            .queue("bills")
+            .group("payer")
+            .subscription_mode(SubscriptionMode::All)
+            .pop()
+            .await?;
+        let bill = &bills[0];
+        let paid = queen
+            .transaction() // one namespace: one log entry
+            .guard(&run)
+            .ack(bill)
+            .kv_put("billing", &bill.transaction_id, json!({ "state": "paid" }), Expiry::Forever)?
+            .push_item(
+                TxnPushItem::new("receipts", bill.data.clone())
+                    .partition(bill.partition.clone())
+                    .transaction_id(format!("receipt-{}", bill.transaction_id)),
+            )?
+            .commit()
+            .await;
+        run.release().await?;
+        paid?;
+    }
+    // guide:end
+    {
+        for q in ["bills", "receipts"] {
+            let got = queen.admin().queue(q).await?;
+            check(got["namespace"] == json!("billing"), &format!("{q} is in billing: {got}"));
+        }
+        let paid = queen.kv().get("billing", "bill-118").await?;
+        check(paid.value == Some(json!({ "state": "paid" })), &format!("the bill: {:?}", paid.value));
+        let receipts = queen
+            .queue("receipts")
+            .group("archive")
+            .subscription_mode(SubscriptionMode::All)
+            .pop()
+            .await?;
+        check(receipts.len() == 1 && receipts[0].transaction_id == "receipt-bill-118", "one receipt");
+        check(run.acquire().await?, "the lock is free again");
+        check(queen.locks().get_in("billing", "bills-run").await?.held(), "the lock is in the namespace");
+        check(!queen.locks().get("bills-run").await?.held(), "and nowhere else");
+        run.release().await?;
+        println!("ok: namespaces");
     }
 
     // --- Streams ----------------------------------------------------------------

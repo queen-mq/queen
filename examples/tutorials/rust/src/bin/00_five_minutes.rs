@@ -5,7 +5,7 @@
 // the program a clean start and checks that each step did what the page says.
 //
 // Run it against the node that step 1 of the guide starts:
-//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 //   cargo run --bin 00_five_minutes
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
 
@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     queen
         .queue("orders")
-        .namespace("shop") // groups queues in the dashboard
+        .namespace("shop") // the application that owns this queue
         .configure(QueueOptions {
             lease_time: Some(30),           // seconds a worker holds a message before it is redelivered
             retry_limit: Some(3),           // failures before the message goes to the dead-letter queue

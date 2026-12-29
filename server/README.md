@@ -18,22 +18,23 @@ One crate, two surfaces:
   HTTP broker the container image ships, with the proxy and the Kafka facade
   linked in and switched on by environment.
 
-Documentation: **[queenmq.com](https://queenmq.com/)**. The embedded guide is at
-[/use/embed](https://queenmq.com/use/embed), the Rust API reference at
-[/reference/engine](https://queenmq.com/reference/engine), the HTTP API and the
-generated configuration reference under [/reference](https://queenmq.com/reference).
+Documentation: **[queenmq.com](https://queenmq.com/)**. The embedded broker is under
+[The broker inside a Rust program](https://queenmq.com/writing-applications/clients/#the-broker-inside-a-rust-program),
+the HTTP API and the generated configuration reference under
+[Reference](https://queenmq.com/reference/).
 
 ## Embed the broker
 
 ```toml
 [dependencies]
-queen-engine = { version = "2.0.0-alpha.4", default-features = false }
+queen-engine = { git = "https://github.com/queen-mq/queen", tag = "v3.0.0", default-features = false }
 ```
+
+(The `queen-engine` on crates.io is 1.3, an older broker that kept its data in PostgreSQL.)
 
 `default-features = false` skips the HTTP serve stack, the dashboard and the
 tracing subscriber: an embedding application owns its own surface and its own
-logging. Requires Rust 1.88. The 2.0 line is in alpha: pin the exact version you
-tested.
+logging. Requires Rust 1.88.
 
 ```rust
 use queen::{Broker, BrokerConfig};
@@ -50,8 +51,8 @@ Every operation invokes the same handler functions the broker's HTTP router
 dispatches to, so behaviour and defaults are the broker's by construction. The
 embedded API is **beta**. A data directory is required, through
 `BrokerConfig::raft` or `QUEEN_RAFT_DIR`, and one directory belongs to one
-`Broker` at a time. The full list of boundaries:
-[queenmq.com/use/embed](https://queenmq.com/use/embed).
+`Broker` at a time. What it doesn't expose is listed on the
+[docs page](https://queenmq.com/writing-applications/clients/#the-broker-inside-a-rust-program).
 
 ## Run the binary
 
@@ -70,11 +71,13 @@ Configuration is environment variables; `QUEEN_RAFT_DIR` is the one a single nod
 needs, and a cluster adds `QUEEN_RAFT_REPLICATOR=openraft`, `QUEEN_RAFT_NODE_ID`,
 `QUEEN_RAFT_PEERS` and `QUEEN_RAFT_TOKEN`. A second cluster that replays the first
 one's log, to take over on when the first is lost, adds `QUEEN_LINK_SOURCE` and its
-token ([queenmq.com/manage/standby/](https://queenmq.com/manage/standby/)). Boolean knobs accept `true/false`,
+token ([Standby cluster](https://queenmq.com/manage/standby/)). A cluster with several
+leaders adds `QUEEN_SUB_CLUSTER` and `QUEEN_CATALOG_PEERS`
+([Sub-clusters](https://queenmq.com/manage/sub-clusters/)). Boolean knobs accept `true/false`,
 `1/0`, `yes/no`, `on/off`; any other value fails the boot with a message naming the
 variable (embedded, it becomes a `StartError::Config` instead of an exit). The full
 generated reference is at
-[queenmq.com/reference/config](https://queenmq.com/reference/config).
+[Configuration](https://queenmq.com/reference/configuration/).
 
 Note for `cargo install` users: the dashboard bundle is a build product of the
 repository and the Docker image, not crate content. A broker built from crates.io

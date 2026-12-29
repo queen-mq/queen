@@ -7,7 +7,7 @@
 // says it does.
 //
 // Run it against the node that the book's first section starts:
-//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 //   node book-client-guide.mjs
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
 
@@ -18,7 +18,7 @@ import { Queen, Stream } from 'queen-mq'
 const queen = new Queen({ url: 'http://localhost:6632', handleSignals: false })
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const QUEUES = ['jobs', 'emails', 'events', 'reviews', 'prices', 'metrics', 'tasks', 'payments', 'payments-statuses', 'logins',
-  'login-rate', 'clicks', 'sales', 'sales-per-hour', 'outgoing-sms', 'invoices',
+  'login-rate', 'clicks', 'sales', 'sales-per-hour', 'outgoing-sms', 'invoices', 'bills', 'receipts',
   // headers and routing: the reading queue and the link holder before their source
   'loyalty', 'manual-review', 'shop-events',
   // the feed streams' (end of this program)
@@ -572,6 +572,42 @@ if (!hit.applied) console.log('over the limit')           // reason: 'limit'
   assert.equal(capped.value, 1, 'and the counter keeps its value')
 }
 console.log('ok: kv')
+
+// --- Namespaces -----------------------------------------------------------
+await queen.kv.delete('billing', 'bill-118')
+// guide:start(namespaces)
+// What billing owns carries its name: its queues, its lock, its KV keys.
+await queen.queue('bills').namespace('billing').create()
+await queen.queue('receipts').namespace('billing').create()
+const run = queen.lock('bills-run', { namespace: 'billing', ttl: '30s' })
+
+// From here on a queue's name is enough: the broker knows its namespace.
+await queen.queue('bills').partition('customer-42')
+  .push([{ transactionId: 'bill-118', data: { amount: 90 } }])
+
+if (await run.acquire()) {
+  const [bill] = await queen.queue('bills').group('payer').subscriptionMode('all').pop()
+  await queen.transaction()                                   // one namespace: one log entry
+    .guard(run)
+    .ack(bill, 'completed', { consumerGroup: 'payer' })
+    .kv.put('billing', bill.transactionId, { state: 'paid' }, { forever: true })
+    .queue('receipts').partition(bill.partition)
+    .push([{ transactionId: `receipt-${bill.transactionId}`, data: bill.data }])
+    .commit()
+  await run.release()
+}
+// guide:end
+{
+  for (const q of ['bills', 'receipts']) assert.equal((await queen.admin.getQueue(q)).namespace, 'billing')
+  assert.deepEqual((await queen.kv.get('billing', 'bill-118')).value, { state: 'paid' })
+  const [receipt] = await queen.queue('receipts').group('archive').subscriptionMode('all').pop()
+  assert.equal(receipt.transactionId, 'receipt-bill-118')
+  assert.equal(await run.acquire(), true)
+  assert.equal((await queen.locks.getIn('billing', 'bills-run')).held, true, 'the lock is in the namespace')
+  assert.equal((await queen.locks.get('bills-run')).held, false, 'and nowhere else')
+  await run.release()
+}
+console.log('ok: namespaces')
 
 // --- Streams ----------------------------------------------------------------
 // guide:start(stream-sliding)

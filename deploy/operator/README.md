@@ -3,7 +3,7 @@
 It runs Queen clusters on Kubernetes from `QueenCluster` objects, and does through the broker's
 membership API what a StatefulSet cannot: change the voters, replace a node, grow the volumes, and
 restart the pods one at a time, the leader last, each behind a write that commits. The docs page is
-[/operate/operator/](https://queenmq.com/manage/operator/).
+[Kubernetes operator](https://queenmq.com/manage/operator/).
 
 ```bash
 kubectl apply -f https://raw.githubusercontent.com/queen-mq/queen/master/deploy/operator/install.yaml
@@ -19,7 +19,7 @@ kubectl -n queen get queencluster
 
 ```text
 NAME    VERSION   VOTERS    COMMITS   PHASE   AGE
-queen   2.3.0     [1,2,3]   true      Ready   40s
+queen   3.0.0     [1,2,3]   true      Ready   40s
 ```
 
 ## What a change does
@@ -31,6 +31,9 @@ queen   2.3.0     [1,2,3]   true      Ready   40s
 | `spec.replicas` down | Removes the highest node from the membership, then its pod, then (once the pod is gone) its volume claim, and so on. A node that leads hands leadership away first. A scale of the StatefulSet by hand, to zero included, deletes no claim. |
 | `spec.storage.size` up | Asks every claim for the new size, restarts a pod whose file system needs it, then creates the StatefulSet again around its running pods, because a StatefulSet's volume template cannot be edited. |
 | the annotation `queenmq.com/replace-pod: <pod>` | Replaces that pod's volume: the node leaves the membership, the claim is deleted, the empty pod joins as a learner and is promoted. The annotation is removed when it is a voter again. |
+| `spec.subCluster0: true` | Restarts the pods one at a time as sub-cluster 0 of a cluster made of [sub-clusters](https://queenmq.com/manage/sub-clusters/). There is no way back. |
+| `spec.subClusters`, one more entry | Creates the StatefulSet `<name>-sc<number>`, its headless Service and its disruption budget, and runs it as the cluster itself: the leader last, one pod at a time, replacements by the same annotation. |
+| `spec.subClusters`, one entry less | Once the catalog says it is retired, deletes the StatefulSet, the Service and the volume claims. Until then it keeps running and `status.message` says so. |
 
 `kubectl -n queen get queencluster queen -o yaml` shows what it is doing in `status.message`, and
 `kubectl -n queen describe queencluster queen` lists each step it took.
