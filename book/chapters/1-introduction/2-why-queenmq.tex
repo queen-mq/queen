@@ -61,5 +61,5 @@ database. The idea was sound, and after some tests we decided to remove the Post
 completely, write the storage on disk ourselves, and replicate it with Raft.
 
 The result of this rewrite is QueenMQ today: more than another broker, a kernel for distributed
-systems, replicated with Raft, with a single leader per tenant, able to sustain millions of messages per second at low latency, with a
+systems, replicated with Raft, with a single leader per namespace, able to sustain millions of messages per second at low latency, with a
 virtually unlimited number of partitions.

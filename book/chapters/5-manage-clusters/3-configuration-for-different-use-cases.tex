@@ -19,10 +19,11 @@ To try Queen, or to develop & Nothing \\
 A small production & One node with a volume, and backups \\
 To survive the loss of a machine & Three nodes; five to survive two \\
 To keep strangers out & Broker JWT, or the built-in proxy \\
-Many teams or customers on one cluster & The proxy, and raft groups \\
+Many teams or customers on one cluster & The proxy \\
+More writes than one leader can take & A second sub-cluster \\
 Payloads that must not sit on disk in clear & \texttt{QUEEN\_ENCRYPTION\_KEY} \\
 Disk that does not fill up & Retention on the queues \\
-Many short-lived partitions & \texttt{PARTITION\_CLEANUP\_SECONDS} and two more \\
+Many short-lived partitions & \texttt{PARTITION\_CLEANUP\_SECONDS} and one more \\
 Kafka clients & \texttt{QUEEN\_KAFKA\_EMBEDDED} \\
 Thousands of queues & \texttt{QUEEN\_QLOG\_SHARDS}, before the first start \\
 To survive the loss of a whole site & A standby cluster \\
@@ -33,7 +34,7 @@ To survive the loss of a whole site & A standby cluster \\
 One command, no settings:
 
 \begin{shell}
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 \end{shell}
 
 Without a volume, the data lives inside the container and is gone when the container is removed.
@@ -46,7 +47,7 @@ One node with its data on a volume:
 \begin{shell}
 docker run -d --name queen --restart unless-stopped --stop-timeout 60 \
   -p 6632:6632 -v /var/lib/queen:/var/lib/queen/raft \
-  ghcr.io/queen-mq/queen:2.12.3
+  ghcr.io/queen-mq/queen:3.0.0
 \end{shell}
 
 A single node writes every message to disk (fsync) before it answers. A crash, a kill -9 or a
@@ -116,7 +117,7 @@ docker run -d --name queen -p 6711:6711 -p 127.0.0.1:6632:6632 \
   -e QUEEN_PROXY_BOOTSTRAP_TENANT=acme \
   -e QUEEN_PROXY_BOOTSTRAP_API_KEY="$QUEEN_KEY" \
   -e QUEEN_PROXY_DEFAULT_CLUSTER=acme \
-  ghcr.io/queen-mq/queen:2.12.3
+  ghcr.io/queen-mq/queen:3.0.0
 \end{shell}
 
 The first start creates the tenant \texttt{acme} and its key. Clients now use port 6711, with the
@@ -145,17 +146,14 @@ mismatch}. Each plan (\texttt{free}, \texttt{dev}, \texttt{pro}, \texttt{dedicat
 requests a second, queues and stored bytes. The proxy starts by only logging what it would block;
 \texttt{QUEEN\_PROXY\_ENFORCE=true} makes it block.
 
-With one raft group, all tenants share one leader. \texttt{QUEEN\_RAFT\_GROUPS=3} runs three groups
-in each node, each with its own leader, log and directory (\texttt{groups/g1/}, \ldots). A tenant
-lives in one group, chosen by a hash of its id. To choose yourself, pin it by the
-\texttt{broker\_tenant\_uuid} of the answer above: \texttt{QUEEN\_TENANT\_GROUPS=<uuid>=1} puts it in
-group 1. Pin a big tenant before it writes, because a tenant cannot move while it has data. With as many groups as nodes, every node leads one group.
+All tenants share one leader until you add a sub-cluster: three more nodes with a leader of their
+own. Then a tenant moves there with one command, while it works. The website explains how:
+\href{https://queenmq.com/manage/sub-clusters/}{queenmq.com/manage/sub-clusters}.
 
-\queenfig{tenants-groups}{Tenants through the proxy, each in one raft group.}
+\queenfig{tenants-groups}{Tenants through the proxy, each at home in one sub-cluster.}
 
-\why{tenants share machines, not data. One leader per tenant keeps each tenant's transaction a
-single log entry, and more groups spread the tenants' writes over more leaders. The Jepsen tests
-run six tenants in three raft groups, and a standby that follows several groups.}
+\why{tenants share machines, not data. A home of its own gives a big tenant a leader of its own,
+without a second cluster to run.}
 
 Three things to know: every node needs the same secrets; the membership routes are closed on the
 proxy's port, so call them on 6632; and keep \texttt{QUEEN\_PROXY\_SPOOL\_DIR} on the data volume,
@@ -195,14 +193,13 @@ volume before the node stops.}
 
 Some workloads open a partition per trace, per session or per order, and never write to it again.
 By default an empty partition stays for 30 days, and each one costs memory and time in every
-retention round. To delete them soon after their last message, set three things on the broker:
+retention round. To delete them soon after their last message, set two things on the broker:
 
 \begin{shell}
 docker run -d --name queen -p 6632:6632 -v /var/lib/queen:/var/lib/queen/raft \
   -e PARTITION_CLEANUP_SECONDS=60 \
   -e QUEEN_RAFT_TXN_WINDOW_MIN_S=60 \
-  -e QUEEN_RAFT_RETENTION_SCAN_PER_S=40000 \
-  ghcr.io/queen-mq/queen:2.12.3
+  ghcr.io/queen-mq/queen:3.0.0
 \end{shell}
 
 and give the queue retention and a short dedup window:
@@ -224,16 +221,8 @@ retries would store a message twice. So a partition is never deleted inside its 
 window, nor before \texttt{QUEEN\_RAFT\_TXN\_WINDOW\_MIN\_S} (15 minutes by default): a short cleanup
 needs both to be short too.}
 
-On 2.6.0 the third setting matters when partitions come and go fast: we saw the problem from 200
-new partitions a second. The retention scan paces each round from the size of the previous one, so
-when new partitions arrive faster than that, a round never ends, and nothing is deleted: in a test
-with 1,000 new partitions a second, 594,000 of 595,000 partitions were still there after ten
-minutes. \texttt{40000} turns that pacing off. With it, 1,000 and 2,000 new partitions a second
-stayed flat, at about 70,000 and 150,000 partitions.
-
-2.7.0 does not need the setting: a round is paced from the larger of the previous round and what it
-has visited so far, so it ends while partitions grow. On one node (an Apple laptop) with the three
-settings at 60 s and one message to each new partition, 1,000 new partitions a second for ten
+The deletion keeps up when partitions come and go fast. On one node (2.7.0 on an Apple laptop) with
+the three settings at 60 s and one message to each new partition, 1,000 new partitions a second for ten
 minutes stayed between 63,000 and 69,000 partitions, and every one was deleted within 60 seconds of
 the end. Memory went from about 550 MB under the load back to 105 MB.
 
@@ -242,7 +231,7 @@ the end. Memory went from about 550 MB under the load back to 105 MB.
 \texttt{QUEEN\_KAFKA\_EMBEDDED=true} opens a Kafka port (9092) on every node, so existing Kafka
 producers and consumers work without code changes. On a cluster, each node also needs
 \texttt{QUEEN\_KAFKA\_ADVERTISED\_ADDR}, the address at which clients reach that node's Kafka
-port. The Kafka port has no TLS in 2.6, and passwords (\texttt{QUEEN\_KAFKA\_SASL=plain}) cross the
+port. The Kafka port has no TLS, and passwords (\texttt{QUEEN\_KAFKA\_SASL=plain}) cross the
 network in clear: keep it on a private network. How to use with Kafka clients, in chapter 4, has
 the details.
 

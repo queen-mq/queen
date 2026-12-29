@@ -35,7 +35,8 @@ retentionSeconds & 0 & Remove messages older than this, consumed or not. \\
 completedRetentionSeconds & 0 & Remove messages older than this that every consumer group has already acked. \\
 maxWaitTimeSeconds & 0 & Remove messages older than this, consumed or not. Works without \texttt{retentionEnabled}. \\
 encryptionEnabled & false & Encrypt payloads on disk. Every node needs \texttt{QUEEN\_ENCRYPTION\_KEY}. \\
-namespace, task & from the name & Labels that group queues in the dashboard and in a discovery pop. \\
+namespace & from the name & Which application the queue belongs to, for the dashboard, a discovery pop and sub-clusters. A push takes the name up to the first dot; \texttt{create()} leaves it empty. \\
+task & from the name & A label that groups queues in the dashboard and in a discovery pop. \\
 \end{options}
 
 \paragraph{Leases.} A worker that takes messages holds them under a lease. Until it acks them or the

@@ -5,12 +5,17 @@
 
 \section{Memory state}
 
-Each node keeps its whole state in memory: queues, partitions, consumer positions, KV, timers,
-request ids, and the dedup records of recent pushes. It is loaded once, at boot.
+Each node serves its state from memory: queues, partitions, consumer positions, KV, timers,
+request ids, and the dedup records of recent pushes.
 
-Messages are not in memory. They stay in the queue log files and are read from there. So memory
-grows with the number of partitions and keys, and with the pushes of the dedup window, not with how
-many messages a queue keeps.
+Messages are not in memory. They stay in the queue log files and are read from there, so memory does
+not grow with how many messages a queue keeps.
+
+The part of the state that grows with your data is a cache: partitions, consumer positions, KV keys,
+timers and stream state. A node keeps the rows in use, up to 30\% of its memory limit
+(\texttt{QUEEN\_STORE\_CACHE\_MB}), and reads the others from the LMDB file when somebody asks for
+them. The rest is always in memory: queues and groups, request ids, the dedup records, and the dead
+letters.
 
 \queenfig{memory-disk}{What lives in memory, and what lives on disk.}
 

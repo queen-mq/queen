@@ -34,10 +34,10 @@ runs.
 Kubernetes, the configuration for different needs (tenants included), upgrades and monitoring, and
 what to do when something breaks.
 
-\paragraph{6. Architecture.} How the broker works inside: one leader per tenant, the path of a write
+\paragraph{6. Architecture.} How the broker works inside: one log and one leader, the path of a write
 from the request to the disk, Raft, the memory state, the consumption engine, LMDB, and the files
 on disk down to their bytes.
 
 \medskip
-Every piece of code in this book comes from a program that runs it against QueenMQ 2.12.3 and checks
+Every piece of code in this book comes from a program that runs it against QueenMQ 3.0.0 and checks
 the result. The examples are in JavaScript; the website has them in every language of the SDKs.

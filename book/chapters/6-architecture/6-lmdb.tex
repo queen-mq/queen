@@ -5,11 +5,13 @@
 
 \section{LMDB}
 
-The state in memory is saved to an LMDB file, \texttt{store/data.mdb}, four times a second. This is
-a checkpoint, and no client waits for it: it only decides how much of the log a restart has to
-replay.
+The state is saved to an LMDB file, \texttt{store/data.mdb}, four times a second. This is a
+checkpoint, and no client waits for it: it decides how much of the log a restart has to replay.
 
-Every value carries a checksum, and the node checks all of them at boot. Every 6 hours a
-background scan reads the whole store again, to find damage before a restart does.
+The file has a second job. It holds every row, and memory holds the ones in use. A row leaves memory
+only when the file has it as it is, so nothing is lost when a node makes room.
+
+Every value carries a checksum, and the node checks it whenever a row is read from the file. Every
+6 hours a background scan reads the whole store, to find damage before a client does.
 
 Traces have their own LMDB file, \texttt{traces/data.mdb}.

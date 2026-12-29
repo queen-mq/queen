@@ -19,5 +19,5 @@ waiting, in order. After 3 seconds it hands leadership to another node.
 \queenfig{raft-timings}{The timings Raft runs on.}
 
 A node that was away gets the entries it missed from the leader, who keeps them for 6 hours while
-its disk has room. After that, the leader sends a snapshot instead: since 2.6, only the part the
+its disk has room. After that, the leader sends a snapshot instead, with only the part the
 node is missing. The node exits with code 75 and loads the snapshot when it starts again.

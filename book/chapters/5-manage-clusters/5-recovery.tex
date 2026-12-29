@@ -105,7 +105,7 @@ curl -s -X POST http://10.0.0.11:6632/api/v1/system/raft/membership/promote \
   -H 'content-type: application/json' -d '{"ids":[3]}'
 \end{shell}
 
-Step 1 answers \texttt{"ok":true} with the voters left, \texttt{[1,2]}. A \texttt{409 no\_quorum}
+Step 1 answers the membership with the voters left, \texttt{[1,2]}. A \texttt{409 no\_quorum}
 means too few nodes are live: stop, and look again. At step 3 the empty node answers 503 and logs
 \texttt{this fresh node joins an existing cluster}: \texttt{QUEEN\_RAFT\_JOIN} makes it wait to be
 added instead of starting a cluster of its own. A learner copies the log but does not vote; if the

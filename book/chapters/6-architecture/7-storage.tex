@@ -27,9 +27,8 @@ Everything a node knows is in one directory:
   traces/data.mdb          message traces (LMDB)
   raft/                    cluster only: vote, members, what is kept for an away node
   snapshots/               a snapshot from the leader, waiting for the next start
-  seg/  log/               almost empty, from an earlier design
   local.db  dash.db        this node's own metrics and dashboard data
-  groups/g1/               the same tree for each extra raft group
+  groups/g1/               on a node of sub-cluster 1, all of this is in here
 \end{shell}
 
 A closed file never changes again. Payloads of 512 bytes or more are compressed with zstd, when it
@@ -81,8 +80,9 @@ disk.
 
 \subsection{How retention works}
 
-Retention is decided once, on the leader, like every write. A scanner walks all the partitions
-(50,000 a second) and proposes what can go. The planner checks each proposal and logs watermarks:
+Retention is decided once, on the leader, like every write. A scanner walks the partitions
+(50,000 a second) and proposes what can go. For every 2,048 partitions it remembers when the next
+message can expire, and skips them until then. The planner checks each proposal and logs watermarks:
 below one the messages are gone, below another their dedup records are gone. A partition that is
 empty, with no dead letter, no lease and no write for the cleanup age, is deleted.
 
@@ -95,7 +95,8 @@ time.
 
 A closed file with no live record is deleted. A closed file that is partly live is rewritten: the
 node copies only the live records into a new file, without stopping the writes, and swaps it in.
-A queue's own file is rewritten at its first dead message, a shared file when half of it is dead.
+That happens when half of the file has been dead for a minute, because most files die whole shortly
+after.
 
 The active file is never touched, and neither is a file that recovery or a node that is behind
 still needs. One pass looks at up to 256 files, for at most 200~ms, and rewrites at most one file;
