@@ -77,6 +77,13 @@ pub struct ClusterConfig {
     /// of this release call it there; turn it off once no node of a release
     /// before the shared port is left ([`super::shared_port`]).
     pub group_ports: bool,
+    /// The sub-cluster this node belongs to (`QUEEN_SUB_CLUSTER`), `None` on a
+    /// node that is not one of sub-clusters: said on the node's base port
+    /// ([`super::shared_port::says_plain`]).
+    pub sub_cluster: Option<usize>,
+    /// The catalog's group on a node of sub-cluster 0: what the node knows of
+    /// the catalog before it exists ([`super::before_catalog`]).
+    pub before_catalog: Option<std::sync::Arc<super::before_catalog::BeforeCatalog>>,
 }
 
 pub const TOKEN_HEADER: &str = "x-queen-raft-token";
@@ -159,6 +166,8 @@ impl ClusterConfig {
             link_placement: Default::default(),
             group: 0,
             group_ports: true,
+            sub_cluster: None,
+            before_catalog: None,
         })
     }
 
@@ -185,6 +194,8 @@ impl ClusterConfig {
             link_placement: self.link_placement.clone(),
             group,
             group_ports: self.group_ports,
+            sub_cluster: self.sub_cluster,
+            before_catalog: self.before_catalog.clone(),
         })
     }
 }

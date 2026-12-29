@@ -31,6 +31,7 @@ use crate::rsm::facade::{
     RenewOut, RenewReq, ReqCtx, Rsm, RsmBuildCtx, RsmError, TxnOut, TxnReq,
 };
 use crate::rsm::link::driver::LinkSetup;
+use crate::rsm::replicator::raft::before_catalog::BeforeCatalog;
 use crate::rsm::replicator::raft::cluster::group_raft_addr;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
 
@@ -47,6 +48,8 @@ mod pushes;
 mod retired;
 mod starts_again;
 mod subscription;
+#[cfg(feature = "server")]
+mod switched;
 mod taken_back;
 mod usage;
 
@@ -123,10 +126,20 @@ fn build_ctx(dir: &Path) -> RsmBuildCtx {
     }
 }
 
-fn open_group(dir: &Path, ports: &[u16], id: u64, g: usize, members: &[u64]) -> Arc<RaftFacade> {
-    let cluster = base_config(ports, id)
-        .for_group_members(g, members)
-        .expect("group config");
+/// Group `g` on node `id`, a node of sub-cluster `sub` (`None`: of a cluster
+/// without sub-clusters).
+fn open_group(
+    dir: &Path,
+    ports: &[u16],
+    (id, sub): (u64, Option<usize>),
+    g: usize,
+    members: &[u64],
+    before: Option<Arc<BeforeCatalog>>,
+) -> Arc<RaftFacade> {
+    let mut base = base_config(ports, id);
+    base.sub_cluster = sub;
+    base.before_catalog = before;
+    let cluster = base.for_group_members(g, members).expect("group config");
     let pins = Arc::new(HashMap::new());
     let place = if g == cat::GROUP {
         cat::place()
@@ -163,10 +176,12 @@ pub(super) struct Node {
 fn open_node(root: &Path, ports: &[u16], id: u64, sub: usize, members: &[u64]) -> Node {
     let dir = root.join(format!("node-{id}"));
     std::fs::create_dir_all(&dir).expect("node dir");
-    let data = open_group(&dir, ports, id, sub, members);
+    let who = (id, Some(sub));
+    let before = (sub == 0).then(Arc::<BeforeCatalog>::default);
+    let data = open_group(&dir, ports, who, sub, members, None);
     let catalog = CATALOG
         .contains(&id)
-        .then(|| open_group(&dir, ports, id, cat::GROUP, CATALOG));
+        .then(|| open_group(&dir, ports, who, cat::GROUP, CATALOG, before.clone()));
     // The router's table: this node's group at its number; the others are
     // learned from the catalog.
     let mut groups: Vec<Arc<dyn Rsm>> = Vec::new();
@@ -214,6 +229,10 @@ fn open_node(root: &Path, ports: &[u16], id: u64, sub: usize, members: &[u64]) -
         dir.clone(),
         Some(TOKEN.into()),
     );
+    let view = match before {
+        Some(before) => view.with_before_catalog(before),
+        None => view,
+    };
     let router = GroupRouter::with_remote(groups, local, 1, HashMap::new()).with_cluster(view);
     Node {
         id,

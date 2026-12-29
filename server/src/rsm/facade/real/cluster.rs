@@ -9,6 +9,7 @@ use crate::rsm::catalog::{
     SubClusterRow, SubState,
 };
 use crate::rsm::facade::{KvFailure, KvReq, ReqCtx, RsmError};
+use crate::rsm::replicator::Replicator;
 use crate::rsm::store::{Reads, Store, TypedReads};
 
 use super::{wall_micros, RaftFacade};
@@ -223,6 +224,27 @@ impl RaftFacade {
         }
     }
 
+    /// Whether the first node of a sub-cluster may be listed: once every member
+    /// of the catalog is. A member serves as if there were no other sub-cluster
+    /// until it has read the catalog, and is listed after that
+    /// ([`crate::rsm::replicator::raft::before_catalog`]). The node asks again.
+    async fn members_listed(
+        &self,
+        all: &[CatalogRow],
+        node: &cat::NodeRow,
+    ) -> Result<(), RsmError> {
+        static SAID: crate::obs::Sampler = crate::obs::Sampler::new(10_000);
+        let mut unlisted = self.repl.membership().await.voters;
+        unlisted.retain(|id| !all.iter().any(|row| row.key == cat::node_key(0, *id)));
+        if unlisted.is_empty() || node.catalog_member {
+            return Ok(());
+        }
+        if let Some(suppressed) = SAID.tick_now() {
+            tracing::info!(target: "rsm", node = %node.name, sub_cluster = node.sub_cluster, waits_for = ?unlisted, suppressed, "cluster: a new sub-cluster is listed once every member of the catalog has reported, and these have not");
+        }
+        Err(RsmError::Retry { leader_hint: None })
+    }
+
     /// A node's report: kept in memory; its node and sub-cluster listed when
     /// new; the catalog's changes above what it holds answered.
     async fn report_in(&self, ctx: &ReqCtx, r: ReportIn) -> Result<ReportOut, RsmError> {
@@ -256,6 +278,9 @@ impl RaftFacade {
             )),
             _ => None,
         };
+        if refused.is_none() && sub.is_none() && r.node.sub_cluster != 0 {
+            self.members_listed(&all, &r.node).await?;
+        }
         let mut wrote = false;
         if refused.is_none() {
             // Its sub-cluster: listed at its first report.

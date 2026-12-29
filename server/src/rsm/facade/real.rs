@@ -8133,6 +8133,7 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
         Err(e) => crate::obs::fatal(e),
     };
     cluster.group_ports = false;
+    cluster.sub_cluster = Some(n);
     let overrides = match super::groups::overrides_from_env(1) {
         Ok(o) => o,
         Err(e) => crate::obs::fatal(e),
@@ -8196,6 +8197,8 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
     // default).
     let me_node = cluster.members.get(&me_id).cloned().unwrap_or_default();
     let is_me = |e: &(u64, String, String)| catalog_entry_is_me(e, me_id, &me_node.raft);
+    // Sub-cluster 0 is all of a cluster that has no catalog yet.
+    let before_catalog = (n == 0).then(Default::default);
     let catalog: Option<Arc<RaftFacade>> = members.iter().any(is_me).then(|| {
         let peers = members
             .iter()
@@ -8212,6 +8215,8 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
             Err(e) => crate::obs::fatal(format!("QUEEN_CATALOG_PEERS: {e}")),
         };
         cc.group_ports = false;
+        cc.sub_cluster = Some(n);
+        cc.before_catalog = before_catalog.clone();
         // Carry the source's link token onto the catalog group so a standby
         // cluster's catalog leader can pull logical rows from `/g/4095/link/v1/catalog`.
         cc.link_token = cluster.link_token.clone();
@@ -8302,6 +8307,10 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
         dir,
         cluster.token.clone(),
     );
+    let view = match before_catalog {
+        Some(before) => view.with_before_catalog(before),
+        None => view,
+    };
     tracing::info!(target: "rsm", sub_cluster = n, catalog_member = catalog.is_some(), "raft: a node of sub-cluster {n}");
     let router = Arc::new(
         super::groups::GroupRouter::with_remote(groups, local, 1, overrides).with_cluster(view),

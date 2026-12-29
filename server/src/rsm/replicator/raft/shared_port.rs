@@ -348,6 +348,31 @@ pub(crate) async fn answers(base: &str, group: usize, token: Option<&str>, wait:
     }
 }
 
+/// Whether the node whose address for group `group` is `addr` says that it is
+/// not a node of sub-clusters (`"subCluster": null`). One that does not answer
+/// does not say so, nor does one of a release before 2026-12-29, which leaves it
+/// out, nor a node of sub-clusters that has not opened all of its groups yet.
+pub(crate) async fn says_plain(addr: &str, group: usize, token: Option<&str>) -> bool {
+    let Some(base) = base_of(addr.trim(), group) else {
+        return false;
+    };
+    let said = super::network::post(
+        &super::network::http_client(),
+        &format!("http://{base}{GROUPS_PATH}"),
+        token,
+        "application/json",
+        axum::body::Body::empty(),
+        ASK_TTL,
+    )
+    .await;
+    said.is_ok_and(|body| is_plain(&body))
+}
+
+fn is_plain(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|v| v.get("subCluster").is_some_and(|n| n.is_null()))
+}
+
 /// Whether a [`GROUPS_PATH`] answer names `group`. `None`: it is not one.
 fn runs(body: &[u8], group: usize) -> Option<bool> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -441,6 +466,9 @@ pub(crate) mod serve {
         /// The node's groups listen on their own ports too
         /// (`QUEEN_RAFT_GROUP_PORTS`): said to callers, who call them there.
         own_ports: bool,
+        /// The node's sub-cluster, if it is a node of sub-clusters: said to
+        /// callers ([`super::says_plain`]).
+        sub_cluster: Option<usize>,
     }
 
     #[derive(Default)]
@@ -478,6 +506,7 @@ pub(crate) mod serve {
         group: usize,
         token: Option<Arc<str>>,
         own_ports: bool,
+        sub_cluster: Option<usize>,
     ) -> std::io::Result<Hold> {
         let mut ports = PORTS.lock().unwrap_or_else(|p| p.into_inner());
         // Port 0 is a port of its own each time it is bound: never shared.
@@ -494,6 +523,7 @@ pub(crate) mod serve {
                     }),
                     token,
                     own_ports,
+                    sub_cluster,
                 });
                 if shared {
                     ports.insert(base.to_string(), port.clone());
@@ -702,7 +732,12 @@ pub(crate) mod serve {
             return (
                 StatusCode::OK,
                 [(axum::http::header::CONTENT_TYPE, "application/json")],
-                serde_json::json!({ "groups": groups, "ownPorts": port.own_ports }).to_string(),
+                serde_json::json!({
+                    "groups": groups,
+                    "ownPorts": port.own_ports,
+                    "subCluster": port.sub_cluster,
+                })
+                .to_string(),
             )
                 .into_response();
         }
@@ -781,6 +816,18 @@ mod tests {
         for bad in ["/g/0/raft/v1/append", "/g/01/raft", "/g/x/raft", "/g//raft"] {
             assert_eq!(split_path(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_node_is_without_sub_clusters_only_when_it_says_so() {
+        let plain = |body: &str| is_plain(body.as_bytes());
+        assert!(plain(
+            r#"{"groups":[0],"ownPorts":false,"subCluster":null}"#
+        ));
+        assert!(!plain(r#"{"groups":[0],"ownPorts":false,"subCluster":0}"#));
+        // A release before 2026-12-29: nobody knows.
+        assert!(!plain(r#"{"groups":[0],"ownPorts":false}"#));
+        assert!(!plain(""));
     }
 
     #[test]
@@ -898,10 +945,10 @@ mod serve_tests {
         let token: Option<Arc<str>> = Some(Arc::from("t"));
         let t = Some("t");
         let (g0, g2, client) = (runtime("group-0"), runtime("group-2"), runtime("client"));
-        let mut h0 = hold(&base, 0, token.clone(), false).unwrap();
-        let mut h2 = hold(&base, 2, token.clone(), false).unwrap();
+        let mut h0 = hold(&base, 0, token.clone(), false, None).unwrap();
+        let mut h2 = hold(&base, 2, token.clone(), false, None).unwrap();
         assert!(
-            hold(&base, 2, token.clone(), false).is_err(),
+            hold(&base, 2, token.clone(), false, None).is_err(),
             "one hold a group"
         );
         g0.block_on(async { h0.serve(routes(0)).unwrap() });
@@ -920,7 +967,7 @@ mod serve_tests {
             assert_eq!(status, 200);
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&said).unwrap(),
-                serde_json::json!({"groups": [0, 2], "ownPorts": false})
+                serde_json::json!({"groups": [0, 2], "ownPorts": false, "subCluster": null})
             );
             assert_eq!(post(&at(GROUPS_PATH), None).await.unwrap().0, 401);
             // A group the node does not run; a group 0 behind a prefix; a
@@ -958,7 +1005,7 @@ mod serve_tests {
         let base = format!("127.0.0.1:{port}");
         let own = format!("127.0.0.1:{}", port + 1);
         let (g1, client) = (runtime("group-1"), runtime("client"));
-        let mut h = hold(&base, 1, None, true).unwrap();
+        let mut h = hold(&base, 1, None, true, Some(1)).unwrap();
         g1.block_on(async { h.serve(routes(1)).unwrap() });
         client.block_on(async {
             assert_eq!(prefix(&own, 1, None).await, format!("http://{own}"));
@@ -966,7 +1013,7 @@ mod serve_tests {
         drop(h);
         let end = Instant::now() + Duration::from_secs(5);
         let mut h = loop {
-            match hold(&base, 1, None, false) {
+            match hold(&base, 1, None, false, None) {
                 Ok(h) => break h,
                 Err(e) => {
                     assert!(Instant::now() < end, "the port stays taken: {e}");
@@ -1002,7 +1049,7 @@ mod serve_tests {
         let port = free_base();
         let base = format!("127.0.0.1:{port}");
         let (g0, g1, client) = (runtime("group-0"), runtime("group-1"), runtime("client"));
-        let mut h1 = hold(&base, 1, None, true).unwrap();
+        let mut h1 = hold(&base, 1, None, true, Some(1)).unwrap();
         g1.block_on(async { h1.serve(routes(1)).unwrap() });
         client.block_on(async {
             let at = |path: &str| format!("http://{base}{path}");
@@ -1015,14 +1062,14 @@ mod serve_tests {
             let said = post(&at(GROUPS_PATH), None).await.unwrap().1;
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&said).unwrap(),
-                serde_json::json!({"groups": [1], "ownPorts": true})
+                serde_json::json!({"groups": [1], "ownPorts": true, "subCluster": 1})
             );
             // A node that keeps its own ports is called on them.
             let own = format!("127.0.0.1:{}", port + 1);
             assert_eq!(prefix(&own, 1, None).await, format!("http://{own}"));
         });
         // A group 0 that starts later is handed its requests too.
-        let mut h0 = hold(&base, 0, None, true).unwrap();
+        let mut h0 = hold(&base, 0, None, true, None).unwrap();
         g0.block_on(async { h0.serve(routes(0)).unwrap() });
         client.block_on(async {
             assert_eq!(
@@ -1038,7 +1085,7 @@ mod serve_tests {
         // in this process.
         let end = Instant::now() + Duration::from_secs(5);
         let mut again = loop {
-            match hold(&base, 0, None, true) {
+            match hold(&base, 0, None, true, None) {
                 Ok(h) => break h,
                 Err(e) => {
                     assert!(Instant::now() < end, "the port stays taken: {e}");
@@ -1066,7 +1113,7 @@ mod serve_tests {
         let port = free_base();
         let base = format!("127.0.0.1:{port}");
         let (g1, g2, client) = (runtime("group-1"), runtime("group-2"), runtime("client"));
-        let mut h1 = hold(&base, 1, None, false).unwrap();
+        let mut h1 = hold(&base, 1, None, false, None).unwrap();
         g1.block_on(async { h1.serve(routes(1)).unwrap() });
         assert!(
             !super::serve::on_a_runtime_of_its_own(&base),
@@ -1087,11 +1134,11 @@ mod serve_tests {
             let said = post(&at(GROUPS_PATH), None).await.unwrap().1;
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&said).unwrap(),
-                serde_json::json!({"groups": [1], "ownPorts": false})
+                serde_json::json!({"groups": [1], "ownPorts": false, "subCluster": null})
             );
         });
         // Another group of the node is handed its requests, on its runtime.
-        let mut h2 = hold(&base, 2, None, false).unwrap();
+        let mut h2 = hold(&base, 2, None, false, None).unwrap();
         g2.block_on(async { h2.serve(routes(2)).unwrap() });
         client.block_on(async {
             assert_eq!(
@@ -1106,7 +1153,7 @@ mod serve_tests {
         drop(h1);
         let end = Instant::now() + Duration::from_secs(5);
         loop {
-            match hold(&base, 1, None, false) {
+            match hold(&base, 1, None, false, None) {
                 Ok(_) => break,
                 Err(e) => {
                     assert!(Instant::now() < end, "the port stays taken: {e}");

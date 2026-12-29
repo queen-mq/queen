@@ -361,7 +361,7 @@ async fn every_node_serves_every_group(own_ports: bool) {
         let said = served_on(ports[i]).await;
         assert_eq!(
             said,
-            json!({"groups": groups, "ownPorts": own_ports}),
+            json!({"groups": groups, "ownPorts": own_ports, "subCluster": null}),
             "node {}",
             i + 1
         );

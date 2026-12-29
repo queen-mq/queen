@@ -88,7 +88,7 @@ impl GroupRouter {
         ctx: &ReqCtx,
         req: &ApiReq,
     ) -> Option<Result<ApiOut, RsmError>> {
-        if self.cluster.is_none() && self.group_count() == 1 {
+        if self.cataloged().is_none() && self.group_count() == 1 {
             return None;
         }
         if limits::is_change(&req.method, &req.path) {

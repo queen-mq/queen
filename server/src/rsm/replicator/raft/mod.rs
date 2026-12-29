@@ -65,6 +65,7 @@
 //! away for longer than `QUEEN_RAFT_PURGE_HOLD_S` gets a snapshot instead.
 
 mod admin;
+pub mod before_catalog;
 pub use admin::QuiesceHook;
 pub mod cluster;
 pub(crate) mod forward;
@@ -1625,6 +1626,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                         c.group,
                         c.token.as_deref().map(Arc::from),
                         c.group_ports,
+                        c.sub_cluster,
                     )
                 })?;
                 let own = if c.group != 0 && c.group_ports {
@@ -2106,11 +2108,14 @@ impl<S: Store + 'static> RaftReplicator<S> {
                                 node = node_id,
                                 silent = ?silent,
                                 "raft: the catalog's peers did not answer: this node joins the \
-                                 catalog without founding it, and waits for the one that holds it \
-                                 or founds it (sub-cluster 0's nodes start the catalog one at a \
-                                 time when a cluster becomes one of sub-clusters: the last to \
-                                 start it finds every peer answering, and founds it for all)",
+                                 catalog without founding it, and goes on asking them (sub-cluster \
+                                 0's nodes start the catalog one at a time when a cluster becomes \
+                                 one of sub-clusters: the last to start it founds it for all, once \
+                                 every peer answers that it holds none)",
                             );
+                            if let Some(c) = probe.clone() {
+                                tokio::spawn(ask_on(c, raft.clone(), members.clone()));
+                            }
                         }
                         if join_flag || !matches!(found, Found::Nobody) {
                             *joining_out = true;
@@ -2120,15 +2125,19 @@ impl<S: Store + 'static> RaftReplicator<S> {
                             if let Some(c) = probe.clone() {
                                 tokio::spawn(tell_peers_this_node_is_empty(c));
                             }
-                            tracing::warn!(
-                                target: "rsm",
-                                node = node_id,
-                                explicit = join_flag,
-                                peer_with_state = ?found,
-                                "raft: this fresh node joins an existing cluster: it does not \
-                                 initialize one, and serves 503 until the leader adds it \
-                                 (POST /api/v1/system/raft/membership/learners)",
-                            );
+                            if let Found::NoneYet(plain) = &found {
+                                say_none_yet(node_id, plain);
+                            } else {
+                                tracing::warn!(
+                                    target: "rsm",
+                                    node = node_id,
+                                    explicit = join_flag,
+                                    peer_with_state = ?found,
+                                    "raft: this fresh node joins an existing cluster: it does \
+                                     not initialize one, and serves 503 until the leader adds it \
+                                     (POST /api/v1/system/raft/membership/learners)",
+                                );
+                            }
                         } else {
                             // Every node of a new cluster initializes with the
                             // same members; one that already heard from a peer
@@ -3297,7 +3306,7 @@ async fn tell_peers_this_node_is_empty(c: ClusterConfig) {
 async fn peer_with_state(c: &ClusterConfig) -> Option<NodeId> {
     match founding_peer(c, None).await {
         Found::Peer(id) => Some(id),
-        Found::Nobody | Found::Unanswered(_) => None,
+        Found::Nobody | Found::Unanswered(_) | Found::NoneYet(_) => None,
     }
 }
 
@@ -3312,6 +3321,9 @@ pub(crate) enum Found {
     /// These peers still did not answer once `join_after` passed: the node
     /// joins without founding. Only the catalog's group does this.
     Unanswered(Vec<NodeId>),
+    /// No catalog exists, and these peers are no nodes of sub-clusters yet: the
+    /// node joins without founding, and serves meanwhile ([`before_catalog`]).
+    NoneYet(Vec<NodeId>),
 }
 
 /// `QUEEN_CATALOG_FOUND_WAIT_S` (default 30): how long a fresh member of the
@@ -3339,42 +3351,61 @@ pub(crate) fn after_silence(
     }
 }
 
+/// Asks every peer once, up to the first that holds cluster state.
+async fn peer_answers(
+    c: &ClusterConfig,
+    client: &network::HttpClient,
+) -> Vec<(NodeId, PeerAnswer)> {
+    let mut answers = Vec::new();
+    for (id, node) in &c.members {
+        if *id == c.node_id || node.raft.is_empty() {
+            continue;
+        }
+        let url = shared_port::url(&node.raft, c.group, "/raft/v1/state", c.token.as_deref()).await;
+        let answer = match network::post(
+            client,
+            &url,
+            c.token.as_deref(),
+            "application/json",
+            axum::body::Body::empty(),
+            Duration::from_millis(400),
+        )
+        .await
+        {
+            Ok(b) => match serde_json::from_slice::<NodeState>(&b) {
+                Ok(st) if st.initialized => PeerAnswer::HoldsState,
+                Ok(_) => PeerAnswer::Empty,
+                Err(_) => PeerAnswer::Silent,
+            },
+            Err(_) => PeerAnswer::Silent,
+        };
+        answers.push((*id, answer));
+        if answer == PeerAnswer::HoldsState {
+            break;
+        }
+    }
+    answers
+}
+
 /// [`peer_with_state`] with the catalog's bounded wait: see [`Found`].
 async fn founding_peer(c: &ClusterConfig, join_after: Option<Duration>) -> Found {
     let client = network::http_client();
     let started = Instant::now();
     let mut said = started;
     loop {
-        let mut answers = Vec::new();
-        for (id, node) in &c.members {
-            if *id == c.node_id || node.raft.is_empty() {
-                continue;
-            }
-            let url =
-                shared_port::url(&node.raft, c.group, "/raft/v1/state", c.token.as_deref()).await;
-            let answer = match network::post(
-                &client,
-                &url,
-                c.token.as_deref(),
-                "application/json",
-                axum::body::Body::empty(),
-                Duration::from_millis(400),
-            )
-            .await
-            {
-                Ok(b) => match serde_json::from_slice::<NodeState>(&b) {
-                    Ok(st) if st.initialized => return Found::Peer(*id),
-                    Ok(_) => PeerAnswer::Empty,
-                    Err(_) => PeerAnswer::Silent,
-                },
-                Err(_) => PeerAnswer::Silent,
-            };
-            answers.push((*id, answer));
-        }
+        let answers = peer_answers(c, &client).await;
         match bootstrap_verdict(&answers) {
             Bootstrap::Join(id) => return Found::Peer(id),
             Bootstrap::Initialize => return Found::Nobody,
             Bootstrap::Wait(silent) => {
+                if let Some(before) = &c.before_catalog {
+                    let plain = plain_peers(c, &silent).await;
+                    if !plain.is_empty() {
+                        before.waits();
+                        before.learned();
+                        return Found::NoneYet(plain);
+                    }
+                }
                 if let Some(found) = after_silence(silent.clone(), started.elapsed(), join_after) {
                     return found;
                 }
@@ -3394,6 +3425,91 @@ async fn founding_peer(c: &ClusterConfig, join_after: Option<Duration>) -> Found
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+}
+
+/// Nobody told this member of the catalog's group whether there is a catalog,
+/// and it joined without founding one ([`Found::Unanswered`]). It asks on, until
+/// the catalog itself has answered, or one of these has:
+///
+/// - A peer that is no node of sub-clusters yet: there is no catalog, and the
+///   last of them to restart founds it.
+/// - Every peer, that it holds none: this node was the last to restart, and
+///   founds it now, by the rule it had at its start ([`bootstrap_verdict`]).
+///   Until 2026-12-29 it did not: the others left it to this one, so nobody
+///   founded the catalog before one more restart, and this node refused every
+///   write until then (Jepsen `sw5-log-part`).
+async fn ask_on<S: Store + 'static>(
+    mut c: ClusterConfig,
+    raft: RaftHandle<S>,
+    members: BTreeMap<NodeId, Node>,
+) {
+    let Some(before) = c.before_catalog.take() else {
+        return;
+    };
+    before.waits();
+    let before = Arc::downgrade(&before);
+    let client = network::http_client();
+    while before.upgrade().is_some_and(|b| b.is_waiting()) {
+        match bootstrap_verdict(&peer_answers(&c, &client).await) {
+            Bootstrap::Join(_) => {}
+            Bootstrap::Initialize => match raft.initialize(members.clone()).await {
+                Ok(()) => {
+                    tracing::info!(
+                        target: "rsm",
+                        node = c.node_id,
+                        "raft: every node of sub-cluster 0 answers and holds no catalog: this \
+                         node, the last to restart into it, founds it",
+                    );
+                    // It lists sub-cluster 0 there, which the others wait to
+                    // read: it does not wait for that itself.
+                    if let Some(b) = before.upgrade() {
+                        b.ended();
+                    }
+                    return;
+                }
+                // It heard of the catalog meanwhile.
+                Err(RaftError::APIError(InitializeError::NotAllowed(_))) => return,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "rsm",
+                        node = c.node_id,
+                        error = %e,
+                        "raft: the catalog is not founded: this node tries again",
+                    );
+                }
+            },
+            Bootstrap::Wait(silent) => {
+                let plain = plain_peers(&c, &silent).await;
+                if !plain.is_empty() && before.upgrade().is_some_and(|b| b.learned()) {
+                    say_none_yet(c.node_id, &plain);
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn say_none_yet(node: NodeId, plain: &[NodeId]) {
+    tracing::info!(
+        target: "rsm",
+        node,
+        not_restarted = ?plain,
+        "raft: the cluster has no catalog yet, and these nodes have not restarted into it: this \
+         node serves as before, and joins the catalog that the last of them founds",
+    );
+}
+
+/// Which of `peers` say that they are not nodes of sub-clusters.
+async fn plain_peers(c: &ClusterConfig, peers: &[NodeId]) -> Vec<NodeId> {
+    let asked = c.members.iter().filter(|(id, _)| peers.contains(id));
+    let asked = asked.map(|(id, node)| async move {
+        let token = c.token.as_deref();
+        let plain = shared_port::says_plain(&node.raft, c.group, token).await;
+        plain.then_some(*id)
+    });
+    let said = futures_util::future::join_all(asked).await;
+    said.into_iter().flatten().collect()
 }
 
 /// [`peer_with_state`] from a boot path, before any replicator exists: the

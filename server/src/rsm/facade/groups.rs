@@ -477,10 +477,20 @@ impl GroupRouter {
 
     /// Whether this node knows every group there is. One of sub-clusters does
     /// once the catalog has answered it ([`cluster::ClusterView::heard`]): a
-    /// sub-cluster can have joined while it was down. To be read before the
-    /// table, which has them all by then.
+    /// sub-cluster can have joined while it was down. Or while there is no
+    /// catalog, so that none can have joined ([`cluster::ClusterView::none_yet`]).
+    /// To be read before the table, which has them all by then.
     fn knows_all(&self) -> bool {
-        self.cluster.as_ref().is_none_or(|view| view.heard())
+        self.cluster
+            .as_ref()
+            .is_none_or(|view| view.heard() || view.none_yet())
+    }
+
+    /// The view of the cluster, for what a node answers from the catalog where a
+    /// node without sub-clusters answers by itself. `None` as well while there
+    /// is no catalog yet.
+    fn cataloged(&self) -> Option<&Arc<cluster::ClusterView>> {
+        self.cluster.as_ref().filter(|view| !view.none_yet())
     }
 
     fn pick(&self, tenant: &str) -> Arc<dyn Rsm> {
@@ -922,7 +932,7 @@ impl Rsm for GroupRouter {
         }
         // Its health score is every sub-cluster's (`cluster_health`); a
         // group's own part of it (`inputs=1`) goes on as any call.
-        if self.cluster.is_some()
+        if self.cataloged().is_some()
             && req.method == "GET"
             && req.path == "/api/v1/status/health"
             && !crate::health_score::asks_part(req.query.as_deref())
@@ -930,7 +940,7 @@ impl Rsm for GroupRouter {
             return self.cluster_health(ctx, req.query.as_deref()).await;
         }
         // So are its nodes' samples (the Cluster page's charts).
-        if self.cluster.is_some()
+        if self.cataloged().is_some()
             && req.method == "GET"
             && req.path == "/api/v1/analytics/system-metrics"
         {
@@ -1366,7 +1376,7 @@ impl Rsm for GroupRouter {
     }
 
     fn kafka_topology(&self, tenant: &str) -> Option<super::KafkaTopology> {
-        let view = self.cluster.as_ref()?;
+        let view = self.cataloged()?;
         let copy = view.copy();
         let mut leaders = view.leaders();
         let me = view.me.sub_cluster;
@@ -1425,7 +1435,7 @@ impl Rsm for GroupRouter {
     }
 
     fn kafka_coordinator_http_addrs(&self) -> Vec<String> {
-        let Some(view) = self.cluster.as_ref() else {
+        let Some(view) = self.cataloged() else {
             return Vec::new();
         };
         let copy = view.copy();

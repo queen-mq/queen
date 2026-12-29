@@ -20,6 +20,8 @@ use crate::rsm::catalog::{
 };
 use crate::rsm::facade::{Deadline, ReqCtx, Rsm, RsmError};
 
+use crate::rsm::replicator::raft::before_catalog::BeforeCatalog;
+
 use super::asking::Asking;
 use super::remote::RemoteGroup;
 use super::GroupRouter;
@@ -73,6 +75,8 @@ pub struct ClusterView {
     reports_failed: std::sync::atomic::AtomicU64,
     /// See [`ClusterView::heard`].
     heard: std::sync::atomic::AtomicBool,
+    /// See [`ClusterView::none_yet`].
+    before_catalog: Option<Arc<BeforeCatalog>>,
     /// Whether the next report asks for the whole catalog, and not only for what
     /// is above this node's copy of it ([`GroupRouter::report_once`]).
     whole: std::sync::atomic::AtomicBool,
@@ -142,6 +146,7 @@ impl ClusterView {
             reports_ok: Default::default(),
             reports_failed: Default::default(),
             heard: Default::default(),
+            before_catalog: None,
             whole: std::sync::atomic::AtomicBool::new(true),
             test_die_after: Mutex::new(None),
             test_driver_died: tokio::sync::Notify::new(),
@@ -154,6 +159,23 @@ impl ClusterView {
             take_back_page_bytes: Default::default(),
             take_back_dies_after: Default::default(),
         }
+    }
+
+    /// What this node's catalog group learns before a catalog exists. A node
+    /// that has a copy of the catalog knows that one did, and leaves it.
+    pub fn with_before_catalog(mut self, before: Arc<BeforeCatalog>) -> ClusterView {
+        if self.copy().subs.is_empty() {
+            self.before_catalog = Some(before);
+        }
+        self
+    }
+
+    /// Whether this node knows that no catalog exists yet: the cluster is being
+    /// made one of sub-clusters, and not every node has restarted for it. Its
+    /// own sub-cluster is all there is then, and it serves as a node of a
+    /// cluster without sub-clusters ([`BeforeCatalog`]).
+    pub(crate) fn none_yet(&self) -> bool {
+        self.before_catalog.as_ref().is_some_and(|b| b.none_yet())
     }
 
     /// The catalog as this node holds it.
@@ -171,13 +193,15 @@ impl ClusterView {
     /// `tenant`'s home as this node's catalog copy records it (its `homes`
     /// row, else `default_home` at version 0). `None` while the node has no copy
     /// of the catalog: on its first start, or when the copy on its disk is lost,
-    /// until the catalog has answered it. The router asks it for nearly every
+    /// until the catalog has answered it; but its own sub-cluster while there is
+    /// no catalog ([`ClusterView::none_yet`]). The router asks it for nearly every
     /// request: it reads the copy's home index, a snapshot swapped whole by each
     /// write that changes it, with no lock and no clone.
     pub fn home_of(&self, tenant: &str) -> Option<(usize, u64)> {
         let ix = self.copy.homes.load();
         let home = ix.homes.get(tenant).copied();
         home.or(ix.default_home.map(|n| (n, 0)))
+            .or_else(|| self.none_yet().then_some((self.me.sub_cluster, 0)))
     }
 
     /// Whether sub-cluster `n` is retired, or `None` when this node's copy of
@@ -192,8 +216,23 @@ impl ClusterView {
     /// router's table is made from that: whoever reads `true` here reads that
     /// table after it. Until then a sub-cluster that joined while the node was
     /// down is not known here.
-    pub(super) fn heard(&self) -> bool {
+    pub(crate) fn heard(&self) -> bool {
         self.heard.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The catalog has answered, and what it said is in the copy.
+    fn has_heard(&self) {
+        self.heard.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(before) = &self.before_catalog {
+            before.ended();
+        }
+    }
+
+    /// See [`BeforeCatalog::reads_first`].
+    fn reads_first(&self) -> bool {
+        self.before_catalog
+            .as_ref()
+            .is_some_and(|b| b.reads_first())
     }
 
     /// Each sub-cluster's latest leader node id as learned from catalog
@@ -667,6 +706,36 @@ impl GroupRouter {
         Some(cat::NodeLive::from_block(&block))
     }
 
+    /// See [`ClusterView::none_yet`].
+    fn none_yet(&self) -> bool {
+        self.cluster.as_ref().is_some_and(|view| view.none_yet())
+    }
+
+    /// Read the catalog that a node which started without one waits for, and go
+    /// on with it. Whether there is one: it is no catalog before it lists this
+    /// node's sub-cluster, which the founder's first report does.
+    async fn first_read(&self) -> bool {
+        let Some(view) = self.cluster.clone() else {
+            return false;
+        };
+        let read = ClusterReq::Rows { since: 0 };
+        let asked = (0..view.members.len()).map(|i| view.ask(i, ctx(), read.clone()));
+        let mut answers: FuturesUnordered<_> = asked.collect();
+        while let Some(a) = answers.next().await {
+            let Ok(ClusterOut::Rows(out)) = a else {
+                continue;
+            };
+            let own = cat::sub_key(view.me.sub_cluster);
+            if out.rows.iter().any(|row| row.key == own) {
+                view.take_in(&out.rows, true);
+                self.refresh_table();
+                view.has_heard();
+                return true;
+            }
+        }
+        false
+    }
+
     /// Report to every catalog member at once and take the catalog's changes
     /// in. How many members answered.
     ///
@@ -682,10 +751,17 @@ impl GroupRouter {
     /// to its version. When few rows were lost, the catalog can be past that
     /// version before this node asks again, and then no answer shows it. But
     /// every member is down for a restore: a round had no answer before.
+    ///
+    /// None is made before this node has read the catalog, when it started
+    /// without one: the catalog lists a node at its first report, and another
+    /// sub-cluster once its members are listed ([`BeforeCatalog`]).
     pub async fn report_once(&self) -> usize {
         let Some(view) = self.cluster.clone() else {
             return 0;
         };
+        if view.reads_first() && !self.first_read().await {
+            return 0;
+        }
         let live = self.local_live().await;
         let report = self.build_report(&view, live);
         let whole = view.whole.load(std::sync::atomic::Ordering::Relaxed);
@@ -734,7 +810,7 @@ impl GroupRouter {
                         changed = true;
                         self.refresh_table();
                     }
-                    view.heard.store(true, std::sync::atomic::Ordering::Release);
+                    view.has_heard();
                 }
                 Ok(other) => {
                     tracing::warn!(target: "rsm", answer = ?other, "cluster: a catalog member answered a report with something else")
@@ -817,7 +893,9 @@ impl GroupRouter {
                 r.report_once().await;
                 // Some calls are not answered here before the catalog has
                 // answered: it is asked again at once.
-                let waits = !r.knows_all() || r.group(r.local_sub_cluster()).waits_for_take_backs();
+                let waits = !r.knows_all()
+                    || r.none_yet()
+                    || r.group(r.local_sub_cluster()).waits_for_take_backs();
                 drop(r);
                 let pause = if waits {
                     Duration::from_secs(1)
