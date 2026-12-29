@@ -508,13 +508,14 @@ func membershipOf(obs *observation, bc *broker.Client, a Action) (*broker.Client
 }
 
 // madeOfSubClusters says whether the cluster is one of sub-clusters: its own
-// pods are sub-cluster 0's and hold the catalog. Once its catalog has had
+// pods are sub-cluster 0's and hold the catalog. It is one when the spec says
+// so, with or without another sub-cluster listed. Once its catalog has had
 // voters it stays one with no other sub-cluster listed: sub-cluster 0 keeps
 // the catalog, its record of the retired numbers among it, and its pods are
 // not restarted into a cluster of one group (whose requests their broker
 // would no longer answer the same way).
 func madeOfSubClusters(qc *queenv1.QueenCluster) bool {
-	return len(qc.Spec.SubClusters) > 0 || len(qc.Status.CatalogVoters) > 0
+	return qc.Spec.SubCluster0 || len(qc.Spec.SubClusters) > 0 || len(qc.Status.CatalogVoters) > 0
 }
 
 // A refusal with a code is the leader's answer to the state the cluster is

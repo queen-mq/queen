@@ -180,6 +180,55 @@ func TestEachSubClusterIsRunThroughItsOwnGroup(t *testing.T) {
 	}
 }
 
+// A cluster can be sub-cluster 0 alone: with subCluster0 and no other listed,
+// its pods are told they are sub-cluster 0 and hold the catalog, the operator
+// reads group 0 and the catalog, and no other StatefulSet is made. The first
+// sub-cluster listed later restarts none of these pods.
+func TestAClusterCanBeSubCluster0Alone(t *testing.T) {
+	gb := &groupBroker{}
+	qc := subClusterQC()
+	plain := podTemplate(qc, 3)
+	qc.Spec.SubCluster0 = true
+	alone := podTemplate(qc, 3)
+	if v, _ := envValue(&alone.Spec.Containers[0], "QUEEN_SUB_CLUSTER"); v != "0" {
+		t.Fatalf("QUEEN_SUB_CLUSTER=%q", v)
+	}
+	if v, _ := envValue(&alone.Spec.Containers[0], "QUEEN_CATALOG_PEERS"); v == "" {
+		t.Fatalf("its pods hold the catalog: no QUEEN_CATALOG_PEERS")
+	}
+	if alone.Annotations[hashAnnotation] == plain.Annotations[hashAnnotation] {
+		t.Fatalf("the pods of a plain cluster restart into it: same hash")
+	}
+	var tr broker.Transport = gb
+	c, r := subReconciler(t, &tr, append([]client.Object{qc}, runningPods("queen", 3, alone)...)...)
+	for i := 0; i < 4; i++ {
+		reconcileOnce(t, r)
+	}
+	got := getQC(t, c)
+	if len(got.Status.Voters) != 3 || got.Status.Phase != PhaseReady || !got.Status.Commits {
+		t.Fatalf("its own pods, read as group 0: %+v (asked: %v)", got.Status, gb.seen)
+	}
+	if got.Status.CatalogLeader != 1 || len(got.Status.CatalogVoters) != 3 {
+		t.Fatalf("the catalog's membership: %+v", got.Status)
+	}
+	var all appsv1.StatefulSetList
+	if err := c.List(context.Background(), &all, client.InNamespace(subNS)); err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Items) != 1 || len(got.Status.SubClusters) != 0 {
+		t.Fatalf("no other sub-cluster: %d StatefulSets, %+v", len(all.Items), got.Status.SubClusters)
+	}
+	got.Spec.SubClusters = []queenv1.SubClusterSpec{{Number: 1, Replicas: 3}}
+	if h := podTemplate(got, 3).Annotations[hashAnnotation]; h != alone.Annotations[hashAnnotation] {
+		t.Fatalf("listing sub-cluster 1 would restart sub-cluster 0's pods: %s, was %s", h, alone.Annotations[hashAnnotation])
+	}
+	// Switched off with the catalog there: still sub-cluster 0, no restart.
+	got.Spec.SubClusters, got.Spec.SubCluster0 = nil, false
+	if h := podTemplate(got, 3).Annotations[hashAnnotation]; h != alone.Annotations[hashAnnotation] {
+		t.Fatalf("switched off, its pods would restart as a plain cluster")
+	}
+}
+
 // Every sub-cluster has its own disruption budget: one pod of it at a time.
 func TestEachSubClusterHasItsOwnDisruptionBudget(t *testing.T) {
 	c, _, _ := twoSubClusters(t, &groupBroker{})

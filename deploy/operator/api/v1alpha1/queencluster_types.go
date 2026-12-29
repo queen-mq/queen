@@ -12,7 +12,7 @@ import (
 // The size of sub-cluster 0 in a cluster made of sub-clusters: a transaction
 // across namespaces is never decided in a sub-cluster of one node while a
 // bigger one takes part, so a size of 1 is fixed there.
-// +kubebuilder:validation:XValidation:rule="!has(self.subClusters) || size(self.subClusters) == 0 || !has(oldSelf.replicas) || !has(self.replicas) || self.replicas == oldSelf.replicas || (self.replicas != 1 && oldSelf.replicas != 1)",message="in a cluster made of sub-clusters, replicas changes between 3 and 5 only: a sub-cluster of one node decides no transaction while a bigger one takes part"
+// +kubebuilder:validation:XValidation:rule="((!has(self.subClusters) || size(self.subClusters) == 0) && (!has(self.subCluster0) || !self.subCluster0)) || !has(oldSelf.replicas) || !has(self.replicas) || self.replicas == oldSelf.replicas || (self.replicas != 1 && oldSelf.replicas != 1)",message="in a cluster made of sub-clusters, replicas changes between 3 and 5 only: a sub-cluster of one node decides no transaction while a bigger one takes part"
 
 // QueenClusterSpec is the cluster an operator wants: the release it runs, how
 // many voters it has and what each pod gets.
@@ -111,10 +111,18 @@ type QueenClusterSpec struct {
 	// +kubebuilder:default=90
 	TerminationGracePeriodSeconds int64 `json:"terminationGracePeriodSeconds,omitempty"`
 
+	// Run this cluster as sub-cluster 0 of a cluster made of sub-clusters,
+	// also while subClusters lists no other: its pods hold the catalog, and
+	// the first sub-cluster listed later restarts none of them. Turning it on
+	// restarts the pods, one at a time. Once the catalog exists the cluster
+	// stays one of sub-clusters: turning it off then changes nothing.
+	SubCluster0 bool `json:"subCluster0,omitempty"`
+
 	// More sub-clusters beside this one (a cluster made of sub-clusters,
 	// PLAN_GROUPS_AND_MOVES.md): each its own StatefulSet,
 	// <name>-sc<number>, with its own disruption budget, numbered for life.
-	// Empty: one cluster, as before. With any, this StatefulSet is
+	// Empty: one cluster, as before (sub-cluster 0 alone with subCluster0).
+	// With any, this StatefulSet is
 	// sub-cluster 0, its pods hold the catalog, every tenant's home is here,
 	// and the client Service selects the pods of every sub-cluster. A
 	// sub-cluster leaves the list only once the catalog says it is retired
