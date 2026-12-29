@@ -89,7 +89,7 @@
       q = { up: { 1: true, 2: true, 3: true }, leader: 1 };
       kDraw(); qDraw();
       say(kEl, "Three brokers, three partitions, replication factor 3. Each partition has its leader on a different node.");
-      say(qEl, "Three nodes, one raft group. The leader orders the writes; every node applies them to its own copy.");
+      say(qEl, "Three nodes, one log. The leader orders the writes; every node applies them to its own copy.");
       $('[data-act="fail"]', slide).disabled = false;
       $('[data-act="write"]', slide).disabled = false;
     };
@@ -118,7 +118,7 @@
       });
       t.after(2800, () => {
         qDraw({ nodes: [3], log: [QL, ...others] });
-        say(qEl, "3. A majority has written it and fsynced it: committed. node-3 answers its client from its own copy.");
+        say(qEl, "3. A majority has written it and fsynced it: committed. node-3 answers its client.");
         $('[data-act="write"]', slide).disabled = false;
       });
     });

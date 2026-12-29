@@ -2,12 +2,13 @@
     <!-- 0.1 Title -->
     <section class="slide cover title" data-chapter="Coming from another broker" data-title="Coming from another message broker?">
       <div>
-        <p class="eyebrow">QueenMQ 2.8</p>
+        <p class="eyebrow">QueenMQ 3.0</p>
         <h1>Coming from another<br>message broker?</h1>
         <p class="lead"><strong>QueenMQ, a kernel for distributed systems.</strong> Most examples start from Kafka; RabbitMQ and SQS join where they differ.</p>
         <ul class="proofs">
-          <li><a href="/benchmarks/jepsen/">568 Jepsen tests passed</a></li>
+          <li><a href="/benchmarks/jepsen/">1,006 Jepsen tests passed</a></li>
           <li><a href="/benchmarks/queen-vs-kafka/">3M msg/s on three nodes</a></li>
+          <li><a href="/benchmarks/sub-clusters/">48.9M on sixty</a></li>
           <li><a href="https://github.com/queen-mq/queen">Rust, one binary, Apache-2.0</a></li>
         </ul>
       </div>
@@ -56,14 +57,14 @@
         <div class="demo-head"><span class="mono">QueenMQ · one binary, one raft log</span><span class="speed">every node holds a full copy</span></div>
         <div class="nodes"></div>
         <ul class="arch-notes">
-          <li>One leader orders all the tenant's writes. Followers prepare their clients' requests and answer from their copy.</li>
+          <li>One leader orders every write. Followers prepare their clients' requests and answer them.</li>
           <li>One log: messages, acks, KV, timers. Positions and leases: in the leader's memory, checkpointed.</li>
           <li>A transaction is one log entry: no coordinator, no markers.</li>
         </ul>
         <p class="arch-step"></p>
       </div>
       <div class="arch-foot">
-        <p class="arch-trade">Kafka spreads partition leaders over the nodes, so writes use all three. QueenMQ has one leader per tenant: more tenants (raft groups) spread the leaders.</p>
+        <p class="arch-trade">Kafka spreads partition leaders over the nodes, so writes use all three. QueenMQ has one leader for its log. To grow, add a sub-cluster: three more nodes with a leader of their own.</p>
         <div class="btns">
           <button class="btn primary" data-act="write">Send a write</button>
           <button class="btn" data-act="fail">node-1 crashes</button>

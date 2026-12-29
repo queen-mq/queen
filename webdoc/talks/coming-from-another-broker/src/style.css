@@ -594,3 +594,11 @@
   @media (max-width: 759px) { .why.elsewhere dl { grid-template-columns: 1fr; } }
   .why.elsewhere { grid-template-columns: 1fr; gap: 6px; }
   .why.elsewhere b { padding-top: 0; }
+
+  /* Sub-clusters (the end): each a frame with its three nodes and the namespaces that live in it. */
+  .subs { display: grid; gap: 10px; }
+  .sub { display: grid; gap: 7px; padding: 10px 14px; border-radius: 12px; outline: 1.5px solid var(--nb-muted-foreground); outline-offset: -1.5px; min-height: 128px; align-content: start; }
+  .sub.off { outline-style: dashed; align-content: center; justify-items: center; font-size: 13.5px; color: var(--nb-muted-foreground); }
+  .sub .node { padding: 8px 12px; }
+  .sub .node.hl { outline: 1.5px solid var(--fig-accent); outline-offset: -1.5px; background: var(--fig-accent-fill); }
+  .sub .chip { height: 28px; font-family: var(--nb-font-mono); font-size: 12px; }

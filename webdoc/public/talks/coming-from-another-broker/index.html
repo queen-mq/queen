@@ -607,6 +607,14 @@
   .why.elsewhere { grid-template-columns: 1fr; gap: 6px; }
   .why.elsewhere b { padding-top: 0; }
 
+  /* Sub-clusters (the end): each a frame with its three nodes and the namespaces that live in it. */
+  .subs { display: grid; gap: 10px; }
+  .sub { display: grid; gap: 7px; padding: 10px 14px; border-radius: 12px; outline: 1.5px solid var(--nb-muted-foreground); outline-offset: -1.5px; min-height: 128px; align-content: start; }
+  .sub.off { outline-style: dashed; align-content: center; justify-items: center; font-size: 13.5px; color: var(--nb-muted-foreground); }
+  .sub .node { padding: 8px 12px; }
+  .sub .node.hl { outline: 1.5px solid var(--fig-accent); outline-offset: -1.5px; background: var(--fig-accent-fill); }
+  .sub .chip { height: 28px; font-family: var(--nb-font-mono); font-size: 12px; }
+
 </style>
 </head>
 <body>
@@ -629,12 +637,13 @@
     <!-- 0.1 Title -->
     <section class="slide cover title" data-chapter="Coming from another broker" data-title="Coming from another message broker?">
       <div>
-        <p class="eyebrow">QueenMQ 2.8</p>
+        <p class="eyebrow">QueenMQ 3.0</p>
         <h1>Coming from another<br>message broker?</h1>
         <p class="lead"><strong>QueenMQ, a kernel for distributed systems.</strong> Most examples start from Kafka; RabbitMQ and SQS join where they differ.</p>
         <ul class="proofs">
-          <li><a href="/benchmarks/jepsen/">568 Jepsen tests passed</a></li>
+          <li><a href="/benchmarks/jepsen/">1,006 Jepsen tests passed</a></li>
           <li><a href="/benchmarks/queen-vs-kafka/">3M msg/s on three nodes</a></li>
+          <li><a href="/benchmarks/sub-clusters/">48.9M on sixty</a></li>
           <li><a href="https://github.com/queen-mq/queen">Rust, one binary, Apache-2.0</a></li>
         </ul>
       </div>
@@ -683,14 +692,14 @@
         <div class="demo-head"><span class="mono">QueenMQ · one binary, one raft log</span><span class="speed">every node holds a full copy</span></div>
         <div class="nodes"></div>
         <ul class="arch-notes">
-          <li>One leader orders all the tenant's writes. Followers prepare their clients' requests and answer from their copy.</li>
+          <li>One leader orders every write. Followers prepare their clients' requests and answer them.</li>
           <li>One log: messages, acks, KV, timers. Positions and leases: in the leader's memory, checkpointed.</li>
           <li>A transaction is one log entry: no coordinator, no markers.</li>
         </ul>
         <p class="arch-step"></p>
       </div>
       <div class="arch-foot">
-        <p class="arch-trade">Kafka spreads partition leaders over the nodes, so writes use all three. QueenMQ has one leader per tenant: more tenants (raft groups) spread the leaders.</p>
+        <p class="arch-trade">Kafka spreads partition leaders over the nodes, so writes use all three. QueenMQ has one leader for its log. To grow, add a sub-cluster: three more nodes with a leader of their own.</p>
         <div class="btns">
           <button class="btn primary" data-act="write">Send a write</button>
           <button class="btn" data-act="fail">node-1 crashes</button>
@@ -1774,7 +1783,7 @@ queen.<span class="f">feed</span>({ queues: [<span class="s">'bookings'</span>],
   -v /var/lib/queen:/var/lib/queen/raft \
   -e <span class="f">QUEEN_KAFKA_EMBEDDED</span>=<span class="n">true</span> \
   -e <span class="f">QUEEN_KAFKA_ADVERTISED_ADDR</span>=<span class="s">127.0.0.1:9092</span> \
-  ghcr.io/queen-mq/queen:<span class="n">2.12.3</span></pre>
+  ghcr.io/queen-mq/queen:<span class="n">3.0.0</span></pre>
         <ul class="facts">
           <li>Kafka producers, consumers and admin tools work as they are: change <code>bootstrap.servers</code>, nothing else.</li>
           <li>A topic is a queue, a Kafka consumer group is a QueenMQ group. Kafka clients and QueenMQ clients read and write the same data.</li>
@@ -1786,7 +1795,29 @@ queen.<span class="f">feed</span>({ queues: [<span class="s">'bookings'</span>],
       </div>
     </section>
 
-    <!-- 9.3 When Kafka is still right -->
+    <!-- 9.3 Scale out -->
+    <section class="slide split" data-chapter="The end" data-title="When one leader is full">
+      <header class="s-head">
+        <p class="eyebrow">The end · new in 3.0</p>
+        <h2>When one leader is full, add a sub-cluster.</h2>
+      </header>
+      <div class="s-left">
+<pre class="code"><span class="c"># three more nodes have joined as sub-cluster 1</span>
+queenctl cluster move tracking --to <span class="n">1</span> --wait</pre>
+        <ul class="facts">
+          <li>A <strong>namespace</strong> is what one application owns: its queues, state, timers and locks.</li>
+          <li>It lives in one sub-cluster: three nodes, one leader, one log. Clients can call any node.</li>
+          <li>It moves while clients work. The pause at the end took 8 to 308&nbsp;ms on a laptop, and is never longer than 10&nbsp;s.</li>
+          <li>Measured before the release: 3M msg/s on one sub-cluster, 48.9M on twenty.</li>
+        </ul>
+        <div class="why"><b>Why</b><p>Most systems split the data first. QueenMQ splits by application, so the common step stays one log entry.</p></div>
+      </div>
+      <div class="s-right">
+        <div class="card demo" id="subs"></div>
+      </div>
+    </section>
+
+    <!-- 9.4 When Kafka is still right -->
     <section class="slide split" data-chapter="The end" data-title="Unless it is a firehose">
       <header class="s-head">
         <p class="eyebrow">The end</p>
@@ -1794,11 +1825,11 @@ queen.<span class="f">feed</span>({ queues: [<span class="s">'bookings'</span>],
       </header>
       <div class="s-left">
         <ul class="facts">
-          <li>One leader orders all of a queue's writes, and more nodes do not raise that. Transactions too: about 12,900 a second per tenant on 16 vCPU.</li>
+          <li>One leader orders all of a queue's writes. More sub-clusters raise what a cluster carries, not what one queue does. Transactions too: 24,000 to 28,000 a second per leader on 22 vCPU.</li>
           <li>Three 24-vCPU nodes, one queue of 1,000 partitions: QueenMQ carried 3,000,000 msg/s at a p99 of 15&nbsp;ms, and not 5,500,000. Kafka carried about 8,000,000 at 12&nbsp;ms, answering before any fsync.</li>
           <li>Kafka's lead ends as partitions multiply: at 10,000 it used twice QueenMQ's CPU, and it did not carry 50,000.</li>
         </ul>
-        <div class="why"><b>Why</b><p>One leader per tenant is what makes a transaction one log entry. That is the trade: a ceiling, for steps that cannot come apart.</p></div>
+        <div class="why"><b>Why</b><p>One leader per namespace is what makes a transaction one log entry. That is the trade: a ceiling, for steps that cannot come apart.</p></div>
       </div>
       <div class="s-right">
         <div class="card demo">
@@ -1811,26 +1842,26 @@ queen.<span class="f">feed</span>({ queues: [<span class="s">'bookings'</span>],
               <tr><td>only the latest value per key</td><td>QueenMQ: conflation, or KV</td></tr>
               <tr><td>a step that needs SQL to decide</td><td>QueenMQ: query your database, commit the step with KV conditions</td></tr>
               <tr><td>long workflows</td><td>QueenMQ: a transaction per step, KV state, timers for the waits</td></tr>
-              <tr><td>a firehose: millions of messages a second, where every millisecond counts</td><td class="warn">Kafka or Pulsar</td></tr>
+              <tr><td>a firehose: millions of messages a second in one queue, where every millisecond counts</td><td class="warn">Kafka or Pulsar</td></tr>
             </tbody>
           </table>
         </div>
       </div>
     </section>
 
-    <!-- 9.4 Try it -->
+    <!-- 9.5 Try it -->
     <section class="slide cover title" data-chapter="The end" data-title="Try it">
       <div>
         <p class="eyebrow">The end</p>
         <h1>Try it in<br>five minutes</h1>
-<pre class="code try">docker run -p <span class="n">6632</span>:<span class="n">6632</span> ghcr.io/queen-mq/queen:<span class="n">2.12.3</span>
+<pre class="code try">docker run -p <span class="n">6632</span>:<span class="n">6632</span> ghcr.io/queen-mq/queen:<span class="n">3.0.0</span>
 npm install queen-mq</pre>
         <p class="lead" style="margin-top:18px">The dashboard is at <strong>localhost:6632</strong>, served by the same process.</p>
         <ul class="proofs">
           <li><a href="/">queenmq.com</a></li>
           <li><a href="/introduction/">the docs</a></li>
           <li><a href="/book/">the little book (PDF)</a></li>
-          <li><a href="/benchmarks/jepsen/">568 Jepsen tests</a></li>
+          <li><a href="/benchmarks/jepsen/">1,006 Jepsen tests</a></li>
         </ul>
       </div>
       <figure class="scene" aria-hidden="true">

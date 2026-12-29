@@ -1,6 +1,6 @@
 # Coming from another message broker?
 
-An interactive talk about QueenMQ, 48 slides. One booking goes through eight chapters. Each chapter shows how the work is done today, Kafka first with RabbitMQ and SQS next to it, and then in QueenMQ. Three production flows and "Try it" close it.
+An interactive talk about QueenMQ, 49 slides. One booking goes through eight chapters. Each chapter shows how the work is done today, Kafka first with RabbitMQ and SQS next to it, and then in QueenMQ. Three production flows, how it scales out and "Try it" close it.
 
 It is one version, safe to publish: no company names, internal services or incident numbers.
 
