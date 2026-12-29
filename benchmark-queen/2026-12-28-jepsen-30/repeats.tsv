@@ -1,0 +1,37 @@
+start	end	cluster	test	verdict	arguments
+2026-12-29T08:26:22Z	2026-12-29T08:32:32Z	1	mv-eph-kill-r1	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T08:32:32Z	2026-12-29T08:38:42Z	1	mv-eph-kill-r3	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T08:38:42Z	2026-12-29T08:44:48Z	1	mv-eph-pause-r1	valid	--workload ephemeral --nemesis move,pause --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T08:38:55Z	2026-12-29T08:45:10Z	2	mv-eph-kill-r2	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T08:44:48Z	2026-12-29T08:51:03Z	1	mv-eph-kill-r5	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T08:45:10Z	2026-12-29T08:51:21Z	2	mv-eph-kill-r4	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T08:51:03Z	2026-12-29T08:57:08Z	1	mv-eph-step-r1	valid	--workload ephemeral --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T08:51:21Z	2026-12-29T08:57:31Z	2	mv-eph-part-r1	valid	--workload ephemeral --nemesis move,partition --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T08:57:08Z	2026-12-29T09:04:18Z	1	mv-eph-kill-r7	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T08:57:31Z	2026-12-29T09:03:46Z	2	mv-eph-kill-r6	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T09:03:46Z	2026-12-29T09:09:56Z	2	mv-eph-step-r2	valid	--workload ephemeral --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T09:04:18Z	2026-12-29T09:10:24Z	1	mv-eph-restart-r1	valid	--workload ephemeral --nemesis move,restart --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T09:09:56Z	2026-12-29T09:16:12Z	2	mv-eph-kill-r8	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T09:10:24Z	2026-12-29T09:16:34Z	1	mv-home-eph-move-c-r1	valid	--workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+2026-12-29T09:16:12Z	2026-12-29T09:22:27Z	2	mv-eph-move-r1	valid	--workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T09:16:34Z	2026-12-29T09:23:39Z	1	mv-k-txn-kill-r1	valid	--workload kafka --txn --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T09:22:27Z	2026-12-29T09:28:32Z	2	mv-eph-none-r1	valid	--workload ephemeral --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T09:23:39Z	2026-12-29T09:30:55Z	1	mv-pipe-lz-kill-r1	valid	--workload pipeline --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-29T09:28:32Z	2026-12-29T09:36:32Z	2	mv-k-txn-lz-kill-r1	valid	--workload kafka --txn --lazyfs --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-29T09:30:55Z	2026-12-29T09:37:25Z	1	ns-pipe-lz-kill-r1	valid	--workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T09:36:32Z	2026-12-29T09:43:28Z	2	mv-pipe-kill-r1	valid	--workload pipeline --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-29T09:37:25Z	2026-12-29T09:43:55Z	1	ns-pipe-lz-kill-r3	valid	--workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T09:43:28Z	2026-12-29T09:50:03Z	2	ns-pipe-lz-kill-r2	valid	--workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T09:43:55Z	2026-12-29T09:50:35Z	1	ns-pipe-cache1-lz-kill-r1	valid	--workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+2026-12-29T09:50:03Z	2026-12-29T09:56:43Z	2	ns-pipe-lz-kill-r4	valid	--workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T09:50:35Z	2026-12-29T09:56:41Z	1	ns-pipe-lz-kill-r5	valid	--workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T09:56:41Z	2026-12-29T10:03:26Z	1	ns-pipe-kill-r1	valid	--workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T09:56:43Z	2026-12-29T10:03:28Z	2	ns-pipe-partkill-r1	valid	--workload pipeline --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T10:03:26Z	2026-12-29T10:10:06Z	1	ns-pipe-pausekill-r1	valid	--workload pipeline --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T10:03:28Z	2026-12-29T10:09:49Z	2	ns-pipe-lz-kill-r6	valid	--workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T10:09:49Z	2026-12-29T10:16:34Z	2	ns-pipe-segment-kill-r1	valid	--workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T10:10:06Z	2026-12-29T10:16:06Z	1	eph-kill-r1	valid	--workload ephemeral --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T10:16:06Z	2026-12-29T10:22:12Z	1	eph-pause-r1	valid	--workload ephemeral --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T10:16:34Z	2026-12-29T10:22:34Z	2	ns-pipe-binary-kill-r1	valid	--workload pipeline --binary --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T10:22:34Z	2026-12-29T10:28:29Z	2	eph-part-r1	valid	--workload ephemeral --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-29T10:28:29Z	2026-12-29T10:34:30Z	2	eph-restart-r1	valid	--workload ephemeral --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30

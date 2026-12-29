@@ -1,0 +1,5 @@
+date,offered_msgs_per_s,partitions,held_minutes,outcome,memory_levels,push_p50_ms,push_p99_ms,push_to_read_p50_ms,push_to_read_p99_ms
+2026-12-22,3000000,1000,3,held to the end,70/80 (default),15.9,25.9,42.0,58.9
+2026-12-28,2000000,10000000,55,held until it was stopped,70/80 (default),12.9,20.0,28.7,39.9
+2026-12-28,3000000,10000000,13,broke: the leader passed 65% of its memory limit,70/80 (default),,,,
+2026-12-28,3000000,10000000,23,broke: a follower fell behind and never caught up,85/90,,,,
