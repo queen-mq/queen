@@ -47,7 +47,8 @@
                     [random :as rand]]
             [jepsen.queen [binary :as bin]
                           [http :as qh]
-                          [kv :as kv]]
+                          [kv :as kv]
+                          [namespaces :as nsm]]
             [jepsen.queen.workload [log :as log]
                                    [queue :as queue]])
   (:import (java.net URLEncoder)))
@@ -395,12 +396,20 @@
     (->ProcessUntilEmpty 8 (long (* 1e9 (+ 2 (:w2-lease opts 3)))) 0 nil false 0)))
 
 (defn workload
+  "With several groups the drain starts once nothing can still commit
+  (`qh/settle-s`): a step that a kill left prepared holds the head of its
+  partition, a pop finds nothing there, and all that waits behind it counts as
+  lost (ns-pipe-lz-kill, 2026-12-29: 1,236 inputs behind four such steps,
+  which were finished 22.5 s after the last restart; the drain had ended after
+  15 s)."
   [opts]
-  {:client          (client)
-   :checker         (checker)
-   :generator       (gen/any
-                      (gen/mix [(map (fn [m] {:f :enqueue, :value m}) (range))
-                                (repeat {:f :process, :value nil})])
-                      (gen/stagger 1 (repeat {:f :read-counters, :value nil})))
-   :final-generator (drain opts)
-   :db-env          kv/db-env})
+  (cond->
+    {:client          (client)
+     :checker         (checker)
+     :generator       (gen/any
+                        (gen/mix [(map (fn [m] {:f :enqueue, :value m}) (range))
+                                  (repeat {:f :process, :value nil})])
+                        (gen/stagger 1 (repeat {:f :read-counters, :value nil})))
+     :final-generator (drain opts)
+     :db-env          kv/db-env}
+    (nsm/on? opts) (assoc :settle-s qh/settle-s)))

@@ -39,6 +39,10 @@
   (doseq [w [:txnelle :txnmix :reading :link :feedstream :streams :dlq]]
     (testing w
       (is (= qh/settle-s (:settle-s ((get core/workloads w) {}))))))
+  (testing "pipeline, whose drain finds nothing in a partition that a step of several groups holds"
+    (is (= qh/settle-s (:settle-s ((:pipeline core/workloads) {:namespace-groups 2}))))
+    (is (= qh/settle-s (:settle-s ((:pipeline core/workloads) {:sub-clusters [3 3]}))))
+    (is (< 9.9 (polls-after (dissoc ((:pipeline core/workloads) {}) :generator :final-generator)) 11)))
   (testing "failover, whose logs may end earlier on one node, but not its counters"
     (is (= qh/settle-s (:settle-s ((:failover core/workloads) {:w12-kv true}))))
     (is (nil? (:settle-s ((:failover core/workloads) {}))))))
