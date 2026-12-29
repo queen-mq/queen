@@ -321,7 +321,10 @@ jobs:
   # integration cases remain in the Docker-backed matrix above.
   rust-unit:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # About four minutes of compiling, then the broker's 2,369 tests twice, nine
+    # minutes each time: in the library, and in the binary, which has the proxy
+    # in it and the allocator of the release. At 20 no run of 3.0 could end.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
