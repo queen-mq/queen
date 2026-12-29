@@ -1,6 +1,6 @@
 ---
 title: "Scaling out: 3 to 60 brokers with sub-clusters"
-description: "What one QueenMQ cluster carries when you add leaders: 18, 45 and 50 million messages a second on 6, 15 and 20 sub-clusters, one billion partitions for an hour, what a transaction across two costs, and every rate that did not hold."
+description: "What one QueenMQ cluster carries when you add leaders: 18, 44.9 and 48.9 million messages a second on 6, 15 and 20 sub-clusters, one billion partitions for an hour, what a transaction across two costs, and every rate that did not hold."
 type: reference
 tier: operate
 sidebar:
@@ -23,7 +23,7 @@ sourceOfTruth:
   - benchmark-queen/2026-12-28-sub-clusters/results
 ---
 
-One leader orders every write of its log. So a cluster with one log can carry what one leader can, and no more. [Sub-clusters](/architecture/sub-clusters/) add leaders. We went from 3 brokers to 60 and looked for the point where one more sub-cluster stops helping. We didn't find it: 15 sub-clusters pushed 15 times the messages of one, at about the same latency, and 20 of them carried 50 million a second.
+One leader orders every write of its log. So a cluster with one log can carry what one leader can, and no more. [Sub-clusters](/architecture/sub-clusters/) add leaders. We went from 3 brokers to 60 and looked for the point where one more sub-cluster stops helping. We didn't find it: 15 sub-clusters pushed 15 times the messages of one, at about the same latency, and 20 of them averaged 48.9 million a second for 70 minutes.
 
 <Aside type="note">
 Every number on this page comes from pre-release builds of 3.0, between 2026-12-20 and 28.
