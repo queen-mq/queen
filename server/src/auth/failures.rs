@@ -162,8 +162,8 @@ fn say_in_process(method: &str, path: &str, msg: &str, served: bool, now_ms: i64
     }
 }
 
-/// A path as the log may have it. A KV key, a timer's key or a message's id
-/// can be a customer's: those paths end before it.
+/// A path as the log may have it. A partition, a KV key, a timer's key or a
+/// message's id can be a customer's: those paths end before it.
 fn loggable(path: &str) -> &str {
     const HOLD_A_KEY: [&str; 4] = [
         "/api/v1/kv/",
@@ -173,7 +173,7 @@ fn loggable(path: &str) -> &str {
     ];
     let end = match HOLD_A_KEY.iter().any(|p| path.starts_with(p)) {
         true => path.match_indices('/').nth(4).map(|(i, _)| i),
-        false => None,
+        false => path.find("/partition/"),
     };
     clip(&path[..end.unwrap_or(path.len())])
 }
@@ -302,6 +302,10 @@ mod tests {
             ),
             ("/api/v1/messages/p1/order-9", "/api/v1/messages/p1"),
             ("/api/v1/pop/queue/orders", "/api/v1/pop/queue/orders"),
+            (
+                "/api/v1/pop/queue/orders/partition/customer-7",
+                "/api/v1/pop/queue/orders",
+            ),
             ("/api/v1/kv", "/api/v1/kv"),
         ] {
             assert_eq!(loggable(path), said);
