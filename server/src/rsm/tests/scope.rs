@@ -49,7 +49,7 @@ fn build_ctx(dir: &Path) -> RsmBuildCtx {
     }
 }
 
-fn auth_off() -> Arc<crate::auth::Authenticator> {
+pub(super) fn auth_off() -> Arc<crate::auth::Authenticator> {
     crate::auth::Authenticator::new(crate::config::AuthConfig {
         enabled: false,
         report_only: false,

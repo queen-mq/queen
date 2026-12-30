@@ -226,26 +226,10 @@ fn stamp_tenant_view(
     }
 }
 
-/// `uri` with its path spelled plainly ([`crate::routes::plain_path`]) and its
-/// query as it came.
-fn plain_uri(uri: &axum::http::Uri) -> axum::http::Uri {
-    let path = crate::routes::plain_path(uri.path());
-    let line = match uri.query() {
-        Some(query) => format!("{path}?{query}"),
-        None => path.into_owned(),
-    };
-    let mut parts = uri.clone().into_parts();
-    parts.path_and_query = Some(
-        line.parse()
-            .expect("a path is still one with a letter in the place of its escape"),
-    );
-    axum::http::Uri::from_parts(parts).expect("the parts of a URI")
-}
-
 pub async fn handle(State(st): State<St>, mut req: Request) -> Response {
     // ----- 0. one spelling of the path, for every gate and for the broker -----
     if req.uri().path().contains('%') {
-        *req.uri_mut() = plain_uri(req.uri());
+        *req.uri_mut() = crate::routes::plain_uri(req.uri());
     }
 
     // ----- 1. resolve the cluster this request acts on -----

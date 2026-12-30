@@ -3069,3 +3069,69 @@ async fn binary_transaction_qtb1_routes_single_and_cross_group() {
     close(groups).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A route spelled with an escaped letter is that route also for what decides
+/// which sub-clusters a call is for: the delete of a group reaches its queues in
+/// each of them. Until 2026-12-30 it answered 200, and the group stayed on every
+/// queue outside the tenant's home.
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_with_an_escaped_letter_reaches_every_sub_cluster() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+    let dir = scratch("spelled");
+    let groups = open_groups(&dir).await;
+    std::env::set_var("QUEEN_RAFT_DIR", dir.join("cfg").display().to_string());
+    let cfg = crate::config::load();
+    let rsm: Arc<dyn Rsm> = Arc::new(router(&groups));
+    let state = crate::handlers::raft::build_raft_state_with(&cfg, Some(rsm)).expect("state");
+    let auth = super::scope::auth_off();
+    let app = crate::handlers::raft::build_raft_router(state, auth, false);
+    let call = |method: &'static str, path: String, body: Value| {
+        let app = app.clone();
+        async move {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(&path)
+                .header("content-type", "application/json");
+            let body = match body {
+                Value::Null => Body::empty(),
+                body => Body::from(body.to_string()),
+            };
+            let resp = app.oneshot(req.body(body).expect("request")).await;
+            let resp = resp.expect("answer");
+            let status = resp.status().as_u16();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+            let body = serde_json::from_slice(&bytes.expect("body")).unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+    let ns = "/api/v1/namespaces/billing".to_string();
+    assert_eq!(call("PUT", ns, json!({"group": 1})).await.0, 200);
+    for (queue, ns) in [("orders", ""), ("invoices", "billing")] {
+        let configure = json!({"queue": queue, "namespace": ns});
+        let (status, said) = call("POST", "/api/v1/configure".into(), configure).await;
+        assert!(status < 300, "{status} {said}");
+        let items = json!({"items": [{"queue": queue, "partition": "p", "payload": 1}]});
+        let (status, said) = call("POST", "/api/v1/push".into(), items).await;
+        assert_eq!(status, 201, "{said}");
+        let pop =
+            format!("/api/v1/pop/queue/{queue}?consumerGroup=g1&subscriptionMode=all&autoAck=true");
+        let (_, got) = call("GET", pop, Value::Null).await;
+        assert_eq!(got["messages"].as_array().map(Vec::len), Some(1), "{got}");
+    }
+    let group = || call("GET", "/api/v1/consumer-groups/g1".into(), Value::Null);
+    let (status, reads) = group().await;
+    let of = |queue: &str| reads.get(queue).is_some();
+    assert!(status == 200 && of("orders") && of("invoices"), "{reads}");
+
+    let spelled = "/api/v1/consumer-group%73/g1".to_string();
+    let (status, deleted) = call("DELETE", spelled, Value::Null).await;
+    assert_eq!(status, 200, "{deleted}");
+    let (status, left) = group().await;
+    assert_eq!(status, 404, "{deleted}, and it still reads {left}");
+    // The router holds the groups: they end with it, as a node's do.
+    drop(app);
+    drop(groups);
+    let _ = std::fs::remove_dir_all(&dir);
+}
