@@ -261,6 +261,8 @@ sets the lease to zero, and 'deadLetterQueue: false' is sent as false rather tha
 reading as an unset field and landing on the default. Only the keys the document
 leaves out go back to their defaults. (Dead-lettering stops with both
 'deadLetterQueue: false' and 'dlqAfterMaxRetries: false': either one keeps it on.)
+The one exception is 'start: all': it orders the history of the sources a file
+adds, and is not sent when the file adds none.
 
 Multiple documents may be separated by '---'. Read from stdin with -f -.
 

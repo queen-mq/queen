@@ -846,9 +846,9 @@ func readingQueue(t *testing.T, name, where string) string {
 
 // `start: all` reads the history of the sources a file adds. For one the queue
 // reads already it is left out of the diff, so that the line can stay in the
-// file, and out of the request: brokers up to 2.12.3 read the history of every
-// source again at each replacement that has it, and the messages outside the
-// dedup window were delivered twice.
+// file, and out of the request: older brokers (2.12.3, 3.0.0-smartness.2) read
+// the history of every source again at each replacement that has it, and the
+// messages outside the dedup window were delivered twice.
 func TestApplyOrdersTheHistoryOfASourceOnce(t *testing.T) {
 	refunds := listedQueue(t, "refunds", nil, nil)
 	for name, c := range map[string]struct {
@@ -886,6 +886,49 @@ func TestApplyOrdersTheHistoryOfASourceOnce(t *testing.T) {
 		}
 		if b.options[0]["from"] == nil {
 			t.Errorf("%s: from is not sent", name)
+		}
+	}
+}
+
+// A source that was deleted and made again is another queue, and none of its
+// messages come to the reader until a configure names it. The listing says so
+// with `linked: false`, so the same file is a change again.
+func TestApplyLinksASourceThatWasMadeAgain(t *testing.T) {
+	source := func(name string, linked bool) map[string]any {
+		s := map[string]any{"queue": name, "where": ""}
+		if !linked {
+			s["linked"] = false
+		}
+		return s
+	}
+	reader := func(sources ...any) string {
+		return listedQueue(t, "paid", nil, map[string]any{"route": map[string]any{"from": sources, "partitionBy": "data.id"}})
+	}
+	for name, c := range map[string]struct{ row, start, want string }{
+		"one of two": {reader(source("orders", true), source("refunds", false)), "all",
+			"  from: \"orders\" -> \"orders, refunds\"\n  start: \"all\"\n"},
+		"one of two, from now on": {reader(source("orders", true), source("refunds", false)), "now",
+			"  from: \"orders\" -> \"orders, refunds\"\n"},
+		"both": {reader(source("orders", false), source("refunds", false)), "all",
+			"  from: \"orders, refunds\"\n  start: \"all\"\n"},
+		"none": {reader(source("orders", true), source("refunds", true)), "all", ""},
+	} {
+		src := "name: paid\nconfig:\n  from: [orders, refunds]\n  partitionBy: data.id\n  start: " + c.start + "\n"
+		b := newApplyBroker(t, listedQueue(t, "orders", nil, nil), listedQueue(t, "refunds", nil, nil), c.row)
+		stdout, err := runApply(t, b, src, "--dry-run")
+		if c.want == "" {
+			wantCode(t, err, clierr.CodeEmpty)
+		} else {
+			wantCode(t, err, clierr.CodeOK)
+			if want := "Queue \"paid\": changes\n" + c.want + "[dry-run] nothing was sent\n"; stdout != want {
+				t.Errorf("%s: printed\n%s\nwant\n%s", name, stdout, want)
+			}
+		}
+		_, err = runApply(t, b, src)
+		wantCode(t, err, clierr.CodeOK)
+		wantWrites(t, b, "configure paid")
+		if start := b.options[0]["start"]; (start == "all") != strings.Contains(c.want, "start") {
+			t.Errorf("%s: start is sent as %v", name, start)
 		}
 	}
 }
@@ -1001,8 +1044,9 @@ func TestApplyShowsTheSinkHoldAReadingQueueStillHas(t *testing.T) {
 }
 
 // The broker reads the history for ten seconds, answers, and goes on at the next
-// configure. At a replacement brokers up to 2.12.3 lose the place it got to:
-// without `start: all` they refuse it, with it the reading starts over. The
+// configure. At a replacement older brokers (2.12.3, 3.0.0-smartness.2) lose the
+// place it got to: without `start: all` they refuse it, with it the reading
+// starts over. The
 // listing shows the reading and not the broker's version, so it is refused for
 // every broker, before it can cost a half applied file.
 func TestApplyRefusesAQueueStillReadingItsHistory(t *testing.T) {

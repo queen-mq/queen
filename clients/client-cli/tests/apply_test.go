@@ -2,6 +2,8 @@ package tests
 
 import (
 	"fmt"
+	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -207,20 +209,58 @@ func TestApply_QueueStartsReading(t *testing.T) {
 }
 
 // `start: all` can stay in a file that is applied again: the history of a source
-// is read once, and only a source that is added is one to read.
+// is read once, when the file adds it. One that was deleted and made again is
+// another queue, and is read again. The queues have no dedup window, so what is
+// read twice is delivered twice.
 func TestApply_TheHistoryOfASourceIsReadOnce(t *testing.T) {
 	src, more, rd := uniqueQueue(t, "apply-src"), uniqueQueue(t, "apply-more"), uniqueQueue(t, "apply-reader")
-	applyOK(t, fmt.Sprintf("name: %s\n---\nname: %s\n", src, more))
-	pushOne(t, src, "", map[string]any{"n": 1})
-	manifest := fmt.Sprintf("name: %s\nconfig:\n  start: all\n  from: ", rd)
-	for _, from := range []string{src, "[" + src + ", " + more + "]"} {
-		plan, stderr, code := apply(t, manifest+from+"\n", "--dry-run")
+	sources := fmt.Sprintf("name: %s\nconfig:\n  dedupWindowSeconds: 0\n---\nname: %s\nconfig:\n  dedupWindowSeconds: 0\n", src, more)
+	applyOK(t, sources)
+	pushOne(t, src, "", map[string]any{"text": "first"})
+	pushOne(t, more, "", map[string]any{"text": "added"})
+
+	// read applies the reader with these sources twice. The first time it is a
+	// change and brings the messages of `want`, the second time neither.
+	read := func(from string, want ...any) {
+		t.Helper()
+		manifest := fmt.Sprintf("name: %s\nconfig:\n  start: all\n  from: %s\n", rd, from)
+		plan, stderr, code := apply(t, manifest, "--dry-run")
 		if code != 0 || !strings.Contains(plan, "  start: \"all\"\n") {
 			t.Errorf("a source to read is no change (exit %d):\n%s%s", code, plan, stderr)
 		}
-		applyOK(t, manifest+from+"\n")
-		if plan, stderr, code := apply(t, manifest+from+"\n", "--dry-run"); code != 4 {
-			t.Errorf("the reading queue does not converge (exit %d):\n%s%s", code, plan, stderr)
+		for _, want := range [][]any{want, nil} {
+			applyOK(t, manifest)
+			var got []any
+			for _, m := range popN(t, rd, 10, "--commit-on-delivery", "--timeout", "2s") {
+				got = append(got, m.Data["text"])
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("from %s: the reader holds %v, want %v", from, got, want)
+			}
+			if plan, stderr, code := apply(t, manifest, "--dry-run"); code != 4 {
+				t.Errorf("the reading queue does not converge (exit %d):\n%s%s", code, plan, stderr)
+			}
 		}
 	}
+	read(src, "first")
+	both := "[" + src + ", " + more + "]"
+	read(both, "added")
+
+	// Only `force` deletes a queue that another one reads, and queenctl has no
+	// flag for it.
+	gone, err := http.NewRequest(http.MethodDelete, serverURL+"/api/v1/resources/queues/"+src+"?force=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := http.DefaultClient.Do(gone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer.Body.Close()
+	if answer.StatusCode != http.StatusOK {
+		t.Fatalf("delete %s with force: %s", src, answer.Status)
+	}
+	applyOK(t, sources)
+	pushOne(t, src, "", map[string]any{"text": "again"})
+	read(both, "again")
 }

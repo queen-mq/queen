@@ -16,7 +16,9 @@ import (
 // over the operator's file, reported as `applied`.
 //
 // The rule, in one sentence: the wire carries the manifest's keys, all of them,
-// with the values the manifest wrote, and nothing else.
+// with the values the manifest wrote, and nothing else. `start: all` is the one
+// exception: an order to read the history of the sources a file adds, left out
+// when it adds none (TestApplyOrdersTheHistoryOfASourceOnce).
 
 // applyManifest runs `queenctl apply -f <tmpfile>` on src against server.
 //

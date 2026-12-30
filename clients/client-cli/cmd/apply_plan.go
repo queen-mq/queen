@@ -295,9 +295,9 @@ func (p *plannedDoc) compare(row map[string]any) {
 	switch {
 	case written["from"] == nil:
 	case route["catchingUp"] == true:
-		// Brokers up to 2.12.3 lose the place the reading got to at a replacement:
-		// they refuse one without `start: all`, and start over at one with it.
-		// Nothing they answer tells them from the later ones.
+		// Older brokers (2.12.3, 3.0.0-smartness.2) lose the place the reading got
+		// to at a replacement: they refuse one without `start: all`, and start over
+		// at one with it. Nothing they answer tells them from the later ones.
 		p.problems = append(p.problems, p.stillReading()+". Then apply again")
 	case !alreadyReads && held > 0:
 		p.problems = append(p.problems, "it holds messages, and a reading queue starts empty: use another name")
@@ -350,19 +350,27 @@ func (p *plannedDoc) compare(row map[string]any) {
 // compareRoute adds what makes a reading queue: `from`, with the conditions of
 // each source, and `partitionBy`. `start: all` is not a state the queue keeps
 // but an order: read the history of the sources this call adds. It shows when
-// there is one, and is left out of the request when there is none, because
-// brokers up to 2.12.3 read the history of every source again at each
-// replacement that has it.
+// there is one, and is left out of the request when there is none, because older
+// brokers (2.12.3, 3.0.0-smartness.2) read the history of every source again at
+// each replacement that has it.
+//
+// A source that was deleted and made again is listed with `linked: false`: its
+// messages do not come here until a configure names it, and then it is one that
+// this call adds.
 func (p *plannedDoc) compareRoute(row, written map[string]any) {
 	var current, next, currentBy any
 	route := output.AsMap(row["route"])
-	currentSources := output.AsArray(route, "from")
-	if len(currentSources) > 0 {
-		current, currentBy = sourcesText(currentSources), route["partitionBy"]
-	}
+	var currentSources []any
 	reads := map[any]bool{}
-	for _, s := range currentSources {
-		reads[output.AsMap(s)["queue"]] = true
+	for _, s := range output.AsArray(route, "from") {
+		currentBy = route["partitionBy"]
+		if s := output.AsMap(s); s["linked"] != false {
+			currentSources = append(currentSources, s)
+			reads[s["queue"]] = true
+		}
+	}
+	if len(currentSources) > 0 {
+		current = sourcesText(currentSources)
 	}
 	var nextSources []any
 	for _, s := range p.sources() {
