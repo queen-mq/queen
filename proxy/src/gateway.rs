@@ -198,7 +198,28 @@ fn stamp_tenant_view(
     }
 }
 
-pub async fn handle(State(st): State<St>, req: Request) -> Response {
+/// `uri` with its path spelled plainly ([`crate::routes::plain_path`]) and its
+/// query as it came.
+fn plain_uri(uri: &axum::http::Uri) -> axum::http::Uri {
+    let path = crate::routes::plain_path(uri.path());
+    let line = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.into_owned(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(
+        line.parse()
+            .expect("a path is still one with a letter in the place of its escape"),
+    );
+    axum::http::Uri::from_parts(parts).expect("the parts of a URI")
+}
+
+pub async fn handle(State(st): State<St>, mut req: Request) -> Response {
+    // ----- 0. one spelling of the path, for every gate and for the broker -----
+    if req.uri().path().contains('%') {
+        *req.uri_mut() = plain_uri(req.uri());
+    }
+
     // ----- 1. resolve the cluster this request acts on -----
     // Host by default; `x-queen-act-cluster` when a human session names one;
     // and on a SHARED host (QUEEN_PROXY_SHARED_HOSTS) nothing at all until the
@@ -4482,6 +4503,101 @@ mod tests {
             assert!(h.contains_key(crate::config::TENANT_HEADER), "{path}");
             assert!(h.contains_key(crate::config::REQUEST_ID_HEADER), "{path}");
         }
+    }
+
+    /// A path with escaped letters is the route they spell, for the gates and
+    /// for the broker. Until 2026-12-30 the class was read off the path as it
+    /// came and the broker decoded it: with a key that may only read, `DELETE
+    /// /api/v1/resources/%71ueues/orders` deleted the queue.
+    #[tokio::test]
+    async fn an_escaped_path_is_checked_and_relayed_as_the_route_it_spells() {
+        let dir = std::env::temp_dir().join(format!("queen-proxy-path-{}", uuid::Uuid::new_v4()));
+        let dir = dir.to_str().expect("temp path").to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let broker = {
+            let seen = seen.clone();
+            axum::Router::new().fallback(move |req: Request| {
+                let line = format!("{} {}", req.method(), req.uri().path_and_query().unwrap());
+                seen.lock().unwrap().push(line);
+                async { "{}" }
+            })
+        };
+        let st = relay_st(
+            "inprocess://self",
+            &dir,
+            crate::upstream::Upstream::InProcess(broker),
+        )
+        .await;
+        let Ok(mut state) = std::sync::Arc::try_unwrap(st) else {
+            panic!("a freshly built St has exactly one owner");
+        };
+        state.cfg.dev_insecure = false;
+        let cluster = state.cache.resolve_host("cell.test").await.expect("cell");
+        let mut keys = Vec::new();
+        for scope in ["read", "admin"] {
+            let key = crate::auth::generate_api_key("test");
+            crate::store::data::ensure_api_key(
+                &state.store,
+                cluster.cluster_id,
+                scope,
+                &crate::auth::key_hash_hex(&key),
+                &[scope.to_string()],
+            )
+            .await
+            .expect("key");
+            keys.push(key);
+        }
+        let st = std::sync::Arc::new(state);
+        let call = |method: Method, line: &'static str, key: String| {
+            let st = st.clone();
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(line)
+                    .header(header::HOST, "cell.test")
+                    .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                    .body(Body::empty())
+                    .expect("request");
+                handle(State(st), req).await.status()
+            }
+        };
+
+        let writes = [
+            (
+                Method::DELETE,
+                "/api/v1/resources/%71ueues/orders?force=true",
+                "DELETE /api/v1/resources/queues/orders?force=true",
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/consumer%2Dgroups/a%2Fb",
+                "DELETE /api/v1/consumer-groups/a%2Fb",
+            ),
+            (
+                Method::POST,
+                "/api/v1/messages/p1/%74%31/retr%79",
+                "POST /api/v1/messages/p1/t1/retry",
+            ),
+        ];
+        for (method, line, plain) in writes {
+            let refused = call(method.clone(), line, keys[0].clone()).await;
+            assert_eq!(refused, StatusCode::FORBIDDEN, "{method} {line}");
+            assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+            let done = call(method.clone(), line, keys[1].clone()).await;
+            assert_eq!(done, StatusCode::OK, "{method} {line}");
+            assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [plain]);
+        }
+        // An operator's route is one however it is spelled: the tenant's 404.
+        let hidden = call(Method::GET, "/api/v1/s%74atus", keys[1].clone()).await;
+        assert_eq!(hidden, StatusCode::NOT_FOUND);
+        // The names of a read keep the escapes they need, and so does the query.
+        let read = "/api/v1/status/queues/a%2Fb%20c?partition=%71%2F";
+        assert_eq!(
+            call(Method::GET, read, keys[0].clone()).await,
+            StatusCode::OK
+        );
+        assert_eq!(*seen.lock().unwrap(), [format!("GET {read}")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Over HTTP, to a cell broker in another process.
