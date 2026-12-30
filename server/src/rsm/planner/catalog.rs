@@ -859,10 +859,18 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                         ),
                     ));
                 }
-                let row = match home {
+                let mut row = match home {
                     true => PlacementRow { group }.to_json(),
                     false => namespaces::acceptance_row(group),
                 };
+                if home && group == place.group {
+                    // A part of the home until now, also for a reader that waits
+                    // for one of its queues: its feed keeps the home's numbers.
+                    let k = crate::rsm::owner::NsKey::new(&c.tenant, namespace);
+                    if let Some(feed) = self.feed_kept(ov, &k)? {
+                        row["feed"] = serde_json::json!(feed);
+                    }
+                }
                 (key, row)
             }
             CatalogOp::AssignQueue { queue, namespace } => {
@@ -1044,7 +1052,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         };
         let (row, _) = self.catalog_row(ov, &c.tenant, &key)?;
         let is_it = |v: &serde_json::Value| match &c.op {
-            CatalogOp::Place { group, .. } => namespaces::is_acceptance(v, *group as usize),
+            CatalogOp::Place { group, .. } if namespaces::is_acceptance(v, *group as usize) => true,
             _ => *v == value,
         };
         match row {

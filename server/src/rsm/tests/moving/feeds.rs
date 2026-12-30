@@ -11,7 +11,7 @@
 //! only patterns, was answered with the queues of the tenant's home, and a
 //! reader of everything passed over the messages of a namespace that left it.
 
-use super::restored_queues::{configure, place};
+use super::restored_queues::{configure, kv_done, place};
 use super::*;
 use crate::namespaces::{feed_floor, CROSS_NAMESPACE, FEED_GONE};
 use crate::rsm::facade::groups::GroupRouter;
@@ -55,7 +55,7 @@ async fn two_logs(gs: &[Arc<RaftFacade>], n0: u64, n1: u64) {
         let long = applied(&gs[g]) + n;
         for i in 0..n {
             let ops = json!([{"op":"put","ns":filler,"key":"k","value":i,"forever":true}]);
-            kv(&*gs[g], ops).await.expect("a put");
+            kv_done(&*gs[g], ops).await;
         }
         let end = Instant::now() + Duration::from_secs(20);
         while applied(&gs[g]) < long {
@@ -84,10 +84,11 @@ async fn pushes(r: &dyn Rsm, from: u64, to: u64) {
 /// [`pushes`] to `queue`.
 async fn pushes_to(r: &dyn Rsm, queue: &str, numbers: Range<u64>) {
     for n in numbers {
-        let out = push(r, json!([item(queue, &format!("p{}", n % 3), n)]))
-            .await
-            .expect("push");
-        assert_eq!(out[0]["status"], "queued", "{out:?}");
+        let raw = json!({ "items": [item(queue, &format!("p{}", n % 3), n)] });
+        let raw = raw.to_string().into_bytes();
+        let push = |cx: ReqCtx| r.push(cx, PushReq { raw: raw.clone() });
+        let out = until_answered(ctx(), push).await.expect("push");
+        assert_eq!(parse(&out.body)[0]["status"], "queued", "{}", out.body);
     }
 }
 
@@ -1085,6 +1086,52 @@ async fn a_position_from_before_the_queue_existed_is_not_a_place_in_another_log(
         let seen = reader.all(&router).await;
         assert_eq!(seen, (first..6).collect::<Vec<_>>(), "from {at}");
     }
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A namespace is placed in its tenant's home, as the first topic of a Kafka
+/// bucket can be, and that home has moved: its numbers begin above its log. The
+/// namespace goes on by them, also once the home has moved on. A reader that
+/// waits for one of its queues holds such a number, and so does one that reads
+/// the namespace already. Until 2026-12-30 it was taken for an entry of the log:
+/// the reader got 503, or pages without its messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_namespace_placed_in_a_home_that_moved_goes_on_by_its_numbers() {
+    let dir = scratch("feed-placed-home");
+    let gs = open_groups(&dir, 50).await;
+    let router = router_of(&gs);
+    pushes_to(&router, "orders", 0..100).await;
+    let now = json!({"queues": ["invoices"], "from": "now"});
+    let (_, early) = fed(&router, &now).await.expect("it can wait for it");
+    moves_of(&gs, "m-home", "", 0, 1).await;
+    configure(&router, "letters", "post").await;
+    pushes_to(&router, "letters", 0..4).await;
+    let (_, late) = fed(&router, &now).await.expect("it can wait for it");
+    let mut letters = Reader::asking(json!({"namespace": "post"}));
+    assert_eq!(letters.page(&router, 2).await.0, [0, 1]);
+
+    for ns in ["billing", "post"] {
+        place(&router, ns, 1).await;
+        let row = owner_row(&*gs[1], ns).await;
+        assert!(row.is_some(), "{ns} has a row of its own");
+        place(&router, ns, 1).await;
+        assert_eq!(owner_row(&*gs[1], ns).await, row, "{ns}, sent again");
+    }
+    configure(&router, "invoices", "billing").await;
+    pushes_to(&router, "invoices", 0..3).await;
+    // More than the old home had.
+    pushes_to(&router, "orders", 100..250).await;
+    for at in [early, late] {
+        let mut reader = Reader::asking(json!({"queues": ["invoices"]}));
+        reader.at = json!(at);
+        assert_eq!(reader.all(&router).await, [0, 1, 2], "from {at}");
+    }
+    assert_eq!(letters.all(&router).await, [2, 3]);
+    moves_of(&gs, "m-on", "", 1, 2).await;
+    pushes_to(&router, "letters", 4..6).await;
+    assert_eq!(letters.all(&router).await, [4, 5]);
     drop(router);
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);

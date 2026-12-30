@@ -167,7 +167,7 @@ pub(super) async fn popped(r: &dyn Rsm, queue: &str) -> Vec<String> {
 }
 
 /// KV operations `ops` through `r`, and what each of them answers.
-async fn kv_done(r: &dyn Rsm, ops: Value) -> Vec<Value> {
+pub(super) async fn kv_done(r: &dyn Rsm, ops: Value) -> Vec<Value> {
     let ops = ops.as_array().expect("ops").clone();
     let kv = |cx: ReqCtx| r.kv(cx, KvReq { ops: ops.clone() });
     until_answered(ctx(), kv).await.expect("kv").results

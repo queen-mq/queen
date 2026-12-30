@@ -455,7 +455,8 @@ pub struct OwnerRow {
 /// can hold a position of the home's log from before the namespace had a row: it
 /// waited for a queue that was not made yet. Until 2026-12-30 it was taken for a
 /// place in the log of the group that the queue was then made in, and passed the
-/// queue's messages over.
+/// queue's messages over. One that gets a row of its own in the home goes on by
+/// the home's numbers.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FeedNumbers {

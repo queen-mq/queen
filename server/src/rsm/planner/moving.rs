@@ -322,7 +322,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     }
 
     /// [`Planner::feed_numbers`], as a row says them.
-    fn feed_kept(&self, ov: &Overlay, k: &NsKey) -> Result<Option<FeedNumbers>, Refusal> {
+    pub(super) fn feed_kept(
+        &self,
+        ov: &Overlay,
+        k: &NsKey,
+    ) -> Result<Option<FeedNumbers>, Refusal> {
         let kept = self.feed_numbers(ov, k)?;
         Ok((kept != FeedNumbers::default()).then_some(kept))
     }
@@ -1569,7 +1573,9 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     /// The feed goes on by the numbers it had. What was active here had them in
     /// its row, and a part of the home that got a row of its own took the home's
     /// (its version is above a placement's, 1). What was placed here since
-    /// began at this group's floor ([`namespaces::acceptance_row`]).
+    /// began at this group's floor ([`namespaces::acceptance_row`]). A placement
+    /// of version 1 can have been in the home too, before that moved away: the
+    /// positions of its readers are below the floor then, and refused.
     ///
     /// Taken only while this group is held. Once it serves, its own rows say
     /// what lives here, and what a check has read before is old. The row of a
