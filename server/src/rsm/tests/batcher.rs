@@ -691,6 +691,28 @@ async fn a_change_that_gave_up_leaves_the_pipeline_where_it_was() {
     fx.close().await;
 }
 
+/// An entry can time out for its caller and be refused after that: nobody hears
+/// it, and nothing ever applies at its index. The driver, which holds its
+/// pipeline until that index has applied, asks where the log ends behind the
+/// entry, and plans again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_that_timed_out_and_was_never_logged_holds_nothing() {
+    let fx = FakeFixture::open("timeout-unlogged", small_pipeline(4, 100));
+    fx.fake.push_step(Step::TimeoutUnlogged);
+    let first = submit(&fx.tx, push(1, "q", "p0", &["a"])).await;
+    assert!(matches!(first, Reply::Retry { hint: None }), "{first:?}");
+
+    let retry = within(
+        "the retry",
+        Duration::from_secs(10),
+        &fx.tx,
+        push(1, "q", "p0", &["a"]),
+    )
+    .await;
+    assert_eq!(done(&retry).1, Some(1), "{retry:?}");
+    fx.close().await;
+}
+
 /// A driver that dropped its pipeline on `NotLeader` waits for the role watch
 /// to change. When the watch goes on naming this node the leader of the term
 /// it planned in, nothing else resumes it: after `STRANDED_AFTER` (5 s) it

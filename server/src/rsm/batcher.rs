@@ -2317,6 +2317,7 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
             // Set by the first start ([`RunState::check_start`]).
             next_index: 1,
             holding_until: None,
+            hold_end: None,
             paused: !role.is_leader(),
             planning_term: match role {
                 Role::Leader { term } => Some(term),
@@ -2667,8 +2668,12 @@ struct RunState<S: Store, R: Replicator> {
     next_seq: u64,
     next_index: u64,
     /// `Some(index)` while the pipeline is held on a timeout (I3): plan nothing
-    /// until the committed apply reaches this index or the role changes.
+    /// until the committed apply reaches this index, the entry turns out never
+    /// to have been logged, or the role changes.
     holding_until: Option<u64>,
+    /// Where the log ends behind the entry held on, asked when it timed out
+    /// ([`RunState::check_hold`]).
+    hold_end: Option<oneshot::Receiver<AppliedAt>>,
     /// This node is not the leader (a `NotLeader`/`OutcomeUnknown`, or a role
     /// watch that reported a follower): plan nothing until it is leader again.
     paused: bool,
@@ -4049,6 +4054,9 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                     e.fail(None);
                     let idx = e.index;
                     self.holding_until = Some(self.holding_until.map_or(idx, |h| h.max(idx)));
+                    // Nobody hears its answer any more, and a refusal is one:
+                    // the log's end behind it says whether it got there.
+                    self.hold_end = Some(self.repl.log_end());
                 }
             }
             // An entry this driver no longer holds was answered already, by
@@ -4131,6 +4139,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             e.fail(hint);
         }
         self.holding_until = None;
+        self.hold_end = None;
         self.start = None;
         self.paused = true;
         // A membership change this driver paused for (`self.quiescing`) keeps
@@ -4394,12 +4403,27 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     }
 
     /// While holding on a timeout (I3): plan again once the entry has applied.
+    ///
+    /// Or once it is known that it never will: the replicator may refuse it
+    /// after its deadline, with nobody left to hear, and nothing would ever
+    /// apply at its index. A log that ends before it, asked behind it, says so
+    /// ([`Replicator::log_end`]).
     fn check_hold(&mut self) {
         let Some(until) = self.holding_until else {
             return;
         };
         let applied = self.repl.applied_index();
         if applied < until {
+            match self.hold_end.as_mut().map(|rx| rx.try_recv()) {
+                Some(Ok(end)) if end.index < until => {
+                    self.lose_leadership(None);
+                    self.restart_while_leading("an entry that timed out never reached the log");
+                }
+                Some(Ok(_)) | Some(Err(oneshot::error::TryRecvError::Closed)) => {
+                    self.hold_end = None;
+                }
+                Some(Err(oneshot::error::TryRecvError::Empty)) | None => {}
+            }
             return;
         }
         // The held entries applied locally; they leave the pipeline. Mark
@@ -4427,6 +4451,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             return;
         }
         self.holding_until = None;
+        self.hold_end = None;
     }
 
     /// D20, §12.8: raise the cluster version to what every member reads. The
@@ -4624,6 +4649,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         if let Some(until) = self.holding_until {
             if applied >= until {
                 self.holding_until = None;
+                self.hold_end = None;
             }
         }
     }

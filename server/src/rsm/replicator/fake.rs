@@ -50,6 +50,9 @@ pub enum Step {
     /// commits and `applied_index` advances anyway, so the planner that kept
     /// it in flight sees it land.
     TimeoutThenCommit(Duration),
+    /// The caller sees `Timeout`, and the entry never reaches the log: one
+    /// refused after its caller's deadline, with nobody left to hear it.
+    TimeoutUnlogged,
 }
 
 struct Shared {
@@ -329,6 +332,10 @@ impl Replicator for FakeReplicator {
             Step::Timeout => {
                 // The entry is appended (in flight) but never committed.
                 let _index = self.append(&entry);
+                park_until(deadline).await;
+                Err(ProposeError::Timeout)
+            }
+            Step::TimeoutUnlogged => {
                 park_until(deadline).await;
                 Err(ProposeError::Timeout)
             }
