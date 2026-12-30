@@ -222,6 +222,35 @@ func TestA404IsABrokerWithoutTheFeed(t *testing.T) {
 	}
 }
 
+func TestProbeAsksAboutTheQueuesTheReaderReads(t *testing.T) {
+	for _, c := range []struct {
+		o    Options
+		want map[string]interface{}
+	}{
+		{Options{Queues: []string{"orders", "inv*"}}, map[string]interface{}{"queues": []interface{}{"orders", "inv*"}}},
+		{Options{Queues: []string{"invoices"}, Namespace: "billing"},
+			map[string]interface{}{"queues": []interface{}{"invoices"}, "namespace": "billing"}},
+		// A namespace alone: its queues live together, and the call says which.
+		{Options{Namespace: "billing"}, map[string]interface{}{"namespace": "billing"}},
+		// Neither: every queue, by a pattern.
+		{Options{}, map[string]interface{}{"queues": []interface{}{"*"}}},
+	} {
+		http := &fakeHTTP{answers: []interface{}{page(nil, 7, true, 6)}}
+		r, err := NewReader(http, nil, "http", c.o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := r.Probe(context.Background())
+		if err != nil || p.Next != 7 {
+			t.Fatal(p, err)
+		}
+		c.want["from"], c.want["maxWaitMs"], c.want["maxRecords"] = "now", 0.0, 1.0
+		if !reflect.DeepEqual(http.calls[0], c.want) {
+			t.Errorf("%+v: asked %v, want %v", c.o, http.calls[0], c.want)
+		}
+	}
+}
+
 func TestFNV1a32IsTheBrokersHash(t *testing.T) {
 	if FNV1a32("") != 0x811c9dc5 || FNV1a32("a") != 0xe40c292c || FNV1a32("foobar") != 0xbf9cf968 {
 		t.Fatal(FNV1a32(""), FNV1a32("a"), FNV1a32("foobar"))

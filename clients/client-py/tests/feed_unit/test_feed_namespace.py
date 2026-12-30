@@ -18,7 +18,7 @@ from queen.streams import POSITION_NAMESPACE, Stream, position_namespace_of, que
 from queen.streams.runtime.feed.query import require_namespace
 from queen.streams.runtime.feed.state import shard_of
 
-from .fake_broker import FakeBroker, fake_queen, fast, until
+from .fake_broker import FakeBroker, Refused, fake_queen, fast, quiet, until
 
 
 class _CaptureHttp:
@@ -52,7 +52,13 @@ async def test_feed_reader_includes_namespace_only_when_non_empty_and_sets_route
     await scoped.probe()
     await scoped.read(wait_millis=0)
 
-    assert http.calls[0]["body"] == {"from": "now", "maxWaitMs": 0, "maxRecords": 1, "namespace": "billing"}
+    assert http.calls[0]["body"] == {
+        "from": "now",
+        "maxWaitMs": 0,
+        "maxRecords": 1,
+        "namespace": "billing",
+        "queues": ["orders*"],
+    }
     assert http.calls[0]["kwargs"].get("route") == RouteHint(namespace="billing")
     assert http.calls[1]["body"]["namespace"] == "billing"
     assert http.calls[1]["body"]["queues"] == ["orders*"]
@@ -76,6 +82,70 @@ async def test_feed_reader_includes_namespace_only_when_non_empty_and_sets_route
     globs = FeedReader(http3, lambda _u: http3, "http", queues=["orders*", "q?"])
     await globs.probe()
     assert "route" not in http3.calls[0]["kwargs"]
+
+
+@pytest.mark.asyncio
+async def test_probe_asks_about_the_queues_the_reader_reads():
+    async def probed(**options):
+        http = _CaptureHttp()
+        await FeedReader(http, lambda _u: http, "http", **options).probe()
+        return http.calls[0]["body"]
+
+    nothing = {"from": "now", "maxWaitMs": 0, "maxRecords": 1}
+    assert await probed(queues=["orders", "inv*"]) == {**nothing, "queues": ["orders", "inv*"]}
+    assert await probed(queues=["invoices"], namespace="billing") == {
+        **nothing,
+        "queues": ["invoices"],
+        "namespace": "billing",
+    }
+    # A namespace alone: its queues live together, and the call says which.
+    assert await probed(namespace="billing") == {**nothing, "namespace": "billing"}
+    # Neither: every queue, by a pattern.
+    assert await probed() == {**nothing, "queues": ["*"]}
+
+
+@pytest.mark.asyncio
+async def test_run_fails_at_its_start_when_the_queues_live_in_two_sub_clusters():
+    b = FakeBroker()
+    q = fake_queen(b)
+    b.push({"queue": "orders", "partition": "c1", "data": {"n": 1}})
+
+    # As the broker: refused when a pattern, or no queue at all, selects one
+    # that lives elsewhere. A call that asks for a position alone is not.
+    async def refuse(path, body):
+        if path != "/api/v1/feed" or body.get("namespace"):
+            return
+        queues = body.get("queues")
+        if queues is None and body["from"] == "now" and body["maxWaitMs"] == 0:
+            return
+        if queues is None or any(c in name for name in queues for c in "*?"):
+            err = Refused("queue invoices of namespace billing lives in another sub-cluster", 400)
+            err.code = "cross_namespace"
+            raise err
+
+    q.http.post_hook = refuse
+
+    async def started(**source):
+        stream = Stream.from_feed(q, from_="earliest", **source).to(q.queue("out"))
+        return await stream.run(query_id="q1", **quiet(**fast()))
+
+    for source in ({}, {"queues": ["inv*"]}, {"queues": ["orders", "inv*"]}):
+        runner = None
+        try:
+            with pytest.raises(Refused) as refused:
+                runner = await started(**source)
+        finally:
+            if runner is not None:
+                await runner.stop()
+        assert (refused.value.status, refused.value.code) == (400, "cross_namespace")
+    # It stopped before it took a lock or wrote anything.
+    assert b.locks == {} and b.txns == []
+
+    runner = await started(queues=["orders"])
+    try:
+        await until(lambda: len(b.messages("out")) == 1, 3000, "a stream over one sub-cluster")
+    finally:
+        await runner.stop()
 
 
 # ---------------------------------------------------------------------------

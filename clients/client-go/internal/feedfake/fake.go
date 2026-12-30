@@ -127,6 +127,9 @@ type Broker struct {
 	ephSeq    int
 	// NoFeed: POST /api/v1/feed answers 404 (a broker older than the feed).
 	NoFeed bool
+	// RefuseFeed: a feed call it names a code for is answered 400 with that
+	// code. Set it before the first client call.
+	RefuseFeed func(body map[string]interface{}) string
 	// NoLinks: a transaction with a link op answers 400 bad_request (a broker
 	// older than links). Set it before the first client call.
 	NoLinks bool
@@ -993,7 +996,7 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cut := b.cut[client]
-	noFeed := b.NoFeed
+	noFeed, refuseFeed := b.NoFeed, b.RefuseFeed
 	b.mu.Unlock()
 	if cut {
 		drop(w)
@@ -1024,6 +1027,12 @@ func (b *Broker) serve(w http.ResponseWriter, r *http.Request) {
 		if noFeed {
 			send(404, map[string]interface{}{"error": "Not Found"})
 			return
+		}
+		if refuseFeed != nil {
+			if code := refuseFeed(body); code != "" {
+				send(400, map[string]interface{}{"error": "refused: " + code, "code": code})
+				return
+			}
 		}
 		b.mu.Lock()
 		ans := b.read(r.Context(), body, false)

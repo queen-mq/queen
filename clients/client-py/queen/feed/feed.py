@@ -487,10 +487,18 @@ class FeedReader:
 
     async def probe(self) -> Dict[str, Any]:
         """One call that reads nothing (from 'now') and leaves the reader where it
-        is: it raises what a read would, a broker without the feed included."""
+        is: it raises what a read would, a broker without the feed and queues that
+        live in two sub-clusters included."""
         body: Dict[str, Any] = {"from": "now", "maxWaitMs": 0, "maxRecords": 1}
-        if self._opts["namespace"]:
-            body["namespace"] = self._opts["namespace"]
+        o = self._opts
+        if o["namespace"]:
+            body["namespace"] = o["namespace"]
+        if o["queues"]:
+            body["queues"] = o["queues"]
+        elif not o["namespace"]:
+            # All of them, by a pattern: a call without queues asks for a position
+            # alone, and is answered also when a read of every queue is refused.
+            body["queues"] = ["*"]
         answer = await self._post(body, 10000)
         return answer if isinstance(answer, dict) else {}
 

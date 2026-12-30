@@ -2327,3 +2327,55 @@ async fn namespaced_feed_runner_and_view_scope_kv_locks_feed_and_query_queue() {
         "must not touch default-namespace query queue"
     );
 }
+
+#[tokio::test]
+async fn a_stream_over_two_sub_clusters_fails_at_its_start() {
+    use crate::feed::FeedFrom;
+    use crate::namespace_router::mock_http::{MockAction, MockServer};
+
+    // As the broker: refused when a pattern, or no queue at all, selects one
+    // that lives elsewhere. A call that asks for a position alone is not.
+    let srv = MockServer::start(|hit| {
+        if hit.route() != "/api/v1/feed" {
+            return MockAction::json(500, r#"{"error":"past the probe"}"#);
+        }
+        let body = hit.json();
+        let queues = body["queues"].as_array();
+        let position_only = body["from"] == "now" && body["maxWaitMs"] == 0 && queues.is_none();
+        let by_pattern = queues.is_none_or(|names| {
+            names.iter().any(|q| q.as_str().unwrap().contains(['*', '?']))
+        });
+        if body.get("namespace").is_none() && by_pattern && !position_only {
+            return MockAction::json(
+                400,
+                r#"{"error":"queue invoices of namespace billing lives in another sub-cluster","code":"cross_namespace"}"#,
+            );
+        }
+        MockAction::ok(r#"{"entries":[],"next":2,"caughtUp":true}"#)
+    })
+    .await;
+    let q = Queen::connect_to(srv.url()).unwrap();
+    let mut asked = Vec::new();
+    for queues in [&[][..], &["inv*"], &["orders", "inv*"], &["orders"]] {
+        let source = FeedSource::new()
+            .queues(queues.iter().copied())
+            .from(FeedFrom::Earliest);
+        let err = Stream::from_feed(&q, source)
+            .to("out")
+            .run(FeedRunOptions::new("q1"))
+            .await
+            .expect_err("run() fails");
+        let past_the_probe = srv.take_hits().iter().any(|h| h.route() != "/api/v1/feed");
+        let says_why = err.to_string().contains("lives in another sub-cluster");
+        asked.push((
+            err.code().map(|c| c.as_str().to_string()),
+            says_why,
+            past_the_probe,
+        ));
+    }
+    // Refused by the first call, before it took a lock or read its position.
+    let refused = (Some("cross_namespace".to_string()), true, false);
+    assert_eq!(asked[..3], [refused.clone(), refused.clone(), refused]);
+    // Queues of one sub-cluster: the stream goes on.
+    assert!(asked[3].2, "{:?}", asked[3]);
+}

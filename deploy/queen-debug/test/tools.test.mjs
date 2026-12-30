@@ -260,6 +260,32 @@ test('with only the last leader left, a message that is not there is not found',
   assert.match(r.searched, /all 1 messages/)
 })
 
+test('a search over several sub-clusters goes by the lists', async () => {
+  const listed = []
+  const s = serverOn(fixture, {
+    overrides: (u) => {
+      if (u.pathname === '/api/v1/feed') {
+        return { status: 400, body: JSON.stringify({ error: 'queue invoices of namespace billing lives in another sub-cluster', code: 'cross_namespace' }) }
+      }
+      if (u.pathname !== '/api/v1/messages') return null
+      const queue = u.searchParams.get('queue')
+      listed.push(queue)
+      return { body: JSON.stringify({ messages: queue === 'dbg.payments' ? [paymentRow(1, 'IT'), paymentRow(3, 'FR')] : [] }) }
+    },
+  })
+  const r = (await s.call('find_messages', { where: "data.country = 'IT'" })).json
+  assert.deepEqual(r.messages.map((m) => m.transactionId), ['payment-1'])
+  assert.equal(r.complete, true)
+  assert.ok(listed.length > 1, 'every queue is searched')
+  assert.match(r.notes.join(' '), /several sub-clusters/)
+  assert.doesNotMatch(r.notes.join(' '), /needs a follower/)
+
+  // A search without the queue finds one message the same way.
+  const one = (await s.call('get_message', { transactionId: 'payment-3' })).json
+  assert.equal(one.found, true)
+  assert.match(one.notes.join(' '), /several sub-clusters/)
+})
+
 test('a majority down is critical, and names the runbook', async () => {
   const s = serverOn(fixture, {
     overrides: (u) => {

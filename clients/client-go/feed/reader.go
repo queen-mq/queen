@@ -512,20 +512,22 @@ func mustJSON(c Condition) []byte {
 }
 
 // Probe is one call that reads nothing (from "now") and leaves the reader
-// where it is. It fails as a read would, a broker without the feed included,
-// and answers the page (Next is the position a read from "now" starts at).
+// where it is. It fails as a read would, a broker without the feed and queues
+// that live in two sub-clusters included, and answers the page (Next is the
+// position a read from "now" starts at).
 func (r *Reader) Probe(ctx context.Context) (Page, error) {
-	payload := []byte(`{"from":"now","maxWaitMs":0,"maxRecords":1}`)
+	body := jsv.Ordered{{K: "from", V: "now"}, {K: "maxWaitMs", V: 0.0}, {K: "maxRecords", V: 1.0}}
 	if r.namespace != "" {
-		body := jsv.Ordered{
-			{K: "from", V: "now"},
-			{K: "maxWaitMs", V: 0.0},
-			{K: "maxRecords", V: 1.0},
-			{K: "namespace", V: r.namespace},
-		}
-		payload = jsv.MustMarshal(body)
+		body = append(body, jsv.Pair{K: "namespace", V: r.namespace})
 	}
-	raw, err := r.post(ctx, payload, 10*time.Second)
+	if r.queues != nil {
+		body = append(body, jsv.Pair{K: "queues", V: r.queues})
+	} else if r.namespace == "" {
+		// All of them, by a pattern: a call without queues asks for a position
+		// alone, and is answered also when a read of every queue is refused.
+		body = append(body, jsv.Pair{K: "queues", V: []string{"*"}})
+	}
+	raw, err := r.post(ctx, jsv.MustMarshal(body), 10*time.Second)
 	if err != nil {
 		return Page{}, err
 	}

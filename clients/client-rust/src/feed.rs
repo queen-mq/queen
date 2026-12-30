@@ -902,8 +902,9 @@ impl FeedReader {
     }
 
     /// One call that reads nothing (from `now`) and leaves the reader where
-    /// it is: it fails as a read would, a broker without the feed included.
-    /// The broker's answer (its `next` is where `now` is).
+    /// it is: it fails as a read would, a broker without the feed and queues
+    /// that live in two sub-clusters included. The broker's answer (its `next`
+    /// is where `now` is).
     pub async fn probe(&mut self) -> Result<Value> {
         let mut payload = Map::new();
         payload.insert("from".into(), Value::String("now".into()));
@@ -911,6 +912,18 @@ impl FeedReader {
         payload.insert("maxRecords".into(), Value::from(1));
         if let Some(ns) = &self.namespace {
             payload.insert("namespace".into(), Value::String(ns.clone()));
+        }
+        match &self.queues {
+            Some(q) => {
+                payload.insert("queues".into(), json!(q));
+            }
+            // All of them, by a pattern: a call without queues asks for a
+            // position alone, and is answered also when a read of every queue
+            // is refused.
+            None if self.namespace.is_none() => {
+                payload.insert("queues".into(), json!(["*"]));
+            }
+            None => {}
         }
         let body = self
             .post(&Value::Object(payload), Duration::from_secs(10))
@@ -1524,11 +1537,47 @@ mod tests {
         assert_eq!(hits.len(), 4);
         assert_eq!(
             hits[0].json(),
-            json!({"from": "now", "maxWaitMs": 0, "maxRecords": 1, "namespace": "billing"})
+            json!({"from": "now", "maxWaitMs": 0, "maxRecords": 1, "namespace": "billing",
+                   "queues": ["invoices"]})
         );
         assert_eq!(hits[1].json()["namespace"], "billing");
         assert_eq!(hits[1].json()["queues"], json!(["invoices"]));
         assert!(hits[2].json().get("namespace").is_none());
         assert!(hits[3].json().get("namespace").is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_asks_about_the_queues_the_reader_reads() {
+        use crate::namespace_router::mock_http::{MockAction, MockServer};
+        use crate::Queen;
+
+        let srv =
+            MockServer::start(|_| MockAction::ok(r#"{"entries":[],"next":7,"caughtUp":true}"#))
+                .await;
+        let q = Queen::connect_to(srv.url()).unwrap();
+        for (options, asked) in [
+            (
+                FeedOptions::new().queues(["orders", "inv*"]),
+                json!({"queues": ["orders", "inv*"]}),
+            ),
+            (
+                FeedOptions::new().queues(["invoices"]).namespace("billing"),
+                json!({"queues": ["invoices"], "namespace": "billing"}),
+            ),
+            // A namespace alone: its queues live together, and the call says which.
+            (
+                FeedOptions::new().namespace("billing"),
+                json!({"namespace": "billing"}),
+            ),
+            // Neither: every queue, by a pattern.
+            (FeedOptions::new(), json!({"queues": ["*"]})),
+        ] {
+            let mut want = json!({"from": "now", "maxWaitMs": 0, "maxRecords": 1});
+            for (k, v) in asked.as_object().unwrap() {
+                want[k] = v.clone();
+            }
+            q.feed(options).unwrap().probe().await.unwrap();
+            assert_eq!(srv.take_hits()[0].json(), want);
+        }
     }
 }

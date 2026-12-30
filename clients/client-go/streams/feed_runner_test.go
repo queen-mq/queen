@@ -197,6 +197,44 @@ func TestFeedABrokerWithoutTheFeedFailsRun(t *testing.T) {
 	}
 }
 
+func TestFeedOverTwoSubClustersFailsAtItsStart(t *testing.T) {
+	h := newHarness(t)
+	h.push("orders", "c1", m("n", 1.0))
+	// As the broker: refused when a pattern, or no queue at all, selects one
+	// that lives elsewhere. A call that asks for a position alone is not.
+	h.b.RefuseFeed = func(body map[string]interface{}) string {
+		queues, named := body["queues"].([]interface{})
+		positionOnly := body["from"] == "now" && body["maxWaitMs"] == 0.0 && !named
+		byPattern := !named
+		for _, q := range queues {
+			byPattern = byPattern || strings.ContainsAny(q.(string), "*?")
+		}
+		if body["namespace"] == nil && byPattern && !positionOnly {
+			return "cross_namespace"
+		}
+		return ""
+	}
+	q := h.client("queen")
+	started := func(queues ...string) error {
+		return h.runErr(streams.FromFeed(q, streams.FeedSource{Queues: queues, From: "earliest"}).
+			To(q.Queue("out")), quiet(fast(streams.FeedRunOptions{QueryID: "q1"})))
+	}
+	for _, queues := range [][]string{nil, {"inv*"}, {"orders", "inv*"}} {
+		var refused *feed.StatusError
+		if err := started(queues...); !errors.As(err, &refused) || refused.Status != 400 || refused.Code != "cross_namespace" {
+			t.Fatalf("%v: %v", queues, err)
+		}
+	}
+	// It stopped before it took a lock or wrote anything.
+	if h.b.LockIn("", "queen-feed/q1") != nil || h.b.Applied() != 1 {
+		t.Fatal(h.b.LockIn("", "queen-feed/q1"), h.b.Applied())
+	}
+	if err := started("orders"); err != nil {
+		t.Fatal(err)
+	}
+	until(t, func() bool { return h.count("out") == 1 }, 0, "a stream over one sub-cluster")
+}
+
 func TestFeedACycleErrorWithNoHookIsSaidOnStderr(t *testing.T) {
 	h := newHarness(t)
 	q := h.client("queen")

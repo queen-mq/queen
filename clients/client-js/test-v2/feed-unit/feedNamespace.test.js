@@ -102,6 +102,62 @@ describe('FeedReader — namespace wire contract', () => {
     await globOnly.close()
     assert.equal(calls[4].reqOpts, null)
   })
+
+  it('probe() asks about the queues the reader reads', async () => {
+    let asked = null
+    const http = {
+      async post(_path, body) {
+        asked = JSON.parse(JSON.stringify(body))
+        return { entries: [], next: 1, caughtUp: true, applied: 0, resolvedTs: '2026-11-06T09:00:00.000Z' }
+      },
+      async destroy() {}
+    }
+    const probed = async (options) => {
+      const r = new FeedReader(http, () => http, 'http', options)
+      await r.probe()
+      await r.close()
+      return asked
+    }
+    const nothing = { from: 'now', maxWaitMs: 0, maxRecords: 1 }
+    assert.deepEqual(await probed({ queues: ['orders', 'inv*'] }), { ...nothing, queues: ['orders', 'inv*'] })
+    assert.deepEqual(await probed({ queues: ['invoices'], namespace: 'billing' }), { ...nothing, queues: ['invoices'], namespace: 'billing' })
+    // A namespace alone: its queues live together, and the call says which.
+    assert.deepEqual(await probed({ namespace: 'billing' }), { ...nothing, namespace: 'billing' })
+    // Neither: every queue, by a pattern.
+    assert.deepEqual(await probed({}), { ...nothing, queues: ['*'] })
+  })
+
+  it('run() fails at its start, with the code, when the queues live in two sub-clusters', async () => {
+    const b = fakeBroker()
+    const queen = fakeQueen(b)
+    b.push({ queue: 'orders', partition: 'c1', data: { n: 1 } })
+    // As the broker: refused when a pattern, or no queue at all, selects one
+    // that lives elsewhere. A call that asks for a position alone is not.
+    const read = b.read
+    b.read = async (body, again) => {
+      const positionOnly = body.from === 'now' && !body.maxWaitMs && !body.queues
+      const byPattern = !body.queues || body.queues.some((q) => /[*?]/.test(q))
+      if (!body.namespace && byPattern && !positionOnly) {
+        throw Object.assign(new Error('queue invoices of namespace billing lives in another sub-cluster'), { status: 400, code: 'cross_namespace' })
+      }
+      return read(body, again)
+    }
+    const started = async (source) => {
+      const runner = await Stream.fromFeed(queen, { ...source, from: 'earliest' })
+        .to(queen.queue('out'))
+        .run({ queryId: 'q1', waitMillis: 20, commitEveryMillis: 0, onError: () => {} })
+      cleanups.push(() => runner.stop())
+    }
+    for (const source of [{}, { queues: ['inv*'] }, { queues: ['orders', 'inv*'] }]) {
+      await assert.rejects(() => started(source), { status: 400, code: 'cross_namespace' }, JSON.stringify(source))
+    }
+    // It stopped before it took a lock or wrote anything.
+    assert.equal(b.lockCalls.length, 0)
+    assert.equal(b.txns.length, 0)
+
+    await started({ queues: ['orders'] })
+    await until(() => b.messages('out').length === 1, 3000, 'a stream over one sub-cluster')
+  })
 })
 
 describe('FeedRunner & FeedView — full namespace isolation (queen-feed.<ns> + queen-locks.<ns>)', () => {

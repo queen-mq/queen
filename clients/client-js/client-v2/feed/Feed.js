@@ -334,11 +334,16 @@ export class FeedReader {
 
   /**
    * One call that reads nothing (from 'now') and leaves the reader where it
-   * is: it throws what a read would, a broker without the feed included.
+   * is: it throws what a read would, a broker without the feed and queues that
+   * live in two sub-clusters included.
    */
   async probe() {
     const body = { from: 'now', maxWaitMs: 0, maxRecords: 1 }
     if (this.#opts.namespace) body.namespace = this.#opts.namespace
+    if (this.#opts.queues) body.queues = this.#opts.queues
+    // All of them, by a pattern: a call without queues asks for a position
+    // alone, and is answered also when a read of every queue is refused.
+    else if (!this.#opts.namespace) body.queues = ['*']
     return this.#post(body, 10000)
   }
 

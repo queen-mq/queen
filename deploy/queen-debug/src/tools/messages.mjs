@@ -10,6 +10,7 @@ const FEED_MAX_PAGES = 40
 const FEED_BUDGET_MS = 10_000
 const LIST_PAGE = 1_000
 const NO_FOLLOWER_NOTE = 'The log search needs a follower and none answered, so this read the message lists instead, newest first.'
+const SUB_CLUSTERS_NOTE = 'These queues live in several sub-clusters, so the message lists were searched instead of the feed.'
 const HIDDEN_NOTE = 'Message bodies and headers are hidden. An operator turns them on with QUEEN_DEBUG_READ_MESSAGES.'
 const ALL_TIME = '1970-01-01T00:00:00Z'
 
@@ -86,6 +87,7 @@ export function messageTools({ cluster, guard }) {
    * The same search over the message lists, judged here by the console's copy
    * of the broker's where rules. The broker serves the feed from followers
    * only, so when the one node left was the leader this is the way to search.
+   * So it is for queues of several sub-clusters: a feed reads one, a list all.
    */
   async function scanLists({ queues, partitions, where, since, limit }) {
     const { conds, error } = parseWhere(whereOf(where))
@@ -137,7 +139,9 @@ export function messageTools({ cluster, guard }) {
     try {
       return await scanFeed(request)
     } catch (e) {
-      if (!(e instanceof BrokerError) || !['unavailable', 'wrong_node'].includes(e.kind)) throw e
+      if (!(e instanceof BrokerError)) throw e
+      if (e.code === 'cross_namespace') return { ...await scanLists(request), subClusters: true }
+      if (!['unavailable', 'wrong_node'].includes(e.kind)) throw e
       return scanLists(request)
     }
   }
@@ -148,7 +152,7 @@ export function messageTools({ cluster, guard }) {
     }
     return scan.complete ? 'the whole log this node holds' : `up to position ${scan.reachedPosition} of ${scan.applied ?? '?'}. Narrow it with queue, partition or since.`
   }
-  const scanNotes = (scan) => (scan?.via === 'list' ? [NO_FOLLOWER_NOTE] : [])
+  const scanNotes = (scan) => (scan?.via === 'list' ? [scan.subClusters ? SUB_CLUSTERS_NOTE : NO_FOLLOWER_NOTE] : [])
 
   const getMessage = {
     name: 'get_message',
