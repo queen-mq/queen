@@ -386,9 +386,15 @@ async def test_a_window_on_a_quiet_feed_closes_on_time_the_runner_moves_the_brok
     queen = fake_queen(b)
     at(b, 5000); b.push({"queue": "orders", "partition": "c1", "data": {}})
     at(b, 6000); b.push({"queue": "orders", "partition": "c1", "data": {}})
+    # Every write moves the broker's clock, so the tick must be the only one left
+    # once the messages are committed: no position commit (it falls due when the
+    # clock jumps) and no lock renewal while the test runs. A slow machine wrote one
+    # of those after the clock passed 60,000, and the window closed with no tick.
     runner = await (Stream.from_feed(queen, from_="earliest").window_tumbling(seconds=60).aggregate({"count": lambda: 1})
-                    .to(queen.queue("counts")).run(query_id="quiet", **fast(now=lambda: b.now_ms)))
-    await until(lambda: runner.metrics()["entriesRead"] >= 2)
+                    .to(queen.queue("counts")).run(query_id="quiet", **fast(
+                        now=lambda: b.now_ms, position_commit_millis=3_600_000, lock_ttl="1h")))
+    # Read and committed: the commit of the two messages is a write too.
+    await until(lambda: (b.kv_value(POSITION_NAMESPACE, "quiet") or {}).get("position", 0) >= 2)
     # Nothing more is written: only time passes.
     at(b, 59500)
     await wait(100)

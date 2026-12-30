@@ -325,7 +325,9 @@ describe('Lock handle', () => {
     await withAnsweringServer(answer, async (queen, hits) => {
       const lock = queen.lock('job', { ttl: '2s', renewEvery: '40ms' })
       await lock.acquire()
-      await new Promise(r => setTimeout(r, 150))
+      // Two renews 40 ms apart, not a third of the lifetime (667 ms) apart. A busy
+      // machine gets a second for them, and those at 667 ms would need 1.3.
+      for (const end = performance.now() + 1000; lock.token < 3 && performance.now() < end;) await new Promise(r => setTimeout(r, 5))
       const renews = hits.map(opOf).filter(op => op.op === 'renew')
       assert.ok(renews.length >= 2, `renewed in the background (${renews.length} renews)`)
       assert.deepEqual(renews.slice(0, 2).map(op => op.token), [1, 2], 'each renew carries the token of the one before')
