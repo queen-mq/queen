@@ -107,7 +107,9 @@ const AUTH = "server/src/auth.rs";
 // /api/v1/namespaces`) is `any-role`, a level of its own, because a client
 // with a write-only token must read it to know where to push; one namespace's
 // row is read-only.
-const ACCESS_FINGERPRINT = "b03492f1a5801da6";
+// 2026-12-30, later: the rule reads the path with its escapes decoded, as the
+// adapter does. No published path has one, so nothing changes here.
+const ACCESS_FINGERPRINT = "14f2007aaf01fe16";
 
 /** PLAN_PG_CONNECTORS.md — the connectors config surface (feature `pg`). */
 function isConnectorsPath(path) {

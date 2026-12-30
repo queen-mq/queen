@@ -94,6 +94,34 @@ pub fn txn_hash128(txn: &str) -> [u8; 16] {
 static LAST_MS: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Percent-decode one path segment (`%3A` → `:`, `%2F` → `/`) the way axum's
+/// `Path` decodes the segments of the routes the router names: a `%` decodes
+/// only before two hex digits and is otherwise kept as it stands, and `+`
+/// stays `+` (a space is `+` only in a query string). One function for the
+/// adapter that matches a path (`phase2/reads.rs`) and for the access level the
+/// path asks for (`auth.rs`): the two must read it alike.
+pub fn pct_decode(segment: &str) -> String {
+    if !segment.contains('%') {
+        return segment.to_string();
+    }
+    let hex = |c: u8| (c as char).to_digit(16);
+    let b = segment.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn json_escape_into(out: &mut String, s: &str) {
     // Byte-scan fast path: every byte needing an escape ('"', '\\', <0x20) is
     // ASCII, and multi-byte UTF-8 units are all >= 0x80, so splitting the string

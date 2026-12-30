@@ -403,6 +403,18 @@ pub fn route_access_level(method: &Method, path: &str) -> AccessLevel {
     use AccessLevel::*;
     let m = method.as_str();
 
+    // The level is the one of the route that answers, and the adapter behind
+    // the router decodes a path's segments before it matches them
+    // (`phase2/reads.rs`, `api_dynamic`): `DELETE
+    // /api/v1/resources/%71ueues/orders` deletes the queue.
+    let decoded: String;
+    let path = if path.contains('%') {
+        decoded = crate::util::pct_decode(path);
+        decoded.as_str()
+    } else {
+        path
+    };
+
     // -------- PUBLIC (health / metrics / static) --------
     // RUSTFIX item 7: /status is NOT public (C++ had no /status branch); it is
     // demoted to READ_ONLY below so broker info is not served unauthenticated.
@@ -1445,6 +1457,45 @@ mod tests {
         assert_eq!(
             route_access_level(&Method::POST, "/api/v1/clusters"),
             AccessLevel::ReadWrite
+        );
+    }
+
+    /// The adapter behind the router decodes a path's segments before it
+    /// matches them, so a route is reached with any letter of it escaped, and
+    /// each spelling must ask for what the plain one asks. Until 2026-12-30 it
+    /// did not: `DELETE /api/v1/resources/%71ueues/orders` deleted the queue
+    /// for a read-write token.
+    #[test]
+    fn a_route_spelled_with_an_escape_asks_for_the_same_level() {
+        let routes = [
+            (Method::DELETE, "/api/v1/resources/queues/orders"),
+            (Method::DELETE, "/api/v1/consumer-groups/billing"),
+            (
+                Method::DELETE,
+                "/api/v1/consumer-groups/billing/queues/orders",
+            ),
+            (Method::GET, "/api/v1/messages/p1/t1"),
+            (Method::PUT, "/api/v1/namespaces/billing"),
+        ];
+        for (method, plain) in routes.iter().chain(&CLUSTER_ROUTES) {
+            let level = route_access_level(method, plain);
+            for (i, c) in plain.char_indices().skip(1) {
+                let escaped = format!("{}%{:02X}{}", &plain[..i], c as u32, &plain[i + 1..]);
+                assert_eq!(
+                    route_access_level(method, &escaped),
+                    level,
+                    "{method} {escaped}"
+                );
+            }
+        }
+        // The escapes of a name change nothing.
+        assert_eq!(
+            route_access_level(&Method::DELETE, "/api/v1/resources/queues/a%2Fb%25"),
+            AccessLevel::Admin
+        );
+        assert_eq!(
+            route_access_level(&Method::GET, "/api/v1/kv/orders/a%2Fb"),
+            AccessLevel::ReadOnly
         );
     }
 
