@@ -8,8 +8,9 @@
 
 use super::super::cross_sim::{configure, place};
 use super::*;
+use crate::namespaces::feed_floor;
 use crate::rsm::catalog::MoveRow;
-use crate::rsm::moving::{OwnerRow, OwnerState};
+use crate::rsm::moving::{FeedNumbers, OwnerRow, OwnerState};
 use crate::rsm::planner::catalog::CatalogOp;
 use crate::rsm::store::TypedReads;
 
@@ -58,6 +59,17 @@ async fn check(gs: &[Arc<RaftFacade>], me: usize, moves: &[MoveRow]) -> mover::R
     mover::check_after_restore(g, g, me, moves, &of, &others(gs, me), &|_| false)
         .await
         .unwrap_or_else(|e| panic!("check: {} {}", e.code, e.message))
+}
+
+/// The row, at `version`, of a namespace that was placed in group 1.
+fn placed_in_1(version: u64) -> OwnerRow {
+    OwnerRow {
+        feed: Some(FeedNumbers {
+            start: feed_floor(1),
+            ..Default::default()
+        }),
+        ..OwnerRow::active(1, version)
+    }
 }
 
 /// Whether group `g` has a queue named `queue`.
@@ -149,13 +161,19 @@ async fn a_restored_group_serves_what_was_placed_there_after_its_backup() {
     let r = router_of(&gs);
     place(&r, "billing", 1).await;
     drop(r);
+    let row = owner_row(&*gs[1], "billing").await;
+    assert_eq!(row, Some(placed_in_1(1)), "as it was placed");
 
     let gs = restored(gs, &dir, 1, &backup).await;
     assert_eq!(owner_row(&*gs[1], "billing").await, None, "an older backup");
     let out = check(&gs, 1, &[]).await;
     assert_eq!(out, mover::RestoreChecked::default());
     let row = owner_row(&*gs[1], "billing").await;
-    assert_eq!(row, Some(OwnerRow::active(1, 1)), "as the home names it");
+    assert_eq!(
+        row,
+        Some(placed_in_1(1)),
+        "as the home names it, and as it was"
+    );
 
     let r = router_of(&gs);
     configure(&r, "orders", "billing").await;
@@ -366,8 +384,16 @@ async fn a_placement_from_a_check_is_taken_only_while_the_group_is_held() {
     for (version, then) in [(3, 3), (2, 3), (4, 4)] {
         write(g, placed(version)).await.expect("an answer");
         let row = owner_row(g, "billing").await;
-        assert_eq!(row, Some(OwnerRow::active(1, then)), "sent: {version}");
+        assert_eq!(row, Some(placed_in_1(then)), "sent: {version}");
     }
+    // What the backup has of it as active goes on by the numbers that it had:
+    // none, when it was placed by a release before 2026-12-30.
+    gs[1].release_restore_hold();
+    set_owner_row(&gs[1], "billing", |_| Some(json!({"group": 1}))).await;
+    gs[1].hold_for_restore();
+    write(g, placed(5)).await.expect("an answer");
+    let row = owner_row(g, "billing").await;
+    assert_eq!(row, Some(OwnerRow::active(1, 5)), "by its own numbers");
     for state in [OwnerState::Arriving, OwnerState::Frozen, OwnerState::Moved] {
         let of_a_move = OwnerRow {
             state: Some(state),

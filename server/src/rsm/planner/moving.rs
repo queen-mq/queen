@@ -321,6 +321,12 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         Ok(FeedNumbers::of(row.as_ref(), home.as_ref()))
     }
 
+    /// [`Planner::feed_numbers`], as a row says them.
+    fn feed_kept(&self, ov: &Overlay, k: &NsKey) -> Result<Option<FeedNumbers>, Refusal> {
+        let kept = self.feed_numbers(ov, k)?;
+        Ok((kept != FeedNumbers::default()).then_some(kept))
+    }
+
     /// The effects that write owner row `row` alone: a row whose state, and
     /// so the namespace's flag, stays as it is. The numbers of its feed stay
     /// too, unless `row` says others.
@@ -333,8 +339,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         let key = namespaces::namespace_key(&k.namespace);
         let mut row = row.cloned();
         if let Some(r) = row.as_mut().filter(|r| r.feed.is_none()) {
-            let kept = self.feed_numbers(ov, k)?;
-            r.feed = (kept != FeedNumbers::default()).then_some(kept);
+            r.feed = self.feed_kept(ov, k)?;
         }
         let op = match &row {
             Some(r) => KvOp::Put {
@@ -1000,12 +1005,15 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         }
         let numbers = if arriving.undoes.is_some() {
             // The rows were here all along, in the same log. Nobody can tell
-            // which positions the lost group gave: these begin above them, at
-            // this group's clock, as its KV versions do.
+            // which positions the lost group gave after `end`: one for each
+            // entry of its log, so fewer than the floors of two groups are
+            // apart. These begin above them, and not below this group's clock,
+            // as its KV versions do.
             let before = arriving.feed.unwrap_or_default();
             let end = before.end.map(|e| e.position);
+            let above = end.map_or(0, |e| e + (1 << namespaces::PID_GROUP_SHIFT));
             FeedNumbers {
-                start: end.unwrap_or(0).max(self.now_us.max(0) as u64) + 1,
+                start: above.max(self.now_us.max(0) as u64) + 1,
                 first: before.first,
                 from: before.from,
                 back: match end {
@@ -1436,6 +1444,13 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             ));
         }
         let feed = self.feed_numbers(ov, &k)?;
+        let mut position =
+            feed.start + self.reads().applied_index().map_err(store_err)? + FEED_MARGIN;
+        if !spec.namespace.is_empty() {
+            // The target's positions begin after this one. Those of a home stay
+            // the numbers of log entries, below every floor.
+            position = position.max(namespaces::feed_floor(spec.to) - 1);
+        }
         let saved = ov.save();
         let res = (|| -> Planned {
             let mut effects = self.assign_home_queues(ov, &k)?;
@@ -1447,9 +1462,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 kv_next: Some(ov.next_kv_version),
                 feed: Some(FeedNumbers {
                     end: Some(FeedEnd {
-                        position: feed.start
-                            + self.reads().applied_index().map_err(store_err)?
-                            + FEED_MARGIN,
+                        position,
                         at_us: self.now_us,
                     }),
                     ..feed
@@ -1553,6 +1566,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     /// ([`Planner::plan_restored_away`]). And when the home was never here,
     /// this group sends the calls for the namespace back to it, for good.
     ///
+    /// The feed goes on by the numbers it had. What was active here had them in
+    /// its row, and a part of the home that got a row of its own took the home's
+    /// (its version is above a placement's, 1). What was placed here since
+    /// began at this group's floor ([`namespaces::acceptance_row`]).
+    ///
     /// Taken only while this group is held. Once it serves, its own rows say
     /// what lives here, and what a check has read before is old. The row of a
     /// move stays as it is: the check judges the moves after this.
@@ -1565,14 +1583,27 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         if !self.cfg.owners.held() {
             return Ok(Plan::Empty(Outcome::Empty));
         }
+        let me = self.me();
+        let home = self.is_home_here(ov, tenant)?;
         let mut ops: Vec<KvOp> = Vec::new();
         let mut back: Vec<&str> = Vec::new();
         for (ns, version) in placed {
             let (row, _) = self.owner_row(ov, tenant, ns)?;
-            if row.is_some_and(|r| r.guarded() || r.version >= *version) {
-                continue;
-            }
-            let row = OwnerRow::active(self.me(), *version);
+            let had = match row {
+                Some(r) if r.guarded() || r.version >= *version => continue,
+                Some(r) => r.here(me) == crate::rsm::moving::Here::Active,
+                None => home && *version > 1,
+            };
+            let row = OwnerRow {
+                feed: match had {
+                    true => self.feed_kept(ov, &NsKey::new(tenant, ns))?,
+                    false => Some(FeedNumbers {
+                        start: namespaces::feed_floor(me),
+                        ..Default::default()
+                    }),
+                },
+                ..OwnerRow::active(me, *version)
+            };
             ops.push(KvOp::Put {
                 ns: CATALOG_KV_NS.to_string(),
                 key: namespaces::namespace_key(ns),

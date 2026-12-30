@@ -1642,6 +1642,11 @@ impl RaftFacade {
                         message: before.message(),
                     });
                 }
+                (None, back) if back.is_none_or(|b| p < b.start) => return Err(gone(
+                    "of the log of another sub-cluster, and this namespace has had its messages \
+                     here since it was made: start the reader from \"earliest\", with `since` for a \
+                     time",
+                )),
                 _ => return Err(gone(
                     "of the sub-cluster that was lost, and the namespace was taken back from it: \
                      what that one had is lost, and what was pushed since is after it. Start the \

@@ -859,7 +859,11 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                         ),
                     ));
                 }
-                (key, PlacementRow { group }.to_json())
+                let row = match home {
+                    true => PlacementRow { group }.to_json(),
+                    false => namespaces::acceptance_row(group),
+                };
+                (key, row)
             }
             CatalogOp::AssignQueue { queue, namespace } => {
                 if !home {
@@ -1039,8 +1043,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             | CatalogOp::Unplace { .. } => unreachable!("planned above"),
         };
         let (row, _) = self.catalog_row(ov, &c.tenant, &key)?;
+        let is_it = |v: &serde_json::Value| match &c.op {
+            CatalogOp::Place { group, .. } => namespaces::is_acceptance(v, *group as usize),
+            _ => *v == value,
+        };
         match row {
-            Some(v) if v == value => return Ok(Plan::Empty(Outcome::Empty)),
+            Some(v) if is_it(&v) => return Ok(Plan::Empty(Outcome::Empty)),
             Some(v) => {
                 return Err(Refusal::client(
                     CATALOG_CONFLICT,
@@ -1151,17 +1159,18 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         Ok(Plan::logged(plan.effects, Outcome::Empty))
     }
 
-    /// [`CatalogOp::Unplace`]: the acceptance of `namespace` goes, the plain
-    /// row of a placement. It is refused while anything of the namespace is
-    /// here, which lives here then. Any other row is left as it is: a move
-    /// writes more into its own, and in the tenant's home, or where the home
-    /// is on its way to, the row is one of the directory.
+    /// [`CatalogOp::Unplace`]: the acceptance of `namespace` goes
+    /// ([`namespaces::is_acceptance`]). It is refused while anything of the
+    /// namespace is here, which lives here then. Any other row is left as it
+    /// is: a move writes more into its own, and in the tenant's home, or where
+    /// the home is on its way to, the row is one of the directory.
     fn plan_unplace(&self, ov: &mut Overlay, tenant: &str, namespace: &str) -> Planned {
         let key = namespaces::namespace_key(namespace);
         let group = self.place().group;
-        let accepted = Some(PlacementRow { group }.to_json());
+        let (row, _) = self.catalog_row(ov, tenant, &key)?;
+        let accepted = row.is_some_and(|v| namespaces::is_acceptance(&v, group));
         let home = self.is_home_here(ov, tenant)? || self.home_moves_here(ov, tenant)?;
-        if home || self.catalog_row(ov, tenant, &key)?.0 != accepted {
+        if home || !accepted {
             return Ok(Plan::Empty(Outcome::Empty));
         }
         self.check_namespace_empty_here(ov, tenant, namespace)?;

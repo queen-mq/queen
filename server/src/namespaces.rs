@@ -434,6 +434,15 @@ pub fn pid_floor(group: usize) -> u64 {
     }
 }
 
+/// Where the feed positions of a namespace begin in group `group` when it was
+/// placed there, or came there by a move. The positions of the tenant's home are
+/// the numbers of its log entries, far below: one of them is never taken for a
+/// place in the log of another group. The largest is 2^52, for the reason of
+/// [`PID_GROUP_SHIFT`].
+pub const fn feed_floor(group: usize) -> u64 {
+    (group as u64 + 1) << PID_GROUP_SHIFT
+}
+
 /// The group that made partition `pid`, or `None` for an id below every
 /// group's range: the tenant groups all number from 1. A partition keeps its
 /// id when its namespace moves to another group.
@@ -623,6 +632,20 @@ impl PlacementRow {
         let g = v.get("group")?.as_u64()?;
         (g < MAX_GROUPS as u64).then_some(PlacementRow { group: g as usize })
     }
+}
+
+/// The row of a namespace in the group it was placed in, which is not its
+/// tenant's home: the placement, and where the positions of its feed begin
+/// ([`feed_floor`], `rsm/moving.rs`, `FeedNumbers`).
+pub fn acceptance_row(group: usize) -> serde_json::Value {
+    serde_json::json!({ "group": group, "feed": { "start": feed_floor(group), "first": 0 } })
+}
+
+/// Whether `v` is the row of a namespace that was placed in `group` and has not
+/// moved since: [`acceptance_row`], or the plain placement that was written in
+/// its place until 2026-12-30.
+pub fn is_acceptance(v: &serde_json::Value, group: usize) -> bool {
+    *v == acceptance_row(group) || *v == PlacementRow { group }.to_json()
 }
 
 /// A queue's catalog row: the namespace it is in.
@@ -824,6 +847,12 @@ mod tests {
             None
         );
         assert_eq!(PlacementRow::from_json(&serde_json::json!({"g": 1})), None);
+        let accepted = acceptance_row(3);
+        assert_eq!(PlacementRow::from_json(&accepted), Some(p));
+        assert!(is_acceptance(&accepted, 3) && is_acceptance(&p.to_json(), 3));
+        assert!(!is_acceptance(&accepted, 2) && !is_acceptance(&p.to_json(), 2));
+        let moved = serde_json::json!({"group": 3, "version": 2, "move": "m-1"});
+        assert!(!is_acceptance(&moved, 3));
         let q = QueueRow {
             namespace: "billing".into(),
         };

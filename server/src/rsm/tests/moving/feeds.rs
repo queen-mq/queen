@@ -13,9 +13,10 @@
 
 use super::restored_queues::{configure, place};
 use super::*;
-use crate::namespaces::{CROSS_NAMESPACE, FEED_GONE};
+use crate::namespaces::{feed_floor, CROSS_NAMESPACE, FEED_GONE};
 use crate::rsm::facade::groups::GroupRouter;
 use crate::rsm::facade::ApiOut;
+use crate::rsm::moving::FEED_MARGIN;
 use crate::rsm::planner::catalog::CatalogOp;
 use crate::rsm::store::TypedReads;
 use crate::rsm::tests::retry::api_until_answered;
@@ -125,6 +126,15 @@ async fn crosses(r: &dyn Rsm, body: Value) -> String {
     match fed(r, &body).await {
         Err((code, message)) if code == CROSS_NAMESPACE => message,
         other => panic!("{body} is of two sub-clusters: {other:?}"),
+    }
+}
+
+/// The text of the refusal of `body`, a call from a position that no log here
+/// can read on from.
+async fn gone(r: &dyn Rsm, body: Value) -> String {
+    match fed(r, &body).await {
+        Err((code, message)) if code == FEED_GONE => message,
+        other => panic!("{body} starts nowhere: {other:?}"),
     }
 }
 
@@ -1018,4 +1028,165 @@ fn a_take_goes_between_versions() {
         feed: None,
     };
     assert_eq!(read, without);
+}
+
+/// A reader waits for a queue, or for a namespace, that does not exist yet: its
+/// position is one of the log of the tenant's home. The queue is made in another
+/// sub-cluster then, whose log is shorter. Until 2026-12-30 the position was
+/// taken for a place in that log, and the reader got empty pages that said
+/// "caught up" in place of the queue's messages. It is refused, and says so. A
+/// position of the home's log is good for a namespace that was moved out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_position_from_before_the_queue_existed_is_not_a_place_in_another_log() {
+    let dir = scratch("feed-not-yet");
+    let gs = open_groups(&dir, 50).await;
+    let router = router_of(&gs);
+    pushes_to(&router, "orders", 0..100).await;
+    let mut waiting = Vec::new();
+    for ask in [
+        json!({"queues": ["invoices"]}),
+        json!({"namespace": "billing"}),
+    ] {
+        let mut now = ask.clone();
+        now["from"] = json!("now");
+        let (seen, next) = fed(&router, &now).await.expect("it can wait for it");
+        assert_eq!(seen, [0; 0]);
+        waiting.push((ask, next));
+    }
+    place(&router, "billing", 1).await;
+    configure(&router, "invoices", "billing").await;
+    pushes_to(&router, "invoices", 0..3).await;
+    for (ask, at) in waiting {
+        let there = applied(&gs[1]);
+        assert!(there + 20 < at, "{there}, {at}: not past the messages");
+        let mut on = ask.clone();
+        on["from"] = json!(at);
+        let why = gone(&router, on).await;
+        assert!(why.contains("of the log of another sub-cluster"), "{why}");
+        assert_eq!(Reader::asking(ask).all(&router).await, [0, 1, 2]);
+    }
+
+    // `letters` is made in the home, and its namespace moves out of it.
+    let ask = json!({"queues": ["letters"]});
+    let (_, early) = fed(&router, &json!({"queues": ["letters"], "from": "now"}))
+        .await
+        .expect("it can wait for it");
+    configure(&router, "letters", "post").await;
+    pushes_to(&router, "letters", 0..3).await;
+    moves_of(&gs, "m-post", "post", 0, 1).await;
+    pushes_to(&router, "letters", 3..6).await;
+    // Where the home's log is after the move: what a 2.x SDK starts from.
+    let (_, late) = fed(&router, &json!({"from": "now"}))
+        .await
+        .expect("a place");
+    for (at, first) in [(early, 0), (late, 3)] {
+        let mut reader = Reader::asking(ask.clone());
+        reader.at = json!(at);
+        let seen = reader.all(&router).await;
+        assert_eq!(seen, (first..6).collect::<Vec<_>>(), "from {at}");
+    }
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The positions of a namespace that moved begin above every number that the
+/// log of its tenant's home can reach. Until 2026-12-30 they began a million
+/// above the last one it had: the home's log got there one day, and a number of
+/// it was a place in the other log then. Move after move they only go up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_numbers_of_a_moved_namespace_are_above_every_number_of_the_home() {
+    let dir = scratch("feed-floor");
+    let gs = open_groups(&dir, 50).await;
+    two_logs(&gs, 50, 0).await;
+    let router = router_of(&gs);
+    pushes(&router, 0, 5).await;
+    let mut reader = Reader::new(json!("earliest"));
+    assert_eq!(reader.page(&router, 2).await.0, [0, 1]);
+    let first = moves(&gs, "m-1", 0, 1).await;
+    pushes(&router, 5, 10).await;
+    let numbers = owner_row(&*gs[1], "billing").await.and_then(|r| r.feed);
+    let numbers = numbers.expect("numbers");
+    assert!(numbers.start >= feed_floor(1), "{numbers:?}");
+    assert_eq!(reader.all(&router).await, (2..10).collect::<Vec<_>>());
+
+    // Such a number: the home has not given it yet, and then its copy is gone.
+    let far = applied(&gs[0]) + FEED_MARGIN + applied(&gs[1]) + 5;
+    let far = json!({"namespace": "billing", "from": far});
+    let (s, b) = api(&router, "POST", PATH, far.clone()).await;
+    assert_eq!((s, &b["code"]), (503, &json!("feed_position_ahead")), "{b}");
+    cleaned(&gs[0], &first).await;
+    gone(&router, far).await;
+
+    let mut sent = 10;
+    for (i, (from, to)) in [(1, 2), (2, 0), (0, 1)].into_iter().enumerate() {
+        let before = reader.least;
+        let sp = moves(&gs, &format!("m-on-{i}"), from, to).await;
+        pushes(&router, sent, sent + 5).await;
+        let seen = reader.all(&router).await;
+        assert_eq!(seen, (sent..sent + 5).collect::<Vec<_>>(), "{from} -> {to}");
+        assert!(reader.least > before, "{} after {before}", reader.least);
+        cleaned(&gs[from], &sp).await;
+        sent += 5;
+    }
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The namespace is taken back from a lost sub-cluster with a high number: the
+/// positions that one gave are above this group's clock in microseconds. They
+/// are refused all the same, a reader that stood here before reads on, and a
+/// position of the home's log is told from both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feed_taken_back_begins_above_all_that_the_lost_group_can_have_given() {
+    const LOST: usize = 4000;
+    let dir = scratch("feed-back-above");
+    let gs = open_groups(&dir, 50).await;
+    let router = router_of(&gs);
+    place(&router, "billing", 1).await;
+    configure(&router, "invoices", "billing").await;
+    pushes(&router, 0, 6).await;
+    drop(router);
+    // Group 1 alone, as every node is once the lost one is shut out.
+    let g: &dyn Rsm = &*gs[1];
+    let mut reader = Reader::new(json!("earliest"));
+    assert_eq!(reader.page(g, 2).await.0, [0, 1]);
+    let of = |id: &str, from: usize, to: usize, version: u64| MoveSpec {
+        version,
+        ..spec(id, "billing", from, to)
+    };
+    let (out, back) = (of("m-lost", 1, LOST, 2), of("m-back", LOST, 1, 4));
+    let freeze = MoveOp::Freeze {
+        spec: out.clone(),
+        max_ms: 60_000,
+    };
+    let take_back = MoveOp::TakeBack {
+        spec: back.clone(),
+        undoes: "m-lost".into(),
+    };
+    let take = MoveOp::Take {
+        spec: back,
+        kv_next: 0,
+        feed: None,
+    };
+    let mut end = 0;
+    for op in [freeze, MoveOp::GiveAway { spec: out }, take_back, take] {
+        until_answered(ctx(), |cx| g.moving(cx, MoveReq::Write(op.clone())))
+            .await
+            .unwrap_or_else(|e| panic!("{op:?}: {e}"));
+        let row = owner_row(g, "billing").await.expect("a row");
+        end = end.max(row.feed.and_then(|f| f.end).map_or(0, |e| e.position));
+    }
+    let clock = gs[1].with_store_for_test(|r| r.last_now_us()) as u64;
+    assert!(end > clock, "{end}: below the clock, {clock}");
+    pushes(g, 6, 10).await;
+    assert_eq!(reader.all(g).await, (2..10).collect::<Vec<_>>());
+    let from = |at: u64| json!({"namespace": "billing", "from": at});
+    let why = gone(g, from(end + 6)).await;
+    assert!(why.contains("the sub-cluster that was lost"), "{why}");
+    let why = gone(g, from(6)).await;
+    assert!(why.contains("of the log of another sub-cluster"), "{why}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

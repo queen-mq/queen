@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use super::given_names::router_by;
 use super::restored_queues::{configure, declare, delete, done, has_queue, place};
 use super::*;
+use crate::namespaces::feed_floor;
 use crate::rsm::planner::catalog::{CatalogOp, NAMESPACE_HAS_DATA};
 
 const STEP: &str = "0193b1c2-0000-7000-8000-00000000f0ab";
@@ -80,6 +81,40 @@ async fn only_an_acceptance_with_nothing_behind_it_is_taken_back() {
     assert_eq!(unplace(&*gs[1], "bare").await, "");
     assert_eq!(owner_row(&*gs[1], "bare").await, None);
     finish_part(&*gs[1], STEP, false, &part).await;
+    drop(r);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Until 2026-12-30 the row of an acceptance gave the namespace's feed no
+/// numbers. The placement sent again finds a row of that form or of the new one
+/// and leaves it as it is, and a placement that the home refused takes either
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acceptance_is_known_in_both_forms() {
+    let dir = scratch("unplaced-forms");
+    let gs = open_groups(&dir, 0).await;
+    let r = router_of(&gs);
+    for ns in ["new", "old"] {
+        place(&r, ns, 1).await;
+    }
+    let plain = json!({"group": 1});
+    set_owner_row(&gs[1], "old", |_| Some(plain.clone())).await;
+    for (ns, start) in [("new", Some(feed_floor(1))), ("old", None)] {
+        let row = owner_row(&*gs[1], ns).await;
+        let said = row.as_ref().and_then(|o| o.feed.as_ref()).map(|f| f.start);
+        assert_eq!(said, start, "{ns}");
+        let again = CatalogOp::Place {
+            namespace: ns.to_string(),
+            group: 1,
+        };
+        until_answered(ctx(), |cx| gs[1].catalog_change(cx, again.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{ns}, sent again: {e}"));
+        assert_eq!(owner_row(&*gs[1], ns).await, row, "{ns}, sent again");
+        assert_eq!(unplace(&*gs[1], ns).await, "", "{ns}");
+        assert_eq!(owner_row(&*gs[1], ns).await, None, "{ns}, taken back");
+    }
     drop(r);
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);

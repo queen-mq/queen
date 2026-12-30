@@ -434,8 +434,8 @@ pub struct OwnerRow {
     /// nobody takes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleaning: bool,
-    /// The positions of the namespace's feed in this group. None: it never
-    /// moved, and a position is the log entry's own number.
+    /// The positions of the namespace's feed in this group. None: a position is
+    /// the log entry's own number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed: Option<FeedNumbers>,
 }
@@ -449,6 +449,13 @@ pub struct OwnerRow {
 /// is of the source, which reads on from the copy it keeps, in the order of
 /// its log. At the end of it the source answers [`FeedEnd::position`], and the
 /// target goes on from there with what was pushed after the move.
+///
+/// Those of a namespace that was placed in another group than its tenant's home,
+/// or moved there, begin at [`crate::namespaces::feed_floor`] or above. A reader
+/// can hold a position of the home's log from before the namespace had a row: it
+/// waited for a queue that was not made yet. Until 2026-12-30 it was taken for a
+/// place in the log of the group that the queue was then made in, and passed the
+/// queue's messages over.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FeedNumbers {
