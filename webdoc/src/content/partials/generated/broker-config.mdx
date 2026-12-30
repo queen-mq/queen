@@ -42,7 +42,7 @@ description: "Every environment variable the broker reads, with the default the 
       - server/src/s3_inproc.rs
 */}
 
-The broker is configured through environment variables. The tables list the 152 you may need, with the defaults the code applies. [Tuning settings](#tuning-settings) names the other 154. A switch or a number the broker can't read stops the boot, and the log names every wrong one. Unset and empty both mean the default.
+The broker is configured through environment variables. The tables list the 153 you may need, with the defaults the code applies. [Tuning settings](#tuning-settings) names the other 154. A switch or a number the broker can't read stops the boot, and the log names every wrong one. Unset and empty both mean the default.
 
 **Also read as** is an older name for the same setting: either name configures the same thing, and the row's name wins when both are set.
 
@@ -199,6 +199,7 @@ The broker is configured through environment variables. The tables list the 152 
 | `JWT_JWKS_TIMEOUT_MS` | integer | `5000` |  |
 | `JWT_JWKS_URL` | string | `(empty)` |  |
 | `JWT_PUBLIC_KEY` | string | `(empty)` |  |
+| `JWT_REPORT_ONLY` | boolean | `false` |  |
 | `JWT_ROLE_ADMIN` | string | `admin` |  |
 | `JWT_ROLE_READ_ONLY` | string | `read-only` |  |
 | `JWT_ROLE_READ_WRITE` | string | `read-write` |  |

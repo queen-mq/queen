@@ -79,6 +79,10 @@ pub const SUPPORTED_JWT_ALGORITHMS: &[&str] = &[
 #[derive(Clone)]
 pub struct AuthConfig {
     pub enabled: bool,
+    /// `JWT_REPORT_ONLY`, with `enabled`: a call whose token does not pass is
+    /// counted and logged (`auth/failures.rs`) and served as with auth off. To
+    /// find the services that send no token before any is refused.
+    pub report_only: bool,
     pub algorithm: String,
     pub secret: String,
     /// PEM public key for RS256/EdDSA (static-key deployments). Consulted before
@@ -110,6 +114,7 @@ impl AuthConfig {
             .collect();
         AuthConfig {
             enabled: env_bool("JWT_ENABLED", false),
+            report_only: env_bool("JWT_REPORT_ONLY", false),
             algorithm: env_str("JWT_ALGORITHM", "HS256"),
             secret: env_str("JWT_SECRET", ""),
             public_key: env_str("JWT_PUBLIC_KEY", ""),
@@ -127,6 +132,11 @@ impl AuthConfig {
             role_read_only: env_str("JWT_ROLE_READ_ONLY", "read-only"),
             role_write_only: env_str("JWT_ROLE_WRITE_ONLY", "write-only"),
         }
+    }
+
+    /// Is a call without a valid token refused?
+    pub fn refuses(&self) -> bool {
+        self.enabled && !self.report_only
     }
 
     /// Exact-match, plus trailing-slash prefix match for entries longer than "/"
@@ -744,6 +754,7 @@ pub fn log_effective(cfg: &Config) {
     tracing::info!(
         target: "boot",
         enabled = cfg.auth.enabled,
+        report_only = cfg.auth.report_only,
         algorithm = %cfg.auth.algorithm,
         secret = %mask(&cfg.auth.secret),
         public_key = %mask(&cfg.auth.public_key),
@@ -754,6 +765,18 @@ pub fn log_effective(cfg: &Config) {
         skip_paths = ?cfg.auth.skip_paths,
         "config: auth"
     );
+    match (cfg.auth.enabled, cfg.auth.report_only) {
+        (true, true) => tracing::warn!(
+            target: "boot",
+            "JWT_REPORT_ONLY=true: a call whose token does not pass is counted \
+             (queen_auth_failures_total) and logged, and SERVED. Set it to false to refuse them"
+        ),
+        (false, true) => tracing::warn!(
+            target: "boot",
+            "JWT_REPORT_ONLY=true does nothing without JWT_ENABLED=true: no token is checked"
+        ),
+        _ => {}
+    }
     if cfg.kafka_facade.enabled {
         tracing::info!(
             target: "boot",
@@ -830,6 +853,7 @@ pub(crate) fn warn_removed() {
 /// (`every_boolean_setting_is_checked_at_boot` below fails without).
 const BOOL_KEYS: &[&str] = &[
     "JWT_ENABLED",
+    "JWT_REPORT_ONLY",
     "QUEEN_CONSUME_CHECKPOINT_EAGER",
     "QUEEN_CONSUME_FAST",
     "QUEEN_DEBUG_MALLINFO",

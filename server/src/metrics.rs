@@ -2305,6 +2305,20 @@ fn render_guard_families(s: &mut String) {
         );
     }
 
+    // Calls without a valid token (auth/failures.rs).
+    let f = crate::auth::failures::counts();
+    let rows: Vec<(String, u64)> = crate::auth::failures::REASONS
+        .iter()
+        .zip(f)
+        .map(|(r, n)| (format!("{{reason=\"{r}\"}}"), n))
+        .collect();
+    let rows: Vec<(&str, u64)> = rows.iter().map(|(l, n)| (l.as_str(), *n)).collect();
+    fam(
+        "queen_auth_failures_total",
+        "Calls whose token did not pass its check (JWT_ENABLED), by reason: missing (no token), expired, invalid (its signature, algorithm, issuer, audience or dates) or role (a valid token whose role does not cover the route). Refused with 401 or 403, or served with JWT_REPORT_ONLY",
+        "counter",
+        &rows,
+    );
     // ---- 2.12, writes and failures: its families go between this line and the next marker ----
     // The write gate (rsm/facade/gate.rs): new data refused by the node that
     // would store it, by cause and by where the command came from.
@@ -2936,6 +2950,26 @@ mod per_queue_tests {
         // An empty fetch is no key: a queue a consumer only polls stays out of
         // the collector's rows.
         assert!(!snap.contains_key(&crate::handlers::tenant_queue_key("t", "idle")));
+    }
+}
+
+/// The calls without a valid token render with a row for every reason, before
+/// any of them happened: an alert on the family sees a zero, not a gap.
+#[cfg(test)]
+mod auth_failures_family {
+    #[test]
+    fn every_reason_has_a_row() {
+        let mut s = String::new();
+        super::render_guard_families(&mut s);
+        assert_eq!(
+            s.matches("# TYPE queen_auth_failures_total counter\n")
+                .count(),
+            1
+        );
+        for reason in ["missing", "expired", "invalid", "role"] {
+            let row = format!("\nqueen_auth_failures_total{{reason=\"{reason}\"}} ");
+            assert_eq!(s.matches(&row).count(), 1, "{reason}");
+        }
     }
 }
 

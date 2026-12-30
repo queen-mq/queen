@@ -321,6 +321,7 @@ fn ctx_for(tenant: &str) -> ReqCtx {
 fn auth_off() -> Arc<crate::auth::Authenticator> {
     crate::auth::Authenticator::new(crate::config::AuthConfig {
         enabled: false,
+        report_only: false,
         algorithm: "HS256".into(),
         secret: String::new(),
         public_key: String::new(),

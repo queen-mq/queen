@@ -30,9 +30,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
+pub(crate) mod failures;
+
 /// Authenticated producer identity, stamped into request extensions by the
-/// middleware. `None` means: auth disabled, a skip/PUBLIC route, or a token
-/// without a `sub`. Handlers read this to stamp `producerSub` — it is the ONLY
+/// middleware. `None` means: auth disabled, a skip/PUBLIC route, a token
+/// without a `sub`, or one that did not pass and was served all the same
+/// (`JWT_REPORT_ONLY`). Handlers read this to stamp `producerSub` — it is the ONLY
 /// source of that value (a client-supplied `producerSub` is never honored).
 #[derive(Clone, Debug)]
 pub struct AuthedSub(pub Option<String>);
@@ -177,6 +180,30 @@ impl Authenticator {
         }
     }
 
+    /// Whether a call to a route of `level` passes with `token`: the token's
+    /// `sub`, if it has one, or the refusal.
+    async fn check(
+        &self,
+        token: Option<&str>,
+        level: AccessLevel,
+    ) -> Result<Option<String>, (StatusCode, &'static str)> {
+        let token = token.ok_or((StatusCode::UNAUTHORIZED, failures::NO_TOKEN))?;
+        let claims = self.validate(token).await?;
+        if !self.allows(&claims, level) {
+            return Err((StatusCode::FORBIDDEN, "Insufficient permissions"));
+        }
+        Ok((!claims.sub.is_empty()).then_some(claims.sub))
+    }
+
+    /// The level a call has to show a token for. `None`: it needs none, with
+    /// auth off, on a skipped path or on a public route.
+    fn level_to_show(&self, method: &Method, path: &str) -> Option<AccessLevel> {
+        if !self.cfg.enabled || self.cfg.should_skip(path) {
+            return None;
+        }
+        Some(route_access_level(method, path)).filter(|l| *l != AccessLevel::Public)
+    }
+
     /// Full validation: signature (HS256/384/512, RS256/384/512, EdDSA per the
     /// configured algorithm + token header), exp/nbf/iat (±clock skew), and
     /// optional issuer/audience. Returns the decoded claims or an (HTTP status,
@@ -213,7 +240,7 @@ impl Authenticator {
         let skew = self.cfg.clock_skew_seconds;
         if let Some(exp) = claims.exp {
             if now > exp + skew {
-                return Err((StatusCode::UNAUTHORIZED, "Token has expired"));
+                return Err((StatusCode::UNAUTHORIZED, failures::EXPIRED));
             }
         }
         if let Some(nbf) = claims.nbf {
@@ -726,86 +753,65 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Global axum layer. When auth is disabled it is a transparent pass-through
-/// that stamps `AuthedSub(None)`. When enabled it enforces the route's required
-/// level, short-circuiting 401 (missing/invalid token) or 403 (valid token,
-/// insufficient level), and on success stamps the authenticated `sub`.
 /// The router's authorization, for a call that never became an HTTP request:
 /// the in-process Kafka facade's typed record path (src/kafka_inproc.rs). Same
 /// rules as [`auth_middleware`] for the route the call stands for — auth off,
 /// a skipped or public route, a missing or invalid bearer, a level the claims
-/// do not allow — answering the JWT subject when there is one.
+/// do not allow, `JWT_REPORT_ONLY` — answering the JWT subject when there is
+/// one.
 pub async fn authorize_route(
     auth: &Authenticator,
     method: &Method,
     path: &str,
     token: Option<&str>,
 ) -> Result<Option<String>, (StatusCode, &'static str)> {
-    if !auth.cfg.enabled || auth.cfg.should_skip(path) {
+    let Some(level) = auth.level_to_show(method, path) else {
+        return Ok(None);
+    };
+    let checked = auth.check(token, level).await;
+    let Err(refusal) = checked else {
+        return checked;
+    };
+    failures::note_in_process(method.as_str(), path, refusal, auth.cfg.report_only);
+    if auth.cfg.report_only {
         return Ok(None);
     }
-    let level = route_access_level(method, path);
-    if level == AccessLevel::Public {
-        return Ok(None);
-    }
-    let token = token.ok_or((StatusCode::UNAUTHORIZED, "Authentication required"))?;
-    let claims = auth.validate(token).await?;
-    if !auth.allows(&claims, level) {
-        return Err((StatusCode::FORBIDDEN, "Insufficient permissions"));
-    }
-    Ok((!claims.sub.is_empty()).then(|| claims.sub.clone()))
+    Err(refusal)
 }
 
+/// Global axum layer. When auth is disabled it is a transparent pass-through
+/// that stamps `AuthedSub(None)`. When enabled it enforces the route's required
+/// level, short-circuiting 401 (missing/invalid token) or 403 (valid token,
+/// insufficient level), and on success stamps the authenticated `sub`. What it
+/// refuses it counts, and says who sends it ([`failures`]); with
+/// `JWT_REPORT_ONLY` that is all it does, and the call goes on as with auth
+/// disabled.
 pub async fn auth_middleware(
     State(auth): State<Arc<Authenticator>>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    if !auth.cfg.enabled {
-        req.extensions_mut().insert(AuthedSub(None));
-        return next.run(req).await;
-    }
-
-    let path = req.uri().path().to_string();
-    let method = req.method().clone();
-
-    if auth.cfg.should_skip(&path) {
-        req.extensions_mut().insert(AuthedSub(None));
-        return next.run(req).await;
-    }
-
-    let level = route_access_level(&method, &path);
-    if level == AccessLevel::Public {
-        req.extensions_mut().insert(AuthedSub(None));
-        return next.run(req).await;
-    }
-
+    let mut sub = None;
     // Another broker of this cluster handing rings over, announcing it is
-    // leaving or probing this node: proven by the cluster token, not a JWT.
-    if is_peer_call(&method, &path, req.headers()) {
-        req.extensions_mut().insert(AuthedSub(None));
-        return next.run(req).await;
+    // leaving or probing this node is proven by the cluster token, not a JWT.
+    let level = auth
+        .level_to_show(req.method(), req.uri().path())
+        .filter(|_| !is_peer_call(req.method(), req.uri().path(), req.headers()));
+    if let Some(level) = level {
+        let token = extract_bearer(&req);
+        match auth.check(token.as_deref(), level).await {
+            Ok(authed) => sub = authed,
+            Err((code, msg)) => {
+                // A call another broker passed on was counted there.
+                if !crate::peerclient::verified_relay(req.headers()) {
+                    failures::note_request(&req, (code, msg), auth.cfg.report_only);
+                }
+                if !auth.cfg.report_only {
+                    return error_response(code, msg);
+                }
+            }
+        }
     }
-
-    let token = match extract_bearer(&req) {
-        Some(t) => t,
-        None => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
-    };
-
-    let claims = match auth.validate(&token).await {
-        Ok(c) => c,
-        Err((code, msg)) => return error_response(code, msg),
-    };
-
-    if !auth.allows(&claims, level) {
-        return error_response(StatusCode::FORBIDDEN, "Insufficient permissions");
-    }
-
-    let sub = if claims.sub.is_empty() {
-        None
-    } else {
-        Some(claims.sub.clone())
-    };
     req.extensions_mut().insert(AuthedSub(sub));
     next.run(req).await
 }
@@ -861,6 +867,7 @@ mod tests {
     fn cfg_with_alg(algorithm: &str) -> AuthConfig {
         AuthConfig {
             enabled: true,
+            report_only: false,
             algorithm: algorithm.to_string(),
             secret: "secret".into(),
             public_key: "pem".into(),
@@ -1520,6 +1527,108 @@ mod tests {
             assert!(may(role, "/api/v1/namespaces/billing"), "{role}");
         }
         assert!(!may("write-only", "/api/v1/namespaces/billing"));
+    }
+
+    /// One call through the middleware, `bearer` as its token: the status, and
+    /// the `sub` its handler saw.
+    #[cfg(feature = "server")]
+    async fn through(
+        auth: &Arc<Authenticator>,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, String) {
+        let router = axum::Router::new()
+            .fallback(|sub: axum::extract::Extension<AuthedSub>| async move {
+                sub.0 .0.unwrap_or_else(|| "nobody".into())
+            })
+            .layer(axum::middleware::from_fn_with_state(
+                auth.clone(),
+                auth_middleware,
+            ));
+        let mut req = axum::http::Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = queen_proxy::upstream::Upstream::InProcess(router)
+            .call(req.body(axum::body::Body::empty()).expect("request"))
+            .await
+            .expect("in-process call");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// `JWT_REPORT_ONLY`: the calls that auth would refuse are served, as
+    /// nobody's, and counted under the reason they would be refused for. A
+    /// call whose token passes is its token's. Without the setting the same
+    /// calls are refused, and counted the same.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn report_only_counts_what_auth_would_refuse_and_serves_it() {
+        let expired = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &serde_json::json!({"sub": "old", "role": "read-write", "exp": 1}),
+            &jsonwebtoken::EncodingKey::from_secret(b"secret"),
+        )
+        .expect("sign");
+        let foreign = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &serde_json::json!({"sub": "other", "role": "read-write"}),
+            &jsonwebtoken::EncodingKey::from_secret(b"another secret"),
+        )
+        .expect("sign");
+        let cases = [
+            (None, "missing", StatusCode::UNAUTHORIZED),
+            (Some(expired), "expired", StatusCode::UNAUTHORIZED),
+            (Some(foreign), "invalid", StatusCode::UNAUTHORIZED),
+            (Some(signed("read-only")), "role", StatusCode::FORBIDDEN),
+        ];
+        let count = |reason: &str| {
+            let i = failures::REASONS.iter().position(|r| *r == reason);
+            failures::counts()[i.expect("a reason")]
+        };
+        for report_only in [true, false] {
+            let auth = Authenticator::new(AuthConfig {
+                report_only,
+                ..hs256()
+            });
+            for (token, reason, code) in &cases {
+                let bearer = token.as_ref().map(|t| format!("Bearer {t}"));
+                let headers: Vec<(&str, &str)> = bearer
+                    .iter()
+                    .map(|b| ("authorization", b.as_str()))
+                    .collect();
+                let before = count(reason);
+                let (status, body) = through(&auth, Method::POST, "/api/v1/ack", &headers).await;
+                let in_process =
+                    authorize_route(&auth, &Method::POST, "/api/v1/ack", token.as_deref()).await;
+                if report_only {
+                    assert_eq!(
+                        (status, body.as_str()),
+                        (StatusCode::OK, "nobody"),
+                        "{reason}"
+                    );
+                    assert_eq!(in_process, Ok(None), "{reason}");
+                } else {
+                    assert_eq!(status, *code, "{reason}: {body}");
+                    assert_eq!(in_process.map_err(|e| e.0), Err(*code), "{reason}");
+                }
+                // Other tests count too, in this same process.
+                assert!(count(reason) >= before + 2, "{reason}, both ways in");
+            }
+            let ok = format!("Bearer {}", signed("read-write"));
+            let (status, body) = through(
+                &auth,
+                Method::POST,
+                "/api/v1/ack",
+                &[("authorization", &ok)],
+            )
+            .await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, "t-read-write"));
+        }
     }
 
     /// Every request's state holds `validate()`'s, for as long as the request

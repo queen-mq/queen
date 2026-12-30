@@ -38,7 +38,8 @@ pub struct AppState {
     // other.
     pub switches: Arc<crate::switches::Switches>,
     // Broker-direct dashboard identity surface (handlers/standalone.rs):
-    // whether JWT auth is on decides what /auth/me and /auth/login answer;
+    // whether a call without a token is refused (`AuthConfig::refuses`)
+    // decides what /auth/me and /auth/login answer;
     // `server_id` (QUEEN_SERVER_ID → HOSTNAME → random) becomes the synthetic
     // cluster's cell_slug so the SPA's cell-level pages can name this broker.
     pub auth_enabled: bool,

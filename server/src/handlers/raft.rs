@@ -1343,7 +1343,7 @@ pub(crate) fn build_raft_state_with(
         tenancy_enabled: cfg.tenancy_header,
         quota,
         switches,
-        auth_enabled: cfg.auth.enabled,
+        auth_enabled: cfg.auth.refuses(),
         server_id: cfg.server_id.clone(),
         rsm,
         raft_ready_lag_ms: cfg.raft_ready_lag_ms,
@@ -1772,7 +1772,6 @@ async fn refuse_reserved_tenant(
 }
 
 /// Marks a request a follower already forwarded: it is served where it lands.
-#[cfg(feature = "server")]
 pub(crate) const FORWARDED_HEADER: &str = "x-queen-forwarded";
 
 /// How long a forwarded request may take at the leader (a long-poll pop is
@@ -3487,6 +3486,7 @@ mod tests {
         let st = super::build_raft_state_with(&raft_config(), Some(rsm)).expect("raft state");
         let auth = crate::auth::Authenticator::new(crate::config::AuthConfig {
             enabled: false,
+            report_only: false,
             algorithm: "HS256".into(),
             secret: String::new(),
             public_key: String::new(),
@@ -3601,6 +3601,7 @@ mod tests {
         let st = super::build_raft_state_with(&raft_config(), Some(rsm)).expect("raft state");
         let auth = crate::auth::Authenticator::new(crate::config::AuthConfig {
             enabled: false,
+            report_only: false,
             algorithm: "HS256".into(),
             secret: String::new(),
             public_key: String::new(),
@@ -4686,6 +4687,7 @@ mod tests {
         let st = super::build_raft_state_with(&raft_config(), Some(rsm)).expect("raft state");
         let auth = crate::auth::Authenticator::new(crate::config::AuthConfig {
             enabled: false,
+            report_only: false,
             algorithm: "HS256".into(),
             secret: String::new(),
             public_key: String::new(),

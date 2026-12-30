@@ -1848,6 +1848,7 @@ async fn a_feed_read_that_asks_is_relayed_by_the_leader_to_a_follower() {
     let auth = || {
         crate::auth::Authenticator::new(crate::config::AuthConfig {
             enabled: false,
+            report_only: false,
             algorithm: "HS256".into(),
             secret: String::new(),
             public_key: String::new(),
@@ -2958,6 +2959,7 @@ async fn the_membership_endpoints_answer_through_the_router() {
     let state = crate::handlers::raft::build_raft_state_with(&cfg, Some(rsm)).expect("state");
     let auth = crate::auth::Authenticator::new(crate::config::AuthConfig {
         enabled: false,
+        report_only: false,
         algorithm: "HS256".into(),
         secret: String::new(),
         public_key: String::new(),

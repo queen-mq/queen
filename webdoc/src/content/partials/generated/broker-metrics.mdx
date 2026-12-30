@@ -15,7 +15,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
       - server/src/rsm/facade/real/phase2/link.rs
 */}
 
-`GET /metrics/prometheus` exposes **177 families**. Every one describes the node that answered: `queen_process_*` counts what this node did since it started, and the `queen_raft_*` families describe its replicated log, its store and its pipeline. Scrape every node. The pipeline timing, admission and forwarding families are skipped when `QUEEN_RAFT_METRICS` is `0`, `false`, `off` or `no`; it is on by default. The per-queue families are written only for queues that have something to report. 24 families are declared but not written by this release; their Help says so.
+`GET /metrics/prometheus` exposes **178 families**. Every one describes the node that answered: `queen_process_*` counts what this node did since it started, and the `queen_raft_*` families describe its replicated log, its store and its pipeline. Scrape every node. The pipeline timing, admission and forwarding families are skipped when `QUEEN_RAFT_METRICS` is `0`, `false`, `off` or `no`; it is on by default. The per-queue families are written only for queues that have something to report. 24 families are declared but not written by this release; their Help says so.
 
 ### Process (this broker instance)
 
@@ -207,6 +207,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 
 | Family | Type | Help |
 | --- | --- | --- |
+| `queen_auth_failures_total` | counter | Calls whose token did not pass its check (JWT_ENABLED), by reason: missing (no token), expired, invalid (its signature, algorithm, issuer, audience or dates) or role (a valid token whose role does not cover the route). Refused with 401 or 403, or served with JWT_REPORT_ONLY |
 | `queen_connections` | gauge | Connections open now, by listener: broker = PORT (clients in the cluster and the other nodes' relays), proxy = the embedded proxy's own port |
 | `queen_connections_accepted_total` | counter | Connections accepted since the process started, by listener |
 | `queen_connections_max` | gauge | Connections the listener serves at once (QUEEN_MAX_CONNECTIONS on PORT, the proxy's cap on its port) |

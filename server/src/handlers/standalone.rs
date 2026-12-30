@@ -129,3 +129,28 @@ const AUTH_REQUIRED_HTML: &str = r#"<!doctype html>
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The broker's own dashboard works for as long as a call without a token
+    /// is served: with auth off, and with `JWT_REPORT_ONLY`.
+    #[tokio::test]
+    async fn the_dashboard_opens_while_no_call_is_refused() {
+        for (enabled, report_only, status, login) in [
+            (false, false, StatusCode::OK, StatusCode::SEE_OTHER),
+            (true, true, StatusCode::OK, StatusCode::SEE_OTHER),
+            (true, false, StatusCode::UNAUTHORIZED, StatusCode::OK),
+        ] {
+            let mut cfg = crate::config::load();
+            cfg.auth.enabled = enabled;
+            cfg.auth.report_only = report_only;
+            let st = crate::handlers::raft::build_raft_state(&cfg).expect("raft state");
+            let me = handle_auth_me(State(st.clone())).await;
+            assert_eq!(me.status(), status, "{enabled} {report_only}");
+            let page = handle_auth_login(State(st)).await;
+            assert_eq!(page.status(), login, "{enabled} {report_only}");
+        }
+    }
+}

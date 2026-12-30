@@ -563,7 +563,7 @@ async fn run_raft(cfg: config::Config) {
     if let Some((proxy_listener, public)) = proxy_front {
         // Two listeners, one shutdown: the hand-off runs once, then both drain.
         let shutdown = futures_util::FutureExt::shared(shutdown);
-        let broker = serve_port(listener, app, shutdown.clone());
+        let broker = serve_port(listener, app, cfg.auth.enabled, shutdown.clone());
         // W7 on the proxy's port only: TLS, connection limits, the edge.
         let proxy = async {
             if let Err(e) = proxy_embed::serve(proxy_listener, public, shutdown.clone()).await {
@@ -577,7 +577,7 @@ async fn run_raft(cfg: config::Config) {
             obs::fatal(format!("single binary: {e}"));
         }
     } else {
-        serve_port(listener, app, shutdown).await;
+        serve_port(listener, app, cfg.auth.enabled, shutdown).await;
     }
     // The facade goes down with the broker, and this AWAITS it (bounded by
     // QUEEN_KAFKA_SHUTDOWN_GRACE_MS): a cluster-mode facade hands its registry
@@ -648,9 +648,13 @@ fn port_header_read_timeout() -> std::time::Duration {
 /// ([`port_max_connections`]) bound both. As before: TCP_NODELAY, HTTP/1.1
 /// with upgrades, and on `shutdown` no new connection is accepted, idle ones
 /// close, and the requests in flight finish before this returns.
+///
+/// `named`: each request carries the connection it came on, for the log of the
+/// calls whose token does not pass (`auth/failures.rs`).
 async fn serve_port(
     listener: tokio::net::TcpListener,
     app: axum::Router,
+    named: bool,
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) {
     use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -708,7 +712,15 @@ async fn serve_port(
         tokio::spawn(async move {
             let _permit = permit;
             let _open = open;
-            let svc = hyper_util::service::TowerToHyperService::new(app);
+            let conn = named.then(|| auth::failures::Conn::new(peer.ip()));
+            let svc =
+                tower::ServiceExt::map_request(app, move |mut req: axum::http::Request<_>| {
+                    if let Some(conn) = &conn {
+                        req.extensions_mut().insert(conn.clone());
+                    }
+                    req
+                });
+            let svc = hyper_util::service::TowerToHyperService::new(svc);
             let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
             builder
                 .http1()
@@ -753,6 +765,43 @@ const HAND_OFF_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// With auth on, a request carries the address it came from, for the log of
+    /// the calls whose token does not pass; with auth off it carries nothing.
+    #[tokio::test]
+    async fn the_port_names_the_caller_only_while_auth_is_on() {
+        use axum::extract::Request;
+        for named in [true, false] {
+            let app = axum::Router::new().fallback(|req: Request| async move {
+                let conn = req
+                    .extensions()
+                    .get::<std::sync::Arc<auth::failures::Conn>>();
+                conn.map_or("none".to_string(), |c| c.ip().to_string())
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let url = format!("http://{}/x", listener.local_addr().expect("addr"));
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let port = tokio::spawn(serve_port(listener, app, named, async {
+                let _ = stopped.await;
+            }));
+            let r = peerclient::PeerClient::new()
+                .call(
+                    axum::http::Method::GET,
+                    &url,
+                    &[],
+                    Default::default(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("an answer");
+            let said = String::from_utf8_lossy(&r.body).into_owned();
+            assert_eq!(said, if named { "127.0.0.1" } else { "none" });
+            let _ = stop.send(());
+            port.await.expect("the port closes");
+        }
+    }
 
     /// The client port is waited for as the raft port is. Until 2026-12-23 a
     /// port that the last process still had for a moment ended the start.
