@@ -95,6 +95,13 @@ async function startBroker(pops = [], { ackStatus = 200 } = {}) {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+/** Waits until `n` polls have reached the brokers: a busy machine needs its time. */
+async function polled(n, ...brokers) {
+  const count = () => brokers.reduce((sum, b) => sum + b.pops().length, 0)
+  for (const end = performance.now() + 10000; count() < n && performance.now() < end;) await sleep(10)
+  assert.equal(count(), n, `${n} long poll is open`)
+}
+
 /** Resolves with 'resolved' / 'rejected: …', or 'pending' if it took longer than `ms`. */
 const settleWithin = (promise, ms) => Promise.race([
   Promise.resolve(promise).then(() => 'resolved', e => `rejected: ${e.message}`),
@@ -107,13 +114,12 @@ describe('consume() — aborting the signal never strands a message', () => {
   it('closes the long poll in flight, and the consumer ends at once', async () => {
     const broker = await startBroker()
     const queen = new Queen({ url: broker.url, handleSignals: false })
+    const ac = new AbortController()
     try {
-      const ac = new AbortController()
-      const running = queen.queue('orders').group(GROUP).timeoutMillis(30000)
-        .consume(async () => {}, { signal: ac.signal })
+      const running = Promise.resolve(queen.queue('orders').group(GROUP).timeoutMillis(30000)
+        .consume(async () => {}, { signal: ac.signal }))
+      await polled(1, broker)
       const outcome = settleWithin(running, 2000)
-      await sleep(150)
-      assert.equal(broker.pops().length, 1, 'one long poll is open')
 
       ac.abort()
 
@@ -122,6 +128,7 @@ describe('consume() — aborting the signal never strands a message', () => {
       assert.equal(broker.pops()[0].closed, true, 'the client closed the poll it had open')
       assert.equal(broker.pops().length, 1, 'and opened no other')
     } finally {
+      ac.abort() // one that goes on would keep the process alive
       await queen.close()
       await broker.stop()
     }
@@ -131,12 +138,12 @@ describe('consume() — aborting the signal never strands a message', () => {
     const a = await startBroker()
     const b = await startBroker()
     const queen = new Queen({ urls: [a.url, b.url], enableFailover: true, loadBalancingStrategy: 'affinity', handleSignals: false })
+    const ac = new AbortController()
     try {
-      const ac = new AbortController()
-      const running = queen.queue('orders').group(GROUP).timeoutMillis(30000)
-        .consume(async () => {}, { signal: ac.signal })
+      const running = Promise.resolve(queen.queue('orders').group(GROUP).timeoutMillis(30000)
+        .consume(async () => {}, { signal: ac.signal }))
+      await polled(1, a, b)
       const outcome = settleWithin(running, 2000)
-      await sleep(150)
 
       ac.abort()
 
@@ -144,6 +151,7 @@ describe('consume() — aborting the signal never strands a message', () => {
       await sleep(50)
       assert.equal(a.pops().length + b.pops().length, 1, 'the abort did not fail over to the other node')
     } finally {
+      ac.abort()
       await queen.close()
       await a.stop()
       await b.stop()
@@ -155,11 +163,11 @@ describe('consume() — aborting the signal never strands a message', () => {
     const b = await startBroker()
     const lb = new LoadBalancer([a.url, b.url], 'affinity')
     const http = new HttpClient({ loadBalancer: lb, enableFailover: true, retryAttempts: 3 })
+    const ac = new AbortController()
     try {
-      const ac = new AbortController()
       const request = http.get('/api/v1/pop/queue/orders?wait=true&timeout=30000', 35000, 'orders:*:workers', 'pop', ac.signal)
       const settled = request.then(() => null, e => e)
-      await sleep(150)
+      await polled(1, a, b)
 
       ac.abort()
 
@@ -170,6 +178,7 @@ describe('consume() — aborting the signal never strands a message', () => {
         assert.equal(status.healthy, true, `${url} is still healthy`)
       }
     } finally {
+      ac.abort()
       await a.stop()
       await b.stop()
     }
@@ -178,17 +187,18 @@ describe('consume() — aborting the signal never strands a message', () => {
   it('wait(false): an abort while a pop is in flight ends the consumer without an error', async () => {
     const broker = await startBroker()
     const queen = new Queen({ url: broker.url, handleSignals: false })
+    const ac = new AbortController()
     try {
-      const ac = new AbortController()
-      const running = queen.queue('orders').group(GROUP).wait(false).timeoutMillis(30000)
-        .consume(async () => {}, { signal: ac.signal })
+      const running = Promise.resolve(queen.queue('orders').group(GROUP).wait(false).timeoutMillis(30000)
+        .consume(async () => {}, { signal: ac.signal }))
+      await polled(1, broker)
       const outcome = settleWithin(running, 2000)
-      await sleep(150)
 
       ac.abort()
 
       assert.equal(await outcome, 'resolved', 'consume() resolves, it does not reject')
     } finally {
+      ac.abort()
       await queen.close()
       await broker.stop()
     }
@@ -528,12 +538,9 @@ describe('README — the "Stopping a consumer" example', () => {
     })
     try {
       vm.runInContext(snippet, context)
-      await sleep(150)
-      const popsBeforeStop = broker.pops().length
+      await polled(1, broker) // the example is consuming before SIGTERM
 
       await shutdown()
-
-      assert.equal(popsBeforeStop, 1, 'the example is consuming before SIGTERM')
     } finally {
       await queen.close().catch(() => {})
       await broker.stop()
