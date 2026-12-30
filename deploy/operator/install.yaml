@@ -1055,6 +1055,15 @@ spec:
           image: ghcr.io/queen-mq/queen-operator:latest
           args:
             - --leader-elect
+          env:
+            # The brokers' admin token, for clusters that run with JWT_ENABLED.
+            # Without the Secret, or the key in it, the operator sends none.
+            - name: QUEEN_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: queen-operator
+                  key: QUEEN_ADMIN_TOKEN
+                  optional: true
           ports:
             - name: metrics
               containerPort: 8080

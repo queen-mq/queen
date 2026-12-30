@@ -22,6 +22,10 @@ type Direct struct {
 	// "<cluster>-headless.<namespace>.svc.<cluster domain>"
 	Domain string
 	Port   int32
+	// The admin token every call carries, for a broker that runs with
+	// JWT_ENABLED: it keeps the membership and the cluster's routes for that
+	// role. Empty: none is sent.
+	Token string
 }
 
 func (d *Direct) Do(ctx context.Context, pod, method, path string, body []byte) (int, []byte, error) {
@@ -32,6 +36,9 @@ func (d *Direct) Do(ctx context.Context, pod, method, path string, body []byte) 
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if d.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+d.Token)
 	}
 	res, err := d.HTTP.Do(req)
 	if err != nil {
@@ -44,7 +51,9 @@ func (d *Direct) Do(ctx context.Context, pod, method, path string, body []byte) 
 
 // ViaAPIServer reaches a pod through the Kubernetes API server's pod proxy.
 // It needs the pods/proxy permission and no network path of its own, which
-// is what lets the operator run outside the cluster.
+// is what lets the operator run outside the cluster. It carries no token for
+// the broker: the API server reads a request's Authorization as the caller's
+// own and does not pass it on.
 type ViaAPIServer struct {
 	REST      rest.Interface
 	Namespace string

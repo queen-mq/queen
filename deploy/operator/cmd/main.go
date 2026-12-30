@@ -5,6 +5,7 @@ import (
 	"flag"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -58,6 +59,16 @@ func main() {
 		os.Exit(2)
 	}
 
+	// The brokers' admin token, for clusters that run with JWT_ENABLED. It is
+	// in the operator's environment, so that it can come from a Secret without
+	// the operator being allowed to read Secrets.
+	adminToken := strings.TrimSpace(os.Getenv("QUEEN_ADMIN_TOKEN"))
+	if adminToken != "" && brokerAccess == "apiserver" {
+		log.Info("QUEEN_ADMIN_TOKEN is not sent with --broker-access=apiserver, which has no way to carry it: a broker with JWT_ENABLED refuses the operator's calls")
+	} else if adminToken != "" && namespace == "" {
+		log.Info("QUEEN_ADMIN_TOKEN goes to the pods of every QueenCluster of every namespace, so whoever may create one can read it: --namespace keeps the operator to one namespace")
+	}
+
 	cfg := ctrl.GetConfigOrDie()
 	mgrOpts := ctrl.Options{
 		Scheme:                 scheme,
@@ -88,7 +99,7 @@ func main() {
 	} else {
 		httpClient := &http.Client{Timeout: 60 * time.Second}
 		transport = func(qc *queenv1.QueenCluster) broker.Transport {
-			return &broker.Direct{HTTP: httpClient, Domain: controller.HeadlessDomain(qc), Port: qc.Spec.Port}
+			return &broker.Direct{HTTP: httpClient, Domain: controller.HeadlessDomain(qc), Port: qc.Spec.Port, Token: adminToken}
 		}
 	}
 
@@ -110,7 +121,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	log.Info("starting", "brokerAccess", brokerAccess, "namespace", namespace)
+	log.Info("starting", "brokerAccess", brokerAccess, "namespace", namespace, "adminToken", adminToken != "")
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		log.Error(err, "the manager stopped")
 		os.Exit(1)

@@ -264,11 +264,15 @@ func membershipAnswer(status int, body []byte, group string, read bool) (*Member
 			Reason: "the node answered with a membership that is not the catalog's: it runs no catalog"}
 	}
 	if status != 200 || (a.OK != nil && !*a.OK) || a.Membership == nil {
-		code := a.Code
+		code, reason := a.Code, a.Error
 		if code == "" {
 			code = fmt.Sprintf("http_%d", status)
+			// The broker's refusal of a token is the one that has no code.
+			if status == 401 || status == 403 {
+				reason += " (the operator sends the token in its own QUEEN_ADMIN_TOKEN: it must be one of the broker's admin role)"
+			}
 		}
-		return nil, &Refused{Status: status, Code: code, Reason: a.Error}
+		return nil, &Refused{Status: status, Code: code, Reason: reason}
 	}
 	return a.Membership, nil
 }

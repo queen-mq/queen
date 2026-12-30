@@ -2,9 +2,12 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -46,5 +49,53 @@ func TestTheAPIServerProxyPassesTheQueryOn(t *testing.T) {
 	}
 	if gotPath != "/api/v1/namespaces/queen/pods/queen-0:6632/proxy/health" || gotQuery != "" {
 		t.Fatalf("path %q, query %q", gotPath, gotQuery)
+	}
+}
+
+// A broker with JWT_ENABLED keeps the membership for the admin role: each call
+// carries the operator's token, and none when it has none. A refused one says
+// what the operator lacks, and a refusal that is not about the token does not.
+func TestEveryCallCarriesTheAdminToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Host != "queen-1.queen-headless.queen.svc.cluster.local:6632":
+			t.Errorf("asked %s", r.Host)
+		case r.Header.Get("Authorization") == "Bearer the-admin-token" && r.Method == "DELETE":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"ok":false,"code":"no_quorum","error":"two voters left"}`)
+		case r.Header.Get("Authorization") == "Bearer the-admin-token":
+			_, _ = io.WriteString(w, membership)
+		case len(r.Header.Values("Authorization")) == 0:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"Authentication required"}`)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":"Insufficient permissions"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	// Every pod's name leads to the test server.
+	hc := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}}}
+	with := func(token string) *Client {
+		return &Client{T: &Direct{HTTP: hc, Domain: "queen-headless.queen.svc.cluster.local", Port: 6632, Token: token}}
+	}
+	m, err := with("the-admin-token").Membership(context.Background(), "queen-1")
+	if err != nil || !m.IsVoter(1) {
+		t.Fatalf("%+v %v", m, err)
+	}
+	for token, status := range map[string]int{"": 401, "an-app-token": 403} {
+		_, err := with(token).Membership(context.Background(), "queen-1")
+		var r *Refused
+		if !errors.As(err, &r) || r.Status != status || !strings.Contains(err.Error(), "QUEEN_ADMIN_TOKEN") {
+			t.Fatalf("token %q: %v", token, err)
+		}
+	}
+	_, err = with("the-admin-token").Remove(context.Background(), "queen-1", 3)
+	var r *Refused
+	if !errors.As(err, &r) || r.Code != "no_quorum" || strings.Contains(err.Error(), "QUEEN_ADMIN_TOKEN") {
+		t.Fatalf("%v", err)
 	}
 }
