@@ -162,6 +162,22 @@ pub fn plain_path(path: &str) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(&out).into_owned().into()
 }
 
+/// `uri` with its path spelled plainly ([`plain_path`]) and its query as it
+/// came.
+pub fn plain_uri(uri: &axum::http::Uri) -> axum::http::Uri {
+    let path = plain_path(uri.path());
+    let line = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.into_owned(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(
+        line.parse()
+            .expect("a path is still one with a letter in the place of its escape"),
+    );
+    axum::http::Uri::from_parts(parts).expect("the parts of a URI")
+}
+
 /// Classify a broker-bound request. `path` is the URL path only (no query),
 /// spelled plainly ([`plain_path`]).
 pub fn classify(method: &axum::http::Method, path: &str) -> RouteClass {
@@ -697,27 +713,31 @@ pub fn classify(method: &axum::http::Method, path: &str) -> RouteClass {
 /// an in-RAM gate rather than a DB re-query (EPHEMERAL_QUEUES.md §3.4), which
 /// makes it cheaper for the broker and changes nothing here — the proxy is
 /// counting held sockets, and a forwarded remote pop is held open at its owner
-/// for the full timeout (§3.6, Q5). Its query spells `wait`/`timeout` exactly
-/// as the durable wire does, so `poll_timeout_ms` needs no ephemeral arm.
+/// for the full timeout (§3.6, Q5). Its query names `wait`/`timeout` as the
+/// durable wire does, so `poll_timeout_ms` needs no ephemeral arm.
+///
+/// The query is read as the broker reads it: with its escapes decoded
+/// (`w%61it=true`; everything looked for here is plain letters and digits, so
+/// [`plain_path`] decodes all of it), and with the `1` and the `yes` that an
+/// ephemeral pop takes for `true` as well.
 pub fn is_wait_pop(path: &str, query: Option<&str>) -> bool {
     (path.starts_with("/api/v1/pop/queue/") || path == "/api/v1/ephemeral/pop")
-        && query
-            .map(|q| {
-                q.split('&')
-                    .any(|kv| matches!(kv.split_once('='), Some(("wait", "true"))))
-            })
-            .unwrap_or(false)
+        && query.is_some_and(|q| {
+            plain_path(q)
+                .split('&')
+                .any(|kv| matches!(kv.split_once('='), Some(("wait", "true" | "1" | "yes"))))
+        })
 }
 
-/// Client-requested long-poll timeout in ms, if present.
+/// Client-requested long-poll timeout in ms, if present: the last one, as the
+/// broker takes it.
 pub fn poll_timeout_ms(query: Option<&str>) -> Option<u64> {
-    let q = query?;
-    for kv in q.split('&') {
-        if let Some(("timeout", v)) = kv.split_once('=') {
-            return v.parse().ok();
-        }
-    }
-    None
+    plain_path(query?)
+        .split('&')
+        .filter_map(|kv| kv.strip_prefix("timeout="))
+        .next_back()?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]
@@ -1031,8 +1051,8 @@ mod tests {
             assert_eq!(classify(&Method::GET, p), RouteClass::Read, "GET {p}");
             assert_eq!(classify(&Method::HEAD, p), RouteClass::Read, "HEAD {p}");
         }
-        // The neighbouring read prefixes are NOT method-bounded, and one of
-        // them must not be: the KV browser's list is a `Read` POST (§2.5).
+        // The neighbouring read prefixes are bounded the same way. One POST is
+        // let through by name: the KV browser's list (§2.5).
         assert_eq!(
             classify(&Method::POST, "/api/v1/resources/kv/list"),
             RouteClass::Read
@@ -1044,11 +1064,11 @@ mod tests {
     /// next reader has to re-derive. Its two routes live under
     /// `/api/v1/resources` on purpose: a console list is read-only,
     /// viewer-visible and cursor-paged over a whole namespace, which is exactly
-    /// what the reads prefix already means — no proxy arm, no plan flag, no
-    /// quota interaction, where `POST /api/v1/kv` would be `Gated(Kv, Mixed)`
-    /// and invisible to the Viewer the page is for. The list is a POST because
-    /// its cursor IS a key, and a key in a query string is the leak §5.5
-    /// forbids; the reads prefix is method-agnostic, so that costs nothing.
+    /// what the reads prefix already means — no plan flag, no quota
+    /// interaction, where `POST /api/v1/kv` would be `Gated(Kv, Mixed)` and
+    /// invisible to the Viewer the page is for. The list is a POST because its
+    /// cursor IS a key, and a key in a query string is the leak §5.5 forbids:
+    /// `classify` names it as the one POST under the prefix that reads.
     #[test]
     fn the_kv_browser_routes_fall_through_to_read_on_purpose() {
         assert_eq!(
@@ -1518,6 +1538,42 @@ mod tests {
         assert!(!is_wait_pop("/api/v1/pop/queue/q", Some("timeout=5000")));
         assert!(!is_wait_pop("/api/v1/push", Some("wait=true")));
         assert_eq!(poll_timeout_ms(Some("wait=true&timeout=5000")), Some(5000));
+    }
+
+    /// The broker decodes the query, and an ephemeral pop takes three words for
+    /// true: a pop that waits there takes its place here, however it is spelled.
+    #[test]
+    fn a_pop_that_waits_is_seen_in_every_spelling() {
+        for path in ["/api/v1/pop/queue/q", "/api/v1/ephemeral/pop"] {
+            for q in [
+                "w%61it=true",
+                "queue=q&wait=%74%72ue",
+                "%77%61%69%74=true&batch=1",
+                "wait=1",
+                "wait=yes",
+                "wait=%31",
+                "wait=false&wait=true",
+            ] {
+                assert!(is_wait_pop(path, Some(q)), "{path}?{q}");
+            }
+            for q in [
+                "wait=false",
+                "wait=0",
+                "wait",
+                "w%2561it=true",
+                "await=true",
+            ] {
+                assert!(!is_wait_pop(path, Some(q)), "{path}?{q}");
+            }
+        }
+        for (q, ms) in [
+            ("wait=true&t%69meout=%35000", Some(5000)),
+            ("timeout=1&timeout=60000", Some(60_000)),
+            ("wait=true", None),
+            ("timeout=soon", None),
+        ] {
+            assert_eq!(poll_timeout_ms(Some(q)), ms, "{q}");
+        }
     }
 
     /// The RAM pop parks exactly like the durable one, so it must take the

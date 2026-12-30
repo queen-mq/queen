@@ -1442,12 +1442,14 @@ pub(crate) fn build_raft_router(
             authenticator,
             crate::auth::auth_middleware,
         ))
-        // Outermost: a follower hands the request to the leader untouched,
-        // before auth or tenancy spend anything on it.
+        // A follower hands the request to the leader untouched, before auth or
+        // tenancy spend anything on it.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             forward_to_leader,
         ))
+        // Outermost: every layer reads the path.
+        .layer(axum::middleware::from_fn(one_spelling))
         .with_state(state)
 }
 
@@ -1480,6 +1482,20 @@ async fn admit_edge(req: axum::extract::Request, next: axum::middleware::Next) -
             retry_after_s: o.retry_after_s,
         }),
     }
+}
+
+/// The path with its escaped letters written out
+/// ([`queen_proxy::routes::plain_path`]), as the proxy hands it over: one
+/// spelling for every layer, for the handlers and for the leader that a
+/// follower hands the call to. The generic facade decodes a path before it
+/// looks for its route, so `GET /api/v1/%73tatus/queues/orders` was answered,
+/// while the memory guard took it for no route it knows.
+#[cfg(feature = "server")]
+async fn one_spelling(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if req.uri().path().contains('%') {
+        *req.uri_mut() = queen_proxy::routes::plain_uri(req.uri());
+    }
+    next.run(req).await
 }
 
 /// The memory guard at the HTTP edge ([`crate::memguard`]). Over the hard
@@ -3744,6 +3760,41 @@ mod tests {
             call("GET", "/api/v1/messages").await.status(),
             StatusCode::OK
         );
+    }
+
+    /// The guard judges the route that answers, however its letters are
+    /// spelled. A name keeps the escapes it needs, and the query stays as it
+    /// came.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn every_layer_reads_one_spelling_of_a_path() {
+        use axum::http::{Method, StatusCode, Uri};
+        use tower::ServiceExt;
+
+        let app = axum::Router::new()
+            .fallback(|uri: Uri| async move { uri.to_string() })
+            .layer(axum::middleware::from_fn(|req, next| {
+                super::memory_guard_at(crate::memguard::LEVEL_HARD, req, next)
+            }))
+            .layer(axum::middleware::from_fn(super::one_spelling));
+        let call = |method: Method, uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let req = axum::http::Request::builder().method(method).uri(uri);
+                let req = req.body(axum::body::Body::empty()).expect("request");
+                let resp = app.oneshot(req).await.expect("answer");
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), 1 << 16).await;
+                (status, body.expect("body"))
+            }
+        };
+        for push in ["/api/v1/push", "/api/v1/%70ush"] {
+            let (status, _) = call(Method::POST, push).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{push}");
+        }
+        let (status, seen) = call(Method::POST, "/api/v1/%61ck/a%2Fb%2571?q=%71").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(seen, "/api/v1/ack/a%2Fb%2571?q=%71");
     }
 
     /// Every HTTP pop shape (queue, pinned partition, namespace discovery;
