@@ -97,7 +97,9 @@ const AUTH = "server/src/auth.rs";
 // Rust evaluates it: `POST /api/v1/feed` (every push of the tenant's queues in
 // log order) is read-only, right after the fetch arm whose records it reads,
 // and outside the `m === "GET"` block for the same reason (a body request).
-const ACCESS_FINGERPRINT = "52ced24484907d2d";
+// 2026-12-30: the rule reads the path with its escapes decoded, as the adapter
+// does. No published path has one, so nothing changes here.
+const ACCESS_FINGERPRINT = "6a78b34ac7acdec5";
 
 /** PLAN_PG_CONNECTORS.md — the connectors config surface (feature `pg`). */
 function isConnectorsPath(path) {

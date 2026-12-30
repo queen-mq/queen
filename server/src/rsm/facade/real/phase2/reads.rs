@@ -17,6 +17,7 @@ use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::store::keys;
 use crate::rsm::store::rows::{self, DlqRow, PartitionRow};
 use crate::rsm::store::{Keyspace, Reads, Store, TypedReads};
+use crate::util::pct_decode;
 
 mod kafka_groups;
 mod messages;
@@ -153,32 +154,6 @@ struct FetchEntry {
     offset: i64,
     #[serde(rename = "maxBytes")]
     max_bytes: Option<i64>,
-}
-
-/// Percent-decode one path segment (`%3A` → `:`, `%2F` → `/`) the way axum's
-/// `Path` decodes the segments of the routes the router names: a `%` decodes
-/// only before two hex digits and is otherwise kept as it stands, and `+`
-/// stays `+` (a space is `+` only in a query string).
-pub(super) fn pct_decode(segment: &str) -> String {
-    if !segment.contains('%') {
-        return segment.to_string();
-    }
-    let hex = |c: u8| (c as char).to_digit(16);
-    let b = segment.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push((hi * 16 + lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl RaftFacade {
