@@ -324,6 +324,22 @@ impl<S: Store + 'static> NodeReplicator<S> {
         }
     }
 
+    /// [`NodeReplicator::call_peer`] for a caller with room for `max` bytes: a
+    /// longer answer is not read.
+    pub async fn call_peer_max(
+        &self,
+        raft_addr: &str,
+        path: &str,
+        body: bytes::Bytes,
+        ttl: std::time::Duration,
+        max: u64,
+    ) -> Result<super::raft::AnswerInRoom, String> {
+        match self {
+            NodeReplicator::Local(_) => Err("not a cluster node".to_string()),
+            NodeReplicator::Raft(r) => r.call_peer_max(raft_addr, path, body, ttl, max).await,
+        }
+    }
+
     /// Send a prepared command to the leader.
     pub async fn forward_command(
         &self,

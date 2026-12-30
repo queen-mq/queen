@@ -2,10 +2,10 @@
 //!
 //! Each side counts what it moves: the server side in a layer around every
 //! Raft route ([`super::network`]'s `serve`), the client side at each call
-//! (`network::post_raw`, the append stream, the forward streams, the standby
-//! link). So a node's `sent` is what it wrote and its `received` what it
-//! read, and the cluster's `sent`, summed over its nodes, is what crossed the
-//! wire.
+//! (`network::post_raw`, `network::post_with_room`, the append stream, the
+//! forward streams, the standby link). So a node's `sent` is what it wrote
+//! and its `received` what it read, and the cluster's `sent`, summed over its
+//! nodes, is what crossed the wire.
 //!
 //! | channel | routes |
 //! |---|---|

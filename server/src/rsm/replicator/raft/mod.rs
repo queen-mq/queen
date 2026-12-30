@@ -232,6 +232,13 @@ pub struct MemberView {
     pub heartbeat_age_ms: Option<u64>,
 }
 
+/// A peer's answer to [`RaftReplicator::call_peer_max`].
+pub enum AnswerInRoom {
+    Whole(bytes::Bytes),
+    /// It has this many bytes, more than the caller has room for.
+    TooLarge(u64),
+}
+
 /// The membership as one node sees it.
 #[derive(Clone, Debug, Default)]
 pub struct ClusterView {
@@ -2583,6 +2590,45 @@ impl<S: Store + 'static> RaftReplicator<S> {
                 network::Fail::Unreachable(m) | network::Fail::Network(m) => m,
             }
         })
+    }
+
+    /// [`RaftReplicator::call_peer`] for a caller with room for `max` bytes: a
+    /// longer answer is not read.
+    pub async fn call_peer_max(
+        &self,
+        raft_addr: &str,
+        path: &str,
+        body: bytes::Bytes,
+        ttl: Duration,
+        max: u64,
+    ) -> Result<AnswerInRoom, String> {
+        let Some((client, token)) = self.rpc.as_ref() else {
+            return Err("not a cluster node".to_string());
+        };
+        let url = shared_port::url(raft_addr, self.shared.group, path, token.as_deref()).await;
+        let read = network::post_with_room(
+            client,
+            &url,
+            token.as_deref(),
+            "application/json",
+            axum::body::Body::from(body),
+            ttl,
+            |declared| match declared {
+                Some(n) if n > max => Err(n),
+                _ => Ok(((), usize::try_from(max).unwrap_or(usize::MAX))),
+            },
+        )
+        .await;
+        match read {
+            Ok(network::Read::Whole(text, ())) => Ok(AnswerInRoom::Whole(text)),
+            Ok(network::Read::NoRoom(n)) => Ok(AnswerInRoom::TooLarge(n)),
+            // How much longer it is, nobody said.
+            Ok(network::Read::Longer) => Ok(AnswerInRoom::TooLarge(max.saturating_mul(2))),
+            Err(network::Fail::Unreachable(m) | network::Fail::Network(m)) => {
+                shared_port::refresh(raft_addr, self.shared.group, token.as_deref());
+                Err(m)
+            }
+        }
     }
 
     /// Whether this node is part of a multi-node cluster (it has peers to

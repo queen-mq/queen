@@ -35,21 +35,24 @@ pub(super) fn local_queue_sums(tenant: &str, from_us: i64) -> Vec<QueueSum> {
         return Vec::new();
     };
     let mut by: BTreeMap<String, QueueSum> = BTreeMap::new();
-    for r in store
-        .range(from_us, i64::MAX)
-        .queue
-        .into_iter()
-        .filter(|r| r.tenant == tenant)
-    {
-        let s = by.entry(r.queue.clone()).or_insert_with(|| QueueSum {
-            queue: r.queue.clone(),
-            ..Default::default()
-        });
-        s.pushed += r.push_messages;
-        s.popped += r.pop_messages;
-        s.ack_ok += r.ack_success;
-        s.ack_failed += r.ack_failed;
-    }
+    store.visit_queue_rows(from_us, i64::MAX, |r| {
+        if r.tenant != tenant {
+            return;
+        }
+        if !by.contains_key(&r.queue) {
+            let new = QueueSum {
+                queue: r.queue.clone(),
+                ..Default::default()
+            };
+            by.insert(r.queue.clone(), new);
+        }
+        if let Some(s) = by.get_mut(&r.queue) {
+            s.pushed += r.push_messages;
+            s.popped += r.pop_messages;
+            s.ack_ok += r.ack_success;
+            s.ack_failed += r.ack_failed;
+        }
+    });
     by.into_values().collect()
 }
 
@@ -117,7 +120,9 @@ impl RaftFacade {
         let now = super::super::wall_micros();
         let from_us = now - health_score::WINDOW.as_micros() as i64;
         let members = self.raft_members_json().await;
-        let stats = self.queue_stats(ctx, true).await?;
+        let stats = self
+            .queue_stats(&ctx.tenant, ctx.walks_until(), true)
+            .await?;
         let (sums, ack_rows_missing) = self.gather_queue_sums(&ctx.tenant, from_us).await;
         // The acks cover the window, or less on a node that started since:
         // a backlog judged at a 15-minute pace on 2 minutes of acks would
@@ -198,5 +203,56 @@ impl RaftFacade {
             200,
             health_score::report(&inputs, view, extra).to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rsm::dashboard::model::{trunc_us, QueueRow, US_PER_MIN};
+    use crate::rsm::dashboard::store::{open_global, Flush};
+
+    /// Every node adds up a quarter of an hour of its rows for every score: it
+    /// copies none of them.
+    #[test]
+    fn the_sums_of_the_score_copy_no_row() {
+        let dir = std::env::temp_dir().join(format!("queen-health-sums-{}", std::process::id()));
+        // One store per process, which other tests write too: hence a tenant
+        // of its own.
+        let store = open_global(&dir.join("dash.db")).expect("a store");
+        let minute = trunc_us(super::super::super::wall_micros(), US_PER_MIN);
+        let rows = |tenant: &str| -> Vec<QueueRow> {
+            (0..15 * 1_000)
+                .map(|i| QueueRow {
+                    bucket_us: minute - (i / 1_000) * US_PER_MIN,
+                    tenant: tenant.into(),
+                    queue: format!("orders-{}", i % 20),
+                    push_messages: 1,
+                    pop_messages: 2,
+                    ack_success: 3,
+                    ack_failed: 4,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        for tenant in ["health-sums", "health-sums-other"] {
+            store.append(Flush {
+                queue: rows(tenant),
+                ..Default::default()
+            });
+        }
+        // Ten of the fifteen minutes: 50 rows a queue and minute.
+        let from = minute - 9 * US_PER_MIN;
+        let (sums, peak) = crate::test_alloc::peak_during(|| local_queue_sums("health-sums", from));
+        assert_eq!(sums.len(), 20);
+        for s in &sums {
+            assert!(s.queue.starts_with("orders-"), "{}", s.queue);
+            assert_eq!((s.pushed, s.popped), (500, 1_000), "{}", s.queue);
+            assert_eq!((s.ack_ok, s.ack_failed), (1_500, 2_000), "{}", s.queue);
+        }
+        if let Some(peak) = peak {
+            assert!(peak < 32 << 10, "{peak} bytes for the sums of 20 queues");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

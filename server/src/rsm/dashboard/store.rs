@@ -8,7 +8,7 @@
 //! twice the live rows. Losing the unflushed tail loses a graph point, never
 //! queue state.
 
-use std::collections::VecDeque;
+use std::collections::vec_deque::{Iter, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
+use super::gather::Ask;
 use super::model::{BacklogRow, ParkedRow, QueueRow, SystemRow, WorkerRow, US_PER_SEC};
 
 const MAGIC: &[u8; 8] = b"QNDASH1\0";
@@ -71,9 +72,11 @@ impl Flush {
     }
 }
 
-/// Rows in a time range, as a gather returns them (JSON on the wire).
-pub type Rows = Flush;
+/// Rows in a time range, as a node answers them (JSON on the wire).
+pub use super::gather::Rows;
 
+/// Each list is in the order of its rows' stamps, equal stamps in the order
+/// they came: a slice of time is then found by two binary searches.
 #[derive(Default)]
 struct Window {
     worker: VecDeque<WorkerRow>,
@@ -95,11 +98,21 @@ impl Window {
     }
 
     fn add(&mut self, f: Flush) {
-        self.worker.extend(f.worker);
-        self.system.extend(f.system);
-        self.queue.extend(f.queue);
-        self.parked.extend(f.parked);
-        self.backlog.extend(f.backlog);
+        for r in f.worker {
+            put(&mut self.worker, r, |r| r.at_us);
+        }
+        for r in f.system {
+            put(&mut self.system, r, |r| r.at_us);
+        }
+        for r in f.queue {
+            put(&mut self.queue, r, |r| r.bucket_us);
+        }
+        for r in f.parked {
+            put(&mut self.parked, r, |r| r.bucket_us);
+        }
+        for r in f.backlog {
+            put(&mut self.backlog, r, |r| r.bucket_us);
+        }
     }
 
     fn trim(&mut self, now_us: i64, r: &Retention) {
@@ -136,6 +149,24 @@ impl Window {
             self.backlog.pop_front();
         }
     }
+}
+
+/// Add a row at its place in time: the end, unless the clock was set back.
+fn put<T>(q: &mut VecDeque<T>, row: T, at: impl Fn(&T) -> i64) {
+    let t = at(&row);
+    if q.back().is_none_or(|last| at(last) <= t) {
+        q.push_back(row);
+    } else {
+        let i = q.partition_point(|x| at(x) <= t);
+        q.insert(i, row);
+    }
+}
+
+/// The rows stamped in `[from, to)`.
+fn between<T>(q: &VecDeque<T>, from: i64, to: i64, at: impl Fn(&T) -> i64) -> Iter<'_, T> {
+    let a = q.partition_point(|x| at(x) < from);
+    let b = q.partition_point(|x| at(x) < to).max(a);
+    q.range(a..b)
 }
 
 /// The node's dashboard rows.
@@ -244,79 +275,98 @@ impl DashStore {
         }
     }
 
-    /// [`DashStore::range`] plus, when `totals`, ONE extra worker row stamped
-    /// just before `from_us` that carries the counter sums of every older
-    /// worker row this node keeps: what the status view's lifetime totals
-    /// need, without shipping a week of rows on every refresh.
-    pub fn range_with_totals(&self, from_us: i64, to_us: i64, totals: bool) -> Rows {
-        let mut rows = self.range(from_us, to_us);
-        if totals {
-            let win = self.win.lock().unwrap_or_else(|p| p.into_inner());
-            let mut t: Option<WorkerRow> = None;
-            for r in win.worker.iter().filter(|r| r.at_us < from_us) {
-                let acc = t.get_or_insert_with(|| WorkerRow {
-                    at_us: from_us - 1,
-                    hostname: r.hostname.clone(),
-                    worker_id: r.worker_id,
-                    pid: 0,
+    /// The rows `ask` names. Its `totals` add ONE worker row, first of its
+    /// list and stamped just before the slice, that carries the counter sums
+    /// of every older worker row this node keeps: what the lifetime totals of
+    /// two views need, without a week of rows on every refresh.
+    ///
+    /// When their text would be longer than the ask allows, only how long it
+    /// would be ([`Rows::too_large`]): the rows are counted first, and nothing
+    /// is copied.
+    pub fn rows(&self, ask: &Ask) -> Rows {
+        let win = self.win.lock().unwrap_or_else(|p| p.into_inner());
+        let (from, to) = (ask.from_us, ask.to_us);
+        let worker = || {
+            let named = ask.wants("worker");
+            between(&win.worker, from, to, |r| r.at_us).filter(move |_| named)
+        };
+        let system = || {
+            let named = ask.wants("system");
+            between(&win.system, from, to, |r| r.at_us).filter(move |_| named)
+        };
+        let queue =
+            || between(&win.queue, from, to, |r| r.bucket_us).filter(|r| ask.takes_queue(r));
+        let parked =
+            || between(&win.parked, from, to, |r| r.bucket_us).filter(|r| ask.takes_parked(r));
+        let backlog =
+            || between(&win.backlog, from, to, |r| r.bucket_us).filter(|r| ask.takes_backlog(r));
+        let older = (ask.totals && ask.wants("worker"))
+            .then(|| older_sums(&win, from))
+            .flatten();
+        if let Some(most) = ask.max_bytes {
+            let cost = Rows::EMPTY_TEXT
+                + older.as_ref().map_or(0, WorkerRow::text_cost)
+                + worker().map(WorkerRow::text_cost).sum::<u64>()
+                + system().map(SystemRow::text_cost).sum::<u64>()
+                + queue().map(QueueRow::text_cost).sum::<u64>()
+                + parked().map(ParkedRow::text_cost).sum::<u64>()
+                + backlog().map(BacklogRow::text_cost).sum::<u64>();
+            if cost > most {
+                return Rows {
+                    too_large: Some(cost),
                     ..Default::default()
-                });
-                acc.push_requests += r.push_requests;
-                acc.push_messages += r.push_messages;
-                acc.pop_requests += r.pop_requests;
-                acc.pop_messages += r.pop_messages;
-                acc.ack_requests += r.ack_requests;
-                acc.ack_messages += r.ack_messages;
-                acc.ack_success += r.ack_success;
-                acc.ack_failed += r.ack_failed;
-                acc.transactions += r.transactions;
-                acc.dlq += r.dlq;
-                acc.db_errors += r.db_errors;
-            }
-            if let Some(t) = t {
-                rows.worker.insert(0, t);
+                };
             }
         }
-        rows
+        Rows {
+            worker: older.into_iter().chain(worker().cloned()).collect(),
+            system: system().cloned().collect(),
+            queue: queue().cloned().collect(),
+            parked: parked().cloned().collect(),
+            backlog: backlog().cloned().collect(),
+            too_large: None,
+        }
+    }
+
+    /// Show `f` every queue row stamped in `[from_us, to_us)`. No row is
+    /// copied; `f` runs under the store's lock.
+    pub fn visit_queue_rows(&self, from_us: i64, to_us: i64, f: impl FnMut(&QueueRow)) {
+        let win = self.win.lock().unwrap_or_else(|p| p.into_inner());
+        between(&win.queue, from_us, to_us, |r| r.bucket_us).for_each(f);
     }
 
     /// Every row stamped in `[from_us, to_us)`.
+    #[cfg(test)]
     pub fn range(&self, from_us: i64, to_us: i64) -> Rows {
-        let win = self.win.lock().unwrap_or_else(|p| p.into_inner());
-        let inr = |t: i64| t >= from_us && t < to_us;
-        Rows {
-            worker: win
-                .worker
-                .iter()
-                .filter(|r| inr(r.at_us))
-                .cloned()
-                .collect(),
-            system: win
-                .system
-                .iter()
-                .filter(|r| inr(r.at_us))
-                .cloned()
-                .collect(),
-            queue: win
-                .queue
-                .iter()
-                .filter(|r| inr(r.bucket_us))
-                .cloned()
-                .collect(),
-            parked: win
-                .parked
-                .iter()
-                .filter(|r| inr(r.bucket_us))
-                .cloned()
-                .collect(),
-            backlog: win
-                .backlog
-                .iter()
-                .filter(|r| inr(r.bucket_us))
-                .cloned()
-                .collect(),
-        }
+        self.rows(&Ask::all(from_us, to_us))
     }
+}
+
+/// The counters of every worker row stamped before `from_us`, added up in one
+/// row stamped just before it. `None` when there is no such row.
+fn older_sums(win: &Window, from_us: i64) -> Option<WorkerRow> {
+    let mut t: Option<WorkerRow> = None;
+    for r in between(&win.worker, i64::MIN, from_us, |r| r.at_us) {
+        let acc = t.get_or_insert_with(|| WorkerRow {
+            at_us: from_us - 1,
+            hostname: r.hostname.clone(),
+            worker_id: r.worker_id,
+            pid: 0,
+            ..Default::default()
+        });
+        acc.push_requests += r.push_requests;
+        acc.push_messages += r.push_messages;
+        acc.pop_requests += r.pop_requests;
+        acc.pop_messages += r.pop_messages;
+        acc.ack_requests += r.ack_requests;
+        acc.ack_messages += r.ack_messages;
+        acc.ack_success += r.ack_success;
+        acc.ack_failed += r.ack_failed;
+        acc.transactions += r.transactions;
+        acc.dlq += r.dlq;
+        acc.db_errors += r.db_errors;
+    }
+    t
 }
 
 fn now_us() -> i64 {
@@ -514,6 +564,183 @@ mod tests {
         let r = s.range(0, i64::MAX);
         assert_eq!(r.queue.len(), 3);
         assert_eq!(r.queue[0].bucket_us, now - 2);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A row stamped before the last one, after the clock was set back, does
+    /// not stay behind when its time is over, and every slice finds it.
+    #[test]
+    fn rows_stay_in_order_when_the_clock_is_set_back() {
+        let d = dir();
+        let now = now_us();
+        let keep = Retention {
+            node_us: 3600 * US_PER_SEC,
+            queue_us: 3600 * US_PER_SEC,
+            max_queue_rows: 100,
+        };
+        let s = DashStore::open(d.join("dash.db"), keep).unwrap();
+        let ago = |s: i64| now - s * US_PER_SEC;
+        let row = |at_us: i64| WorkerRow {
+            at_us,
+            ..Default::default()
+        };
+        let put = |at: i64| {
+            s.append(Flush {
+                worker: vec![row(at)],
+                ..Default::default()
+            })
+        };
+        put(ago(0));
+        put(ago(7200));
+        let stamps = |from: i64, to: i64| -> Vec<i64> {
+            s.range(from, to).worker.iter().map(|r| r.at_us).collect()
+        };
+        assert_eq!(stamps(0, i64::MAX), [ago(0)]);
+
+        let mut all = vec![ago(0)];
+        for a in [100, 200, 150, 150, 300, 10] {
+            put(ago(a));
+            all.push(ago(a));
+        }
+        all.sort_unstable();
+        for from in [0, 10, 11, 100, 150, 151, 250, 400] {
+            for to in [0, 9, 10, 100, 149, 150, 300] {
+                let (from, to) = (ago(from), ago(to));
+                let want = all.iter().filter(|t| from <= **t && **t < to);
+                let want: Vec<i64> = want.copied().collect();
+                assert_eq!(stamps(from, to), want, "[{from}, {to})");
+            }
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_ask_gets_the_kinds_it_names_and_no_more_than_it_may() {
+        let d = dir();
+        let now = now_us();
+        let day = 24 * 3600 * US_PER_SEC;
+        let keep = Retention {
+            node_us: 8 * day,
+            queue_us: 2 * day,
+            max_queue_rows: 1_000_000,
+        };
+        let s = DashStore::open(d.join("dash.db"), keep).unwrap();
+        let mut f = Flush::default();
+        for m in 0..500 {
+            let at_us = now - m * 60 * US_PER_SEC;
+            f.worker.push(WorkerRow {
+                at_us,
+                hostname: "n1".into(),
+                push_messages: 1,
+                ..Default::default()
+            });
+            f.system.push(SystemRow {
+                at_us,
+                hostname: "n1".into(),
+                metrics_json: "{\"cpu\":{}}".into(),
+                ..Default::default()
+            });
+            for (tenant, queue) in [("t1", "a"), ("t1", "b"), ("t2", "a")] {
+                let (tenant, queue) = (tenant.to_string(), queue.to_string());
+                f.backlog.push(BacklogRow {
+                    bucket_us: at_us,
+                    tenant: tenant.clone(),
+                    queue: if queue == "a" {
+                        String::new()
+                    } else {
+                        queue.clone()
+                    },
+                    ..Default::default()
+                });
+                f.parked.push(ParkedRow {
+                    bucket_us: at_us,
+                    tenant: tenant.clone(),
+                    queue: queue.clone(),
+                    ..Default::default()
+                });
+                f.queue.push(QueueRow {
+                    bucket_us: at_us,
+                    tenant,
+                    queue,
+                    ..Default::default()
+                });
+            }
+        }
+        s.append(f);
+        let lens = |r: &Rows| {
+            [
+                r.worker.len(),
+                r.system.len(),
+                r.queue.len(),
+                r.parked.len(),
+                r.backlog.len(),
+            ]
+        };
+        let (from, to) = (0, i64::MAX);
+        assert_eq!(
+            lens(&s.range(from, to)),
+            [500, 500, 1_500, 1_500, 1_500],
+            "every kind of every tenant"
+        );
+        assert_eq!(
+            lens(&s.rows(&Ask::of(&["system"], from, to))),
+            [0, 500, 0, 0, 0]
+        );
+        // A kind of a later release that this node has never heard of.
+        assert_eq!(
+            lens(&s.rows(&Ask::of(&["worker", "weather"], from, to))),
+            [500, 0, 0, 0, 0]
+        );
+        let of = |tenant: &str, queue: Option<&str>| {
+            s.rows(&Ask {
+                tenant: Some(tenant.into()),
+                queue: queue.map(str::to_string),
+                ..Ask::of(&["queue", "parked", "backlog"], from, to)
+            })
+        };
+        let t1 = of("t1", None);
+        assert_eq!(lens(&t1), [0, 0, 1_000, 1_000, 1_000]);
+        assert!(t1.queue.iter().all(|r| r.tenant == "t1"));
+        assert!(t1.parked.iter().all(|r| r.tenant == "t1"));
+        assert!(t1.backlog.iter().all(|r| r.tenant == "t1"));
+        // One queue: its rows, and the tenant's own backlog rows, which say
+        // that there was a reading.
+        let a = of("t1", Some("a"));
+        assert_eq!(lens(&a), [0, 0, 500, 500, 500]);
+        assert!(a.queue.iter().all(|r| r.queue == "a"));
+        let b = of("t1", Some("b"));
+        assert_eq!(lens(&b), [0, 0, 500, 500, 1_000]);
+        // The older rows' sums come with the worker rows only.
+        let sums = Ask {
+            totals: true,
+            ..Ask::of(&["worker"], now, to)
+        };
+        let w = s.rows(&sums).worker;
+        assert_eq!((w.len(), w[0].push_messages), (2, 499));
+        let none = Ask {
+            totals: true,
+            ..Ask::of(&["system"], now, to)
+        };
+        assert_eq!(lens(&s.rows(&none)), [0, 1, 0, 0, 0]);
+
+        // No more than the asker has room for: then only how much it is.
+        let whole = Ask::of(&["queue"], from, to);
+        let cost = s.rows(&whole).text_cost();
+        let allowed = |max: u64| {
+            s.rows(&Ask {
+                max_bytes: Some(max),
+                ..whole.clone()
+            })
+        };
+        assert_eq!(lens(&allowed(cost)), [0, 0, 1_500, 0, 0]);
+        assert_eq!(allowed(cost).too_large, None);
+        assert_eq!(lens(&allowed(cost - 1)), [0; 5]);
+        assert_eq!(allowed(cost - 1).too_large, Some(cost));
+        // Counting copies nothing.
+        let (_, peak) = crate::test_alloc::peak_during(|| allowed(cost - 1));
+        if let Some(peak) = peak {
+            assert!(peak < 4 << 10, "{peak} bytes to count {cost}");
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 }

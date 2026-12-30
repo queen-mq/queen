@@ -15,7 +15,7 @@
 //!
 //! | Consumer | Default share | Setting |
 //! |---|---|---|
-//! | answers being built or sent (pops, fetch, feed, pages, Kafka fetch) | 12% (32 MiB to 4 GiB) | `QUEEN_ANSWER_BUDGET_MB` |
+//! | answers being built or sent (pops, fetch, feed, pages, Kafka fetch) and what a dashboard read holds | 12% (32 MiB to 4 GiB) | `QUEEN_ANSWER_BUDGET_MB` |
 //! | commands in the write pipeline (push admission) | at most 12% | `QUEEN_RAFT_ADMIT_MAX_MB` |
 //! | the leader's dedup front | at most 25% | `QUEEN_RAFT_DEDUP_FRONT_MB` |
 //! | the stored rows kept as caches of LMDB (partitions, cursors, KV, timers…) | 30% (at least 64 MiB) | `QUEEN_STORE_CACHE_MB` |
@@ -449,6 +449,12 @@ impl ByteBudget {
         }
     }
 
+    /// Count a refusal of a holder that asked for free room only and gave up
+    /// (`answer_permit::spare_within`): it never stood in this budget's queue.
+    pub fn note_refused(&self) {
+        self.0.refused.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn stats(&self) -> BudgetStats {
         let free = self
             .0
@@ -568,7 +574,9 @@ where
 
 /// The answers budget: the bytes of every large answer this node is building
 /// or sending (a pop's pieces, a fetch, a feed page, a message or trace page,
-/// a Kafka fetch). Sized by [`answers_cap_bytes`].
+/// a Kafka fetch), and all that a dashboard read holds from its first question
+/// to its last byte ([`crate::rsm::dashboard::gather`]). Sized by
+/// [`answers_cap_bytes`].
 pub fn answers() -> &'static ByteBudget {
     static B: OnceLock<ByteBudget> = OnceLock::new();
     B.get_or_init(|| ByteBudget::new("answers", answers_cap_bytes()))

@@ -142,8 +142,9 @@ fn weight(point: &Map<String, Value>, key: &str) -> f64 {
 mod tests {
     use super::*;
     use crate::rsm::dashboard::model::{BacklogRow, SystemRow, WorkerRow};
-    use crate::rsm::dashboard::node_views::{status_json, worker_metrics_json, StatusState};
-    use crate::rsm::dashboard::queue_views::backlog_json;
+    use crate::rsm::dashboard::node_views::whole::{status_json, worker_metrics_json};
+    use crate::rsm::dashboard::node_views::StatusState;
+    use crate::rsm::dashboard::queue_views::whole::backlog_json;
 
     const MIN: i64 = 60_000_000;
     const T0: i64 = 1_798_463_160_000_000; // 2026-12-28T13:06:00Z

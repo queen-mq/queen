@@ -319,29 +319,48 @@ impl LocalMetrics {
     }
 
     /// The tenant's partition churn in `[from_us, to_us)`, the open minute
-    /// included.
-    pub fn churn_rows(
+    /// included, when its rows take at most `most` bytes
+    /// ([`ChurnRow::text_cost`](crate::rsm::dashboard::model::ChurnRow::text_cost)).
+    /// Otherwise about what they would take, and the reading stops at the row
+    /// that passes `most`: apply takes this lock for every partition that
+    /// comes or goes.
+    pub fn churn_slice(
         &self,
         tenant: &str,
         from_us: i64,
         to_us: i64,
-    ) -> Vec<crate::rsm::dashboard::model::ChurnRow> {
+        most: u64,
+    ) -> Result<Vec<crate::rsm::dashboard::model::ChurnRow>, u64> {
+        use crate::rsm::dashboard::model::{ChurnRow, US_PER_MIN};
         let state = self.state.lock_unpoisoned();
-        state
+        let mut rows = Vec::new();
+        let mut cost = 0u64;
+        for ((b, t, q), (c, d)) in state
             .churn
             .range((from_us, String::new(), String::new())..)
             .take_while(|((b, _, _), _)| *b < to_us)
             .filter(|((_, t, _), _)| t == tenant)
-            .map(
-                |((b, t, q), (c, d))| crate::rsm::dashboard::model::ChurnRow {
-                    bucket_us: *b,
-                    tenant: t.clone(),
-                    queue: q.clone(),
-                    created: *c,
-                    deleted: *d,
-                },
-            )
-            .collect()
+        {
+            let row = ChurnRow {
+                bucket_us: *b,
+                tenant: t.clone(),
+                queue: q.clone(),
+                created: *c,
+                deleted: *d,
+            };
+            cost += row.text_cost();
+            if cost > most {
+                // As dense to the end as it was up to here. Never less than
+                // twice `most`, so that a caller who allows more for a single
+                // minute is there in a few steps.
+                let read = (b - from_us).max(US_PER_MIN) as u128;
+                let all = ((to_us - from_us) as u128).max(read);
+                let whole = u64::try_from(u128::from(cost) * all / read).unwrap_or(u64::MAX);
+                return Err(whole.max(most.saturating_mul(2)));
+            }
+            rows.push(row);
+        }
+        Ok(rows)
     }
 
     /// The tenant's retention steps in `[from_us, to_us)` as dashboard rows.
@@ -537,6 +556,60 @@ mod tests {
         let last = LocalMetrics::load(path.clone()).unwrap();
         assert_eq!(last.retention_json("t")["totals"]["eventCount"], 101);
         drop(last);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Apply takes the lock of the churn for every partition that comes or
+    /// goes: a read holds it for no more rows than it has room for.
+    #[test]
+    fn a_slice_of_churn_ends_at_what_the_reader_has_room_for() {
+        use crate::rsm::dashboard::model::{ChurnRow, US_PER_MIN};
+        let root = std::env::temp_dir().join(format!(
+            "queen-local-metrics-churn-{}-{}",
+            std::process::id(),
+            crate::util::now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = LocalMetrics::load(root.join("local.db")).unwrap();
+        const QUEUES: i64 = 40;
+        let t0 = 28_000_000 * US_PER_MIN;
+        let at = |m: i64| t0 + m * US_PER_MIN;
+        for m in 0..100 {
+            for q in 0..QUEUES {
+                store.record_churn(at(m), "t", &format!("q{q:02}"), 1, 2);
+                store.record_churn(at(m), "other", "q", 5, 5);
+            }
+        }
+        let all = store
+            .churn_slice("t", at(10), at(20), u64::MAX)
+            .expect("no limit");
+        assert_eq!(all.len() as i64, 10 * QUEUES);
+        assert!(all.iter().all(|r| r.tenant == "t"));
+        assert!(all
+            .iter()
+            .all(|r| at(10) <= r.bucket_us && r.bucket_us < at(20)));
+        assert_eq!((all[0].created, all[0].deleted), (1, 2));
+
+        // Just enough, and one byte less.
+        let cost: u64 = all.iter().map(ChurnRow::text_cost).sum();
+        let got = store.churn_slice("t", at(10), at(20), cost);
+        assert_eq!(got.expect("it fits").len(), all.len());
+        let more = store
+            .churn_slice("t", at(10), at(20), cost - 1)
+            .expect_err("it does not");
+        assert!(more >= cost, "{more} of {cost}");
+
+        // It stops at once, and says about what all of it would be.
+        let few = 10 * cost / all.len() as u64;
+        let (all_of_it, peak) =
+            crate::test_alloc::peak_during(|| store.churn_slice("t", at(0), at(100), few));
+        let all_of_it = all_of_it.expect_err("a hundred minutes");
+        assert!(all_of_it >= 2 * few);
+        if let Some(peak) = peak {
+            assert!(peak < 20 << 10, "{peak} bytes for ten rows");
+        }
+        drop(store);
         let _ = std::fs::remove_dir_all(root);
     }
 }

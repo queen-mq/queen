@@ -1,9 +1,10 @@
 //! The node-local observability rows of raft mode (PLAN_RAFT.md D17, §14.6).
 //!
 //! Each struct is one node's local metrics row. A node writes only its OWN
-//! rows (its own HTTP clients, its own process) into its `local.db`; a
-//! dashboard read gathers the rows of every node and the views in
-//! [`super::node_views`] / [`super::queue_views`] re-aggregate them.
+//! rows (its own HTTP clients, its own process) into its `dash.db`
+//! ([`super::store`]; the churn rows are in `local.db`); a dashboard read asks
+//! every node for them, one slice of time after the other ([`super::gather`]),
+//! and the views in [`super::node_views`] / [`super::queue_views`] add them up.
 //!
 //! | row | written by | gathered |
 //! |---|---|---|
@@ -188,6 +189,55 @@ pub struct RetentionRow {
     /// The dedup (txns) window start before and after the step.
     pub txns_from: u64,
     pub txns_to: u64,
+}
+
+// ---------------------------------------------------------------------------
+// The size of a row
+// ---------------------------------------------------------------------------
+
+// What a row's JSON takes, reckoned without printing it: its keys and its
+// punctuation, seven digits for every counter, and its strings. A little more
+// than the text for the rows a node writes. It says how much time one answer
+// of a node can hold (`super::gather`); the hard limit is on the text itself.
+
+impl WorkerRow {
+    pub fn text_cost(&self) -> u64 {
+        440 + self.hostname.len() as u64
+    }
+}
+
+impl SystemRow {
+    pub fn text_cost(&self) -> u64 {
+        // The metrics are a string inside the JSON: each of their quotes takes
+        // two bytes, and up to one byte in five is a quote.
+        let metrics = self.metrics_json.len() as u64;
+        111 + (self.hostname.len() + self.worker_id.len()) as u64 + metrics + metrics / 4
+    }
+}
+
+impl QueueRow {
+    pub fn text_cost(&self) -> u64 {
+        let fetched = if self.fetch_messages == 0 { 0 } else { 25 };
+        338 + fetched + (self.tenant.len() + self.queue.len()) as u64
+    }
+}
+
+impl ParkedRow {
+    pub fn text_cost(&self) -> u64 {
+        110 + (self.tenant.len() + self.queue.len() + self.hostname.len()) as u64
+    }
+}
+
+impl BacklogRow {
+    pub fn text_cost(&self) -> u64 {
+        117 + (self.tenant.len() + self.queue.len()) as u64
+    }
+}
+
+impl ChurnRow {
+    pub fn text_cost(&self) -> u64 {
+        89 + (self.tenant.len() + self.queue.len()) as u64
+    }
 }
 
 /// Merge queue rows of several nodes into one row per
@@ -569,5 +619,109 @@ mod tests {
         assert!(!json.contains("fetch_messages"), "{json}");
         let back: QueueRow = serde_json::from_str(&json).expect("decode");
         assert_eq!(back, row);
+    }
+
+    /// What an ask is measured by (`text_cost`) is never less than the text of
+    /// a row that a node writes, and not much more.
+    #[test]
+    fn a_rows_cost_is_a_little_more_than_its_text() {
+        fn check<T: Serialize>(what: &str, row: &T, cost: u64) {
+            let real = serde_json::to_string(row).expect("json").len() as u64;
+            assert!(real <= cost, "{what}: {real} bytes, reckoned {cost}");
+            assert!(
+                cost * 2 <= real * 3,
+                "{what}: {real} bytes, reckoned {cost}"
+            );
+        }
+        let at = 1_798_463_160_000_000;
+        let (tenant, queue) = ("default".to_string(), "billing.orders".to_string());
+        let hostname = "queen-0".to_string();
+        for n in [0, 1_234, 9_999_999] {
+            let worker = WorkerRow {
+                at_us: at,
+                hostname: hostname.clone(),
+                worker_id: 0,
+                pid: 4_194_304,
+                push_requests: n,
+                push_messages: n,
+                pop_requests: n,
+                pop_messages: n,
+                ack_requests: n,
+                ack_messages: n,
+                ack_success: n,
+                ack_failed: n,
+                transactions: n,
+                dlq: n,
+                db_errors: n,
+                avg_event_loop_lag_ms: n as i32,
+                max_event_loop_lag_ms: n as i32,
+                avg_lag_ms: n,
+                max_lag_ms: n,
+                lag_count: n,
+            };
+            check("worker", &worker, worker.text_cost());
+            let row = QueueRow {
+                bucket_us: at,
+                tenant: tenant.clone(),
+                queue: queue.clone(),
+                pop_messages: n,
+                push_requests: n,
+                push_messages: n,
+                pop_empty: n,
+                transactions: n,
+                ack_requests: n,
+                ack_success: n,
+                ack_failed: n,
+                avg_lag_ms: n,
+                max_lag_ms: n,
+                lag_count: n,
+                parked_count: n as i32,
+                conflated: n,
+                fetch_messages: n,
+            };
+            check("queue", &row, row.text_cost());
+            let row = ParkedRow {
+                bucket_us: at,
+                tenant: tenant.clone(),
+                queue: queue.clone(),
+                hostname: hostname.clone(),
+                worker_id: 0,
+                parked_count: n as i32,
+            };
+            check("parked", &row, row.text_cost());
+            let row = BacklogRow {
+                bucket_us: at,
+                at_us: at,
+                tenant: tenant.clone(),
+                queue: queue.clone(),
+                pending: n,
+                processing: n,
+            };
+            check("backlog", &row, row.text_cost());
+            let row = ChurnRow {
+                bucket_us: at,
+                tenant: tenant.clone(),
+                queue: queue.clone(),
+                created: n,
+                deleted: n,
+            };
+            check("churn", &row, row.text_cost());
+        }
+        // A gauge is `{"avg":..,"last":..,"max":..,"min":..}`.
+        for v in [0.0, 12.5, 4_321.123_456] {
+            let gauge = serde_json::json!({"avg": v, "last": v, "max": v, "min": v});
+            let all: serde_json::Map<String, serde_json::Value> = (0..30)
+                .map(|i| (format!("gauge_of_bytes_{i}"), gauge.clone()))
+                .collect();
+            let row = SystemRow {
+                at_us: at,
+                hostname: hostname.clone(),
+                port: 6632,
+                worker_id: "worker-0".into(),
+                sample_count: 60,
+                metrics_json: serde_json::to_string(&all).expect("json"),
+            };
+            check("system", &row, row.text_cost());
+        }
     }
 }

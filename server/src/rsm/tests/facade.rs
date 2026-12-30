@@ -2674,10 +2674,8 @@ async fn a_short_lagging_list_holds_the_most_lagging_partitions() {
 
 /// A list made of every sub-cluster's part has a time, and its walk ends then:
 /// each of them, not only the call that waits for it. Until 2026-12-28 the walk
-/// went on after its caller had left. Any other call of them goes to its end.
-///
-/// Not here: `system-metrics`, `worker-metrics` and `queue-parked-replicas`.
-/// They read the nodes' figures of the minutes asked for, and walk nothing.
+/// went on after its caller had left. Any other call of them goes to its end,
+/// or, for the dashboard's reads, to `QUEEN_LIST_READ_TIMEOUT_MS`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn the_walk_of_a_list_ends_at_its_time() {
     let dir = scratch("walksend");
@@ -2707,6 +2705,9 @@ async fn the_walk_of_a_list_ends_at_its_time() {
         "/api/v1/analytics/queue-ops",
         "/api/v1/analytics/workload",
         "/api/v1/analytics/retention",
+        "/api/v1/analytics/system-metrics",
+        "/api/v1/analytics/worker-metrics",
+        "/api/v1/analytics/queue-parked-replicas",
         "/streams/v1/queries",
     ] {
         let (route, query) = path.split_once('?').unwrap_or((path, ""));
@@ -2730,6 +2731,237 @@ async fn the_walk_of_a_list_ends_at_its_time() {
         let out = call(false).await.unwrap_or_else(|e| panic!("{path}: {e}"));
         assert!(matches!(out.status, 200 | 404), "{path}: {out:?}");
     }
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A week of one node's rows, a flush a minute, in the process's dashboard
+/// store, once: the hostname that no other row has, and how many hours have
+/// one. Call it after a facade was opened.
+pub(super) fn a_week_of_node_rows() -> (&'static str, usize) {
+    use crate::rsm::dashboard::model::{trunc_us, SystemRow, WorkerRow, US_PER_MIN};
+    use crate::rsm::dashboard::store::{global, Flush};
+    const HOST: &str = "a-week-of-rows";
+    static HOURS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let hours = *HOURS.get_or_init(|| {
+        let store = global().expect("the facade opened it");
+        let now = crate::util::now_epoch_ms() * 1_000;
+        // The store keeps 168 hours, by the clock.
+        let stamps: Vec<i64> = (0..167 * 60).rev().map(|m| now - m * US_PER_MIN).collect();
+        let gauge = |v: f64| serde_json::json!({"avg": v, "min": v, "max": v, "last": v});
+        for (i, some) in stamps.chunks(1_000).enumerate() {
+            let mut f = Flush::default();
+            for (j, at) in some.iter().enumerate() {
+                let v = (1_000 * i + j) as f64 + 0.123_456;
+                let family = |names: &[&str]| -> Value {
+                    names.iter().map(|n| (n.to_string(), gauge(v))).collect()
+                };
+                let metrics = serde_json::json!({
+                    "cpu": family(&["user_us", "system_us"]),
+                    "memory": family(&["rss_bytes", "virtual_bytes"]),
+                    "registries": family(&["response"]),
+                    "raft": family(&["inflight", "applied_lag", "log_bytes", "log_files",
+                                     "map_used_pct"]),
+                    "disk": family(&["read_bytes_per_sec", "written_bytes_per_sec",
+                                     "used_bytes", "total_bytes"]),
+                    "network": family(&["received_bytes_per_sec", "sent_bytes_per_sec"]),
+                    "work": family(&["commits_per_sec", "commands_per_sec",
+                                     "transactions_per_sec"]),
+                });
+                f.system.push(SystemRow {
+                    at_us: *at,
+                    hostname: HOST.into(),
+                    port: 6632,
+                    worker_id: "worker-0".into(),
+                    sample_count: 60,
+                    metrics_json: metrics.to_string(),
+                });
+                f.worker.push(WorkerRow {
+                    at_us: *at,
+                    hostname: HOST.into(),
+                    push_messages: 7,
+                    ..Default::default()
+                });
+            }
+            store.append(f);
+        }
+        let mut hours: Vec<i64> = stamps
+            .iter()
+            .map(|t| trunc_us(*t, 60 * US_PER_MIN))
+            .collect();
+        hours.dedup();
+        hours.len()
+    });
+    (HOST, hours)
+}
+
+/// The minutes of the next half hour in which `queues` of `tenant` are busy, in
+/// the process's dashboard store: a queue has the rows of the minutes since it
+/// was made.
+pub(super) fn busy_minutes(tenant: &str, queues: &[String]) {
+    use crate::rsm::dashboard::model::{trunc_us, ParkedRow, QueueRow, US_PER_MIN};
+    use crate::rsm::dashboard::store::{global, Flush};
+    let store = global().expect("the facade opened it");
+    let now = trunc_us(crate::util::now_epoch_ms() * 1_000, US_PER_MIN);
+    for m in 1..=30 {
+        let bucket_us = now + m * US_PER_MIN;
+        let queue = |q: &String| QueueRow {
+            bucket_us,
+            tenant: tenant.into(),
+            queue: q.clone(),
+            pop_messages: 60,
+            push_messages: 120,
+            avg_lag_ms: 5,
+            max_lag_ms: 50,
+            lag_count: 60,
+            ..Default::default()
+        };
+        let parked = |q: &String| ParkedRow {
+            bucket_us,
+            tenant: tenant.into(),
+            queue: q.clone(),
+            hostname: "a-node".into(),
+            parked_count: 2,
+            ..Default::default()
+        };
+        store.append(Flush {
+            queue: queues.iter().map(queue).collect(),
+            parked: queues.iter().map(parked).collect(),
+            ..Default::default()
+        });
+    }
+}
+
+/// Make `queues` of `tenant`, all at once. Each opens its queue log, and on a
+/// slow disk they do not all open in the time that one entry has: what is then
+/// told to come back is sent again.
+pub(super) async fn make_queues(facade: &RaftFacade, tenant: &str, queues: &[String]) {
+    let made = queues.iter().map(|q| {
+        let req = ApiReq {
+            method: "POST".into(),
+            path: "/api/v1/configure".into(),
+            query: None,
+            body: serde_json::json!({ "queue": q }).to_string().into_bytes(),
+        };
+        let ctx = ReqCtx::new(tenant, Deadline::after(Duration::from_secs(30)));
+        super::retry::api_until_answered(facade, ctx, req)
+    });
+    for out in futures_util::future::join_all(made).await {
+        assert_eq!(out.expect("configure").status, 200);
+    }
+}
+
+/// `from` and `to` of a query, this many seconds from now.
+pub(super) fn window(from_s: i64, to_s: i64) -> String {
+    let at = |s: i64| {
+        crate::rsm::dashboard::model::iso_us((crate::util::now_epoch_ms() + s * 1_000) * 1_000)
+    };
+    format!("from={}&to={}", at(from_s), at(to_s))
+}
+
+const WEEK_S: i64 = 7 * 24 * 3_600;
+
+/// What a dashboard read holds is paid from the answers budget until its answer
+/// is sent. Until 2026-12-30 nothing was: seven days of three nodes took 1.3 GB
+/// (a broker of 1 GiB was killed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_dashboard_read_pays_for_what_it_holds() {
+    let dir = scratch("dashpays");
+    let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    let (host, hours) = a_week_of_node_rows();
+    const TENANT: &str = "dash-pays";
+    let call = || ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(30)));
+    let queues: Vec<String> = (0..40).map(|i| format!("orders-{i}")).collect();
+    make_queues(&facade, TENANT, &queues).await;
+    busy_minutes(TENANT, &queues);
+    for (path, query, points) in [
+        (
+            "/api/v1/analytics/system-metrics",
+            format!("{}&hostname={host}", window(-WEEK_S, 0)),
+            hours,
+        ),
+        ("/api/v1/analytics/queue-ops", window(0, 3_600), 30 * 40),
+        ("/api/v1/status", window(-WEEK_S, 0), hours),
+    ] {
+        let budget = crate::membudget::ByteBudget::new("t", 32 << 20);
+        let paid = ReqCtx {
+            answers: Some(crate::rsm::facade::pop_stream::Budget(budget.clone())),
+            ..call()
+        };
+        let req = ApiReq {
+            method: "GET".into(),
+            path: path.into(),
+            query: Some(query),
+            body: Vec::new(),
+        };
+        let out = facade.api(paid, req).await.expect(path);
+        assert_eq!(out.status, 200, "{path}: {}", out.body);
+        let v = parse(&out.body);
+        assert_eq!(v["nodesMissing"], serde_json::json!([]), "{path}");
+        let found = match v["series"].as_array() {
+            Some(series) => series.len(),
+            None => v["pointCount"].as_u64().expect("a count") as usize,
+        };
+        assert_eq!(found, points, "{path}");
+        assert!(out.permit.is_some(), "{path}");
+        let held = budget.stats().held_bytes;
+        assert!(held >= out.body.len() as u64, "{path}: {held}");
+        assert!(held <= out.body.len() as u64 + 1_024, "{path}: {held}");
+        drop(out);
+        assert_eq!(budget.stats().held_bytes, 0, "{path}");
+    }
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_dashboard_read_that_needs_too_much_says_what_to_do() {
+    let dir = scratch("dashlarge");
+    let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    let (host, _) = a_week_of_node_rows();
+    let call = |budget: &crate::membudget::ByteBudget, from_s: i64| {
+        let paid = ReqCtx {
+            answers: Some(crate::rsm::facade::pop_stream::Budget(budget.clone())),
+            ..ReqCtx::new("dash-large", Deadline::after(Duration::from_secs(30)))
+        };
+        let req = ApiReq {
+            method: "GET".into(),
+            path: "/api/v1/analytics/system-metrics".into(),
+            query: Some(format!("{}&hostname={host}", window(from_s, 0))),
+            body: Vec::new(),
+        };
+        facade.api(paid, req)
+    };
+    // One read may hold half of this: less than the text of a week's points,
+    // and enough for a quarter of an hour's.
+    let small = crate::membudget::ByteBudget::new("t", 1 << 20);
+    match call(&small, -WEEK_S).await {
+        Err(RsmError::Rejected { code, message }) => {
+            assert_eq!(code, "read_too_large");
+            for part in [
+                "one read may hold 0.5 MB",
+                "shorter time",
+                "QUEEN_ANSWER_BUDGET_MB",
+            ] {
+                assert!(message.contains(part), "`{part}` is missing: {message}");
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(small.stats().held_bytes, 0);
+    let short = call(&small, -900).await.expect("a quarter of an hour");
+    assert_eq!(short.status, 200, "{}", short.body);
+    assert!(parse(&short.body)["pointCount"].as_u64() >= Some(14));
+
+    // The others hold too much for it to begin: it waits, and then says so.
+    let full = crate::membudget::ByteBudget::new("t", 32 << 20);
+    let others = full.try_acquire(29 << 20).expect("room");
+    let began = std::time::Instant::now();
+    let got = call(&full, -900).await;
+    assert!(matches!(got, Err(RsmError::Overloaded { .. })), "{got:?}");
+    let waited = began.elapsed();
+    assert!(waited >= Duration::from_millis(1_900), "{waited:?}");
+    assert_eq!(full.stats().held_bytes, others.bytes());
     facade.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

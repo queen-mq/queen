@@ -3738,3 +3738,140 @@ async fn a_lost_then_refused_forward_is_in_doubt_and_stored_once() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+/// The dashboard's seven views over three nodes go through their window in
+/// slices: every node is asked for each of them and its answer is read within
+/// the room that the read has paid for. A node that is down is named, and
+/// nothing of it is left in the answer. Every node of one process has the same
+/// dashboard rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_week_of_three_nodes_is_read_in_slices() {
+    use super::facade::{a_week_of_node_rows, busy_minutes, make_queues, window};
+    use crate::membudget::ByteBudget;
+    use crate::rsm::facade::{pop_stream, ApiReq, Deadline, ReqCtx};
+    use serde_json::{json, Value};
+    let _one = serial().await;
+    log_init();
+    let dirs: Vec<PathBuf> = (0..3).map(|_| scratch("dash-week")).collect();
+    let ports = free_ports(3);
+    let opts = vec![test_opts(); 3];
+    let mut nodes = open_facades(&dirs, &opts, |id| cluster_config(&ports, id)).await;
+    let leader = facade_leader(&nodes).await;
+    let (asked, other) = ((leader + 1) % 3, (leader + 2) % 3);
+
+    const TENANT: &str = "dash-week";
+    let ctx = || ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(20)));
+    let (host, hours) = a_week_of_node_rows();
+    let queues: Vec<String> = (0..20).map(|i| format!("orders-{i:02}")).collect();
+    make_queues(nodes[leader].as_ref().unwrap(), TENANT, &queues).await;
+    busy_minutes(TENANT, &queues);
+
+    // The same window for every read.
+    let week = format!("{}&hostname={host}", window(-7 * 24 * 3_600, 0));
+    let soon = window(0, 3_600);
+    let read = |facade: Arc<RaftFacade>, path: &'static str, query: String| async move {
+        let budget = ByteBudget::new("t", 64 << 20);
+        let paid = ReqCtx {
+            answers: Some(pop_stream::Budget(budget.clone())),
+            ..ctx()
+        };
+        let req = ApiReq {
+            method: "GET".into(),
+            path: path.into(),
+            query: Some(query),
+            body: Vec::new(),
+        };
+        let out = facade.api(paid, req).await.expect(path);
+        assert_eq!(out.status, 200, "{path}: {}", out.body);
+        let v: Value = serde_json::from_str(&out.body).expect("json");
+        let paid = out.permit.as_ref().map_or(0, |p| p.bytes());
+        assert_eq!(budget.stats().held_bytes, paid, "{path}");
+        assert!(paid >= out.body.len() as u64 || out.body.len() < 16 << 10);
+        assert_eq!(budget.stats().refused_total, 0, "{path}");
+        drop(out);
+        assert_eq!(budget.stats().held_bytes, 0, "{path}");
+        v
+    };
+    let views = [
+        ("/api/v1/analytics/system-metrics", &week),
+        ("/api/v1/analytics/worker-metrics", &week),
+        ("/api/v1/status", &week),
+        ("/api/v1/analytics/queue-ops", &soon),
+        ("/api/v1/analytics/workload", &soon),
+        ("/api/v1/analytics/queue-lag", &soon),
+        ("/api/v1/analytics/queue-parked-replicas", &soon),
+    ];
+    let follower = || nodes[asked].as_ref().unwrap().clone();
+    // The follower has the queues a moment after the leader.
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let v = read(follower(), "/api/v1/analytics/queue-ops", soon.clone()).await;
+        if v["series"].as_array().map(Vec::len) == Some(30 * queues.len()) {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "the follower has not every queue: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut all = Vec::new();
+    for (path, query) in views {
+        let v = read(follower(), path, query.clone()).await;
+        if path.ends_with("queue-lag") {
+            assert_eq!(v.as_array().map(Vec::len), Some(30 * queues.len()));
+        } else {
+            assert_eq!(v["nodesMissing"], json!([]), "{path}");
+        }
+        all.push(v);
+    }
+    // Three nodes said the same rows. What one says of itself counts once: one
+    // replica, and each row once. What it says of a queue is added to what the
+    // others say of it: 60 pops a minute each.
+    let pops = |path: &str, v: &Value| -> Option<Vec<i64>> {
+        let (list, key) = match path.rsplit('/').next()? {
+            "queue-ops" => (&v["series"], "popMessages"),
+            "queue-lag" => (v, "popCount"),
+            _ => return None,
+        };
+        let points = list.as_array().expect("points").iter();
+        Some(points.map(|p| p[key].as_i64().expect("a count")).collect())
+    };
+    for ((path, _), v) in views.iter().zip(&all) {
+        let of_three = pops(path, v).is_none_or(|n| n == vec![3 * 60; 30 * queues.len()]);
+        assert!(of_three, "{path}: {v}");
+    }
+    assert_eq!(all[0]["replicaCount"], 1);
+    assert_eq!(all[0]["pointCount"], hours);
+    let pushed: i64 = all[1]["timeSeries"]
+        .as_array()
+        .expect("points")
+        .iter()
+        .map(|p| p["pushMessages"].as_i64().unwrap_or(0))
+        .sum();
+    assert_eq!(pushed, 7 * 167 * 60);
+
+    let down = nodes[other].take().expect("the other follower");
+    close_facade(down).await;
+    let follower = nodes[asked].as_ref().unwrap();
+    for ((path, query), before) in views.into_iter().zip(all) {
+        let mut v = read(follower.clone(), path, query.clone()).await;
+        if let Some(o) = v.as_object_mut() {
+            let missing = o.insert("nodesMissing".into(), json!([]));
+            assert_eq!(missing, Some(json!([other + 1])), "{path}");
+        }
+        if let Some(n) = pops(path, &v) {
+            assert_eq!(n, vec![2 * 60; 30 * queues.len()], "{path}");
+            continue;
+        }
+        for k in ["replicas", "timeSeries", "throughput", "series", "buckets"] {
+            assert_eq!(v.get(k), before.get(k), "{path}: {k}");
+        }
+    }
+    for n in nodes.into_iter().flatten() {
+        close_facade(n).await;
+    }
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

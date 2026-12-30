@@ -312,7 +312,8 @@ pub struct ReqCtx {
     /// ([`ApiOut::lives`]). Set by the group router for a list it asks of every
     /// group, and by the member that serves one for another node. Never set by
     /// the HTTP layer: a node of one group reads a list to its end, however long
-    /// it takes.
+    /// it takes, except the dashboard's reads (analytics, status), which end
+    /// after `QUEEN_LIST_READ_TIMEOUT_MS`.
     pub part_of_list: bool,
     /// The caller may be told the numbers of sub-clusters: set by the HTTP layer
     /// (`handlers/raft.rs`, `may_see_sub_clusters`). Whoever forgets to set it

@@ -45,15 +45,13 @@ pub(super) fn local_gather(
             admin::local_node_json(repl, store).to_string(),
         )),
         Some("rows") => {
-            let from = req.get("fromUs").and_then(Value::as_i64).unwrap_or(0);
-            let to = req.get("toUs").and_then(Value::as_i64).unwrap_or(i64::MAX);
-            let totals = req.get("totals").and_then(Value::as_bool).unwrap_or(false);
-            let rows = crate::rsm::dashboard::store::global()
-                .map(|s| s.range_with_totals(from, to, totals))
-                .unwrap_or_default();
-            serde_json::to_vec(&rows)
-                .map(bytes::Bytes::from)
-                .map_err(|e| format!("rows answer: {e}"))
+            let ask = serde_json::from_value(req).map_err(|e| format!("bad gather: {e}"))?;
+            crate::rsm::dashboard::gather::local_answer(
+                crate::rsm::dashboard::store::global().as_deref(),
+                crate::membudget::answers(),
+                &ask,
+                dash::OLDER_ASKER_WAIT,
+            )
         }
         Some("queueSums") => {
             let tenant = req.get("tenant").and_then(Value::as_str).unwrap_or("");
@@ -943,7 +941,9 @@ impl RaftFacade {
     }
 
     async fn api_overview(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
-        let stats = self.queue_stats(&ctx, true).await?;
+        let stats = self
+            .queue_stats(&ctx.tenant, ctx.walks_until(), true)
+            .await?;
         let queues = stats.len() as i64;
         let labels = |f: fn(&QueueConfig) -> Option<&String>| {
             stats
@@ -1053,7 +1053,7 @@ impl RaftFacade {
 
     async fn queue_snapshots(&self, ctx: &ReqCtx) -> Result<Vec<Value>, RsmError> {
         Ok(self
-            .queue_stats(ctx, false)
+            .queue_stats(&ctx.tenant, ctx.walks_until(), false)
             .await?
             .into_iter()
             .map(|s| queue_json(&s.name, &s.cfg, &SnapCounts::of(&s)))
@@ -1062,15 +1062,15 @@ impl RaftFacade {
 
     /// Every queue of the tenant with its figures, newest first, walked within
     /// the read budget and taken from the last walk past it ([`stats`]);
-    /// `lag` adds the overview's lag inputs.
+    /// `lag` adds the overview's lag inputs. The walk ends at `until`.
     async fn queue_stats(
         &self,
-        ctx: &ReqCtx,
+        tenant: &str,
+        until: Option<std::time::Instant>,
         lag: bool,
     ) -> Result<Vec<stats::QueueStat>, RsmError> {
         let store = self.store.clone();
-        let until = ctx.walks_until();
-        let tenant = ctx.tenant.clone();
+        let tenant = tenant.to_string();
         let reader = self.reader.clone();
         let known = stats::stats_for(&self.store);
         tokio::task::spawn_blocking(move || {

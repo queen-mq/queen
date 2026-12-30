@@ -358,20 +358,74 @@ async fn post_answer(
     members: Option<axum::http::HeaderValue>,
 ) -> Result<Answered, Fail> {
     let raw = post_raw(client, url, token, content_type, body, ttl, members).await?;
-    if raw.status == StatusCode::UNAUTHORIZED {
-        return Err(Fail::Unreachable(format!(
-            "{url}: refused this node's QUEEN_RAFT_TOKEN"
-        )));
-    }
     if !raw.status.is_success() {
-        let text = String::from_utf8_lossy(&raw.bytes[..raw.bytes.len().min(512)]).into_owned();
-        return Err(Fail::Network(format!("{url}: {}: {text}", raw.status)));
+        return Err(refused(url, raw.status, &raw.bytes));
     }
     Ok(Answered {
         bytes: raw.bytes,
         reads_zstd: raw.reads_zstd,
         kinds: raw.kinds,
     })
+}
+
+/// A peer answered `status`, which is no success, and `text`.
+fn refused(url: &str, status: StatusCode, text: &[u8]) -> Fail {
+    if status == StatusCode::UNAUTHORIZED {
+        return Fail::Unreachable(format!("{url}: refused this node's QUEEN_RAFT_TOKEN"));
+    }
+    let text = String::from_utf8_lossy(&text[..text.len().min(512)]);
+    Fail::Network(format!("{url}: {status}: {text}"))
+}
+
+/// What came of a [`post_with_room`] that a peer answered.
+pub(crate) enum Read<T, E> {
+    /// The whole answer, and what the caller gave for it.
+    Whole(Bytes, T),
+    /// The caller has no room for it: nothing was read.
+    NoRoom(E),
+    /// It is longer than the caller allows, and did not say so before. What
+    /// was read of it is gone.
+    Longer,
+}
+
+/// [`post`] for an answer that may be long: `room` hears how long it says it
+/// is before any of it is read, and gives what holds the room for it and the
+/// most bytes to read.
+pub(crate) async fn post_with_room<T, E>(
+    client: &HttpClient,
+    url: &str,
+    token: Option<&str>,
+    content_type: &str,
+    body: Body,
+    ttl: Duration,
+    room: impl FnOnce(Option<u64>) -> Result<(T, usize), E>,
+) -> Result<Read<T, E>, Fail> {
+    use http_body_util::{LengthLimitError, Limited};
+    let resp = post_head(client, url, token, content_type, body, ttl, None).await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = Limited::new(resp.into_body(), 64 << 10).collect();
+        let text = in_time(url, ttl, text).await?;
+        let text = text.map(|t| t.to_bytes()).unwrap_or_default();
+        return Err(refused(url, status, &text));
+    }
+    let declared = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let (paid, most) = match room(declared) {
+        Ok(r) => r,
+        Err(e) => return Ok(Read::NoRoom(e)),
+    };
+    let bytes = match in_time(url, ttl, Limited::new(resp.into_body(), most).collect()).await? {
+        Ok(b) => b.to_bytes(),
+        Err(e) if e.is::<LengthLimitError>() => return Ok(Read::Longer),
+        Err(e) => return Err(Fail::Network(format!("{url}: {e}"))),
+    };
+    let channel = super::traffic::channel_of(url);
+    super::traffic::add(channel, super::traffic::Dir::Received, bytes.len());
+    Ok(Read::Whole(bytes, paid))
 }
 
 /// One POST and its whole answer, whatever its status.
@@ -384,6 +438,50 @@ async fn post_raw(
     ttl: Duration,
     members: Option<axum::http::HeaderValue>,
 ) -> Result<Raw, Fail> {
+    let resp = post_head(client, url, token, content_type, body, ttl, members).await?;
+    let status = resp.status();
+    let reads_zstd = wire::reads_zstd(resp.headers().get(wire::WIRE_HEADER).map(|v| v.as_bytes()));
+    let kinds = super::members::kinds_of_header(
+        resp.headers()
+            .get(super::members::KINDS_HEADER)
+            .map(|v| v.as_bytes()),
+    );
+    let bytes = in_time(url, ttl, resp.into_body().collect())
+        .await?
+        .map_err(|e| Fail::Network(format!("{url}: {e}")))?
+        .to_bytes();
+    let channel = super::traffic::channel_of(url);
+    super::traffic::add(channel, super::traffic::Dir::Received, bytes.len());
+    Ok(Raw {
+        status,
+        bytes,
+        reads_zstd,
+        kinds,
+    })
+}
+
+/// An answer's body as `read` gives it, within `ttl`.
+async fn in_time<T>(url: &str, ttl: Duration, read: impl Future<Output = T>) -> Result<T, Fail> {
+    tokio::time::timeout(ttl, read)
+        .await
+        .map_err(|_| Fail::Network(format!("{url}: the answer stalled")))
+}
+
+/// One POST, up to the head of its answer: nothing of its body is read yet.
+async fn post_head(
+    client: &HttpClient,
+    url: &str,
+    token: Option<&str>,
+    content_type: &str,
+    body: Body,
+    ttl: Duration,
+    members: Option<axum::http::HeaderValue>,
+) -> Result<
+    axum::http::Response<
+        impl axum::body::HttpBody<Data = Bytes, Error = impl std::error::Error + Send + Sync + 'static>,
+    >,
+    Fail,
+> {
     let mut req = Request::builder()
         .method(Method::POST)
         .uri(url)
@@ -412,25 +510,7 @@ async fn post_raw(
     if let Some(n) = known {
         super::traffic::add(channel, super::traffic::Dir::Sent, n as usize);
     }
-    let status = resp.status();
-    let reads_zstd = wire::reads_zstd(resp.headers().get(wire::WIRE_HEADER).map(|v| v.as_bytes()));
-    let kinds = super::members::kinds_of_header(
-        resp.headers()
-            .get(super::members::KINDS_HEADER)
-            .map(|v| v.as_bytes()),
-    );
-    let bytes = match tokio::time::timeout(ttl, resp.into_body().collect()).await {
-        Err(_) => return Err(Fail::Network(format!("{url}: the answer stalled"))),
-        Ok(Err(e)) => return Err(Fail::Network(format!("{url}: {e}"))),
-        Ok(Ok(b)) => b.to_bytes(),
-    };
-    super::traffic::add(channel, super::traffic::Dir::Received, bytes.len());
-    Ok(Raw {
-        status,
-        bytes,
-        reads_zstd,
-        kinds,
-    })
+    Ok(resp)
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T, Fail> {
@@ -1598,5 +1678,97 @@ mod tests {
         ] {
             assert!(said.contains(part), "`{part}` is missing: {said}");
         }
+    }
+
+    /// A reader with room for 1 MiB never holds the 8 MiB a peer sends: a node
+    /// of an older release does not know its limit.
+    #[cfg(feature = "server")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peers_answer_over_the_limit_is_not_read() {
+        use super::super::traffic::{totals, Channel};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        const MIB: usize = 1 << 20;
+        let sent = Arc::new(AtomicUsize::new(0));
+        let streamed = sent.clone();
+        let router = axum::Router::new()
+            .route(
+                "/whole",
+                axum::routing::post(|len: String| async move {
+                    vec![b' '; len.parse::<usize>().expect("a length")]
+                }),
+            )
+            .route(
+                "/stream",
+                axum::routing::post(move || async move {
+                    let pieces = (0..8 * 16).map(move |_| {
+                        streamed.fetch_add(MIB / 16, Ordering::Relaxed);
+                        Ok::<_, std::convert::Infallible>(Bytes::from(vec![b' '; MIB / 16]))
+                    });
+                    Body::from_stream(futures_util::stream::iter(pieces))
+                }),
+            )
+            .route(
+                "/refused",
+                axum::routing::post(|| async { (StatusCode::BAD_REQUEST, "no such kind") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let at = listener.local_addr().expect("addr");
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = http_client();
+        let read = |path: &str, body: String| {
+            let (client, url) = (client.clone(), format!("http://{at}{path}"));
+            async move {
+                post_with_room(
+                    &client,
+                    &url,
+                    None,
+                    "text/plain",
+                    Body::from(body),
+                    Duration::from_secs(20),
+                    |declared| match declared {
+                        Some(n) if n > MIB as u64 => Err(n),
+                        _ => Ok(("room", MIB)),
+                    },
+                )
+                .await
+            }
+        };
+        // Every call of this process on that channel, tests beside this one too:
+        // they read a few KB.
+        let received = || totals()[Channel::ALL.len() - 1][1];
+        assert_eq!(Channel::ALL[Channel::ALL.len() - 1], Channel::Control);
+
+        // It says how long it is: nothing is read.
+        let before = received();
+        let got = read("/whole", (8 * MIB).to_string()).await;
+        assert!(matches!(got, Ok(Read::NoRoom(n)) if n == 8 * MIB as u64));
+        // It does not: it is read as far as there is room.
+        let got = read("/stream", String::new()).await;
+        assert!(matches!(got, Ok(Read::Longer)));
+        let went = sent.load(Ordering::Relaxed);
+        assert!(went < 6 * MIB, "{went} bytes were taken off the peer");
+        assert!(
+            received() - before < MIB as u64,
+            "nothing of it counts as read"
+        );
+
+        // One that fits, to the last byte.
+        let got = read("/whole", MIB.to_string()).await;
+        match got {
+            Ok(Read::Whole(b, paid)) => assert_eq!((b.len(), paid), (MIB, "room")),
+            _ => panic!("an answer of 1 MiB is read"),
+        }
+        assert!(received() - before >= MIB as u64);
+        // An error is the peer's own words, and needs no room.
+        match read("/refused", String::new()).await {
+            Err(Fail::Network(m)) => {
+                assert!(m.contains("400") && m.contains("no such kind"), "{m}")
+            }
+            _ => panic!("a refusal is an error"),
+        }
+        serving.abort();
     }
 }

@@ -1,10 +1,12 @@
 //! The dashboard's data in raft mode (PLAN_RAFT.md D17, §14.6, WP-2.8/4.8).
 //!
-//! Every node keeps its OWN rows ([`model`]) in its `local.db`, a dashboard
-//! read gathers the rows of every node, and pure views build the answers from
-//! them.
+//! Every node keeps its OWN rows ([`model`]) in its `dash.db` ([`store`]). A
+//! dashboard read asks every node for them one slice of time after the other,
+//! adds each slice to the sums of its view and drops it ([`gather`]), and the
+//! view writes the answer from its sums ([`node_views`], [`queue_views`]).
 
 pub mod collector;
+pub mod gather;
 pub mod model;
 pub mod node_views;
 pub mod queue_views;

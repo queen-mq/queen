@@ -1,31 +1,44 @@
-//! The dashboard's metric reads in raft mode (PLAN_RAFT.md D17, §14.6):
-//! gather every node's rows ([`crate::rsm::dashboard`]), then serve them
-//! through the ported dashboard views.
+//! The dashboard's metric reads in raft mode (PLAN_RAFT.md D17, §14.6): each
+//! route reads its filters, then goes through every node's rows
+//! ([`crate::rsm::dashboard::gather`]) into the sums of its view.
+//!
+//! Dashboard rows are node-local and never replicated, so a node that does
+//! not answer takes its traffic out of the numbers, and not a small share of
+//! it: a Kafka produce is relayed to and counted on the raft leader's
+//! process, so while the node that led during the window restarts, every
+//! Kafka push of that window is gone (stage, 2026-10-19 21:29, a rolling
+//! restart: the Overview read ~1 push/s for ~1,500/s). Every analytics answer
+//! built on a gather therefore says which nodes it lacks (`nodesMissing`,
+//! empty when complete) and the console says so beside the numbers.
 
 use std::collections::BTreeMap;
+use std::future::{ready, Future};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
-use super::{ApiOut, RaftFacade, RsmError};
-use crate::rsm::dashboard::model::{BacklogRow, ChurnRow, ParkedRow, QueueRow};
-use crate::rsm::dashboard::store::Rows;
+use super::{stats, ApiOut, RaftFacade, ReqCtx, RsmError};
+use crate::frames::uuid_bytes_to_string;
+use crate::rsm::dashboard::gather::{self, Ask, Fold, NodeAnswer, Span};
+use crate::rsm::dashboard::node_views::{
+    self as nv, DlqErrorCount, StatusDlq, StatusFilters, StatusFold, StatusLease, StatusQueue,
+    StatusState, SystemMetricsFold, WorkerMetricsFold,
+};
+use crate::rsm::dashboard::queue_views::{
+    retention_json, Catalog, ParkedFold, QueueFilters, QueueLagFold, QueueMeta, QueueNow,
+    QueueOpsFold, WorkloadFilters, WorkloadFold,
+};
+use crate::rsm::dashboard::{model, store};
+use crate::rsm::effect::QueueConfig;
+use crate::rsm::facade::answer_permit::{self, RESERVE_WAIT};
+use crate::rsm::facade::groups::nsroute::list_read_timeout;
+use crate::rsm::replicator::raft::AnswerInRoom;
+use crate::rsm::store::{Store, TypedReads};
 
-/// What a gather collected: the rows of every node that answered, and the
-/// nodes that did not (their rows are simply absent).
-///
-/// Dashboard rows are node-local and never replicated, so a node that does
-/// not answer takes its traffic out of the numbers, and not a small share of
-/// it: a Kafka produce is relayed to and counted on the raft leader's
-/// process, so while the node that led during the window restarts, every
-/// Kafka push of that window is gone (stage, 2026-10-19 21:29, a rolling
-/// restart: the Overview read ~1 push/s for ~1,500/s). Every analytics answer
-/// built on a gather therefore says which nodes it lacks (`nodesMissing`,
-/// empty when complete) and the console says so beside the numbers.
-pub(super) struct Gathered {
-    pub(super) rows: Rows,
-    pub(super) missing: Vec<u64>,
-}
+/// How long the gather of a node of an older release, which says no limit,
+/// waits for room here: that node waits [`super::admin::PEER_GATHER_TTL`] for
+/// the answer.
+pub(super) const OLDER_ASKER_WAIT: Duration = Duration::from_secs(1);
 
 /// How often one peer's failed gather is said at WARN. A dashboard read
 /// gathers on every refresh of every open page (a 30 s tick per tab), so a
@@ -88,65 +101,147 @@ fn note_gather_miss(node: u64, error: &str) {
     }
 }
 
-impl RaftFacade {
-    /// Every node's dashboard rows stamped in `[from_us, to_us)`: this node's
-    /// from its own store, each peer's over `/raft/v1/local`.
-    pub(super) async fn gather_rows(&self, from_us: i64, to_us: i64, totals: bool) -> Gathered {
-        let mut rows = crate::rsm::dashboard::store::global()
-            .map(|s| s.range_with_totals(from_us, to_us, totals))
-            .unwrap_or_default();
-        let mut missing = Vec::new();
-        if let Some(view) = self.repl.cluster_view() {
-            let body = bytes::Bytes::from(
-                serde_json::json!({"kind":"rows","fromUs":from_us,"toUs":to_us,"totals":totals})
-                    .to_string(),
-            );
-            let calls = view
-                .members
-                .iter()
-                .filter(|m| m.node_id != view.node_id)
-                .map(|m| {
-                    let repl = self.repl.clone();
-                    let body = body.clone();
-                    let (id, addr) = (m.node_id, m.raft_addr.clone());
-                    async move {
-                        let got = repl
-                            .call_peer(&addr, "/raft/v1/local", body, super::admin::PEER_GATHER_TTL)
-                            .await
-                            .and_then(|b| {
-                                serde_json::from_slice::<Rows>(&b).map_err(|e| e.to_string())
-                            });
-                        (id, got)
-                    }
+/// The nodes a read asks: this one, which reads its own store, and its peers
+/// over `/raft/v1/local`.
+struct Members<'a> {
+    facade: &'a RaftFacade,
+    /// Also this node's partition churn. Apply records it alike on every node.
+    churn: bool,
+}
+
+impl gather::Nodes for Members<'_> {
+    fn members(&self) -> Vec<gather::Node> {
+        let Some(view) = self.facade.repl.cluster_view() else {
+            return vec![gather::Node { id: 0, addr: None }];
+        };
+        let mut nodes = vec![gather::Node {
+            id: view.node_id,
+            addr: None,
+        }];
+        for m in view.members {
+            if m.node_id != view.node_id {
+                nodes.push(gather::Node {
+                    id: m.node_id,
+                    addr: Some(m.raft_addr),
                 });
-            for (id, got) in futures_util::future::join_all(calls).await {
-                match got {
-                    Ok(peer) => {
-                        rows.worker.extend(peer.worker);
-                        rows.system.extend(peer.system);
-                        rows.queue.extend(peer.queue);
-                        rows.parked.extend(peer.parked);
-                        rows.backlog.extend(peer.backlog);
-                    }
-                    Err(e) => {
-                        note_gather_miss(id, &e);
-                        missing.push(id);
-                    }
-                }
             }
         }
-        Gathered { rows, missing }
+        nodes
+    }
+
+    async fn ask(&self, node: &gather::Node, ask: &Ask) -> Result<NodeAnswer, String> {
+        let Some(addr) = &node.addr else {
+            let churn = self.churn.then(|| self.facade.local_metrics.clone());
+            let ask = ask.clone();
+            return tokio::task::spawn_blocking(move || {
+                gather::own_rows(store::global().as_deref(), churn.as_deref(), &ask)
+            })
+            .await
+            .map_err(|e| e.to_string());
+        };
+        let body = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
+        let answer = self
+            .facade
+            .repl
+            .call_peer_max(
+                addr,
+                "/raft/v1/local",
+                body.into(),
+                super::admin::PEER_GATHER_TTL,
+                ask.max_bytes.unwrap_or(u64::MAX),
+            )
+            .await?;
+        Ok(match answer {
+            AnswerInRoom::Whole(text) => NodeAnswer::Text(text),
+            AnswerInRoom::TooLarge(bytes) => NodeAnswer::TooLarge(bytes),
+        })
+    }
+
+    fn missed(&self, node: u64, error: &str) {
+        note_gather_miss(node, error);
     }
 }
 
-/// A view's JSON as a 200.
-pub(super) fn ok(v: Value) -> Result<ApiOut, RsmError> {
-    Ok(ApiOut::json(200, v.to_string()))
+/// When a dashboard read ends, whatever it has read by then: one sub-cluster's
+/// part of a list when its asker stops waiting, any other after
+/// `QUEEN_LIST_READ_TIMEOUT_MS`.
+fn ends(ctx: &ReqCtx) -> Instant {
+    ctx.walks_until()
+        .unwrap_or_else(|| Instant::now() + list_read_timeout())
+}
+
+/// What a route reads of the nodes.
+struct View {
+    ask: Ask,
+    bucket_minutes: i64,
+    churn: bool,
+    /// The room for what the sums begin with (the queue list).
+    at_first: u64,
+    end: Instant,
+}
+
+impl View {
+    /// The rows of `kinds` in `span`.
+    fn of(ctx: &ReqCtx, kinds: &[&str], span: Span) -> View {
+        View {
+            ask: Ask {
+                tenant: Some(ctx.tenant.clone()),
+                ..Ask::of(kinds, span.from_us, span.to_us)
+            },
+            bucket_minutes: span.bucket_minutes,
+            churn: false,
+            at_first: 0,
+            end: ends(ctx),
+        }
+    }
+}
+
+impl RaftFacade {
+    /// The answer of a view: its window read slice by slice from every node
+    /// into the sums that `make` begins, all of it paid from the answers
+    /// budget until the body is sent.
+    async fn read_view<F, M, Fut>(
+        &self,
+        ctx: &ReqCtx,
+        view: View,
+        make: M,
+    ) -> Result<ApiOut, RsmError>
+    where
+        F: Fold,
+        M: Fn() -> Fut,
+        Fut: Future<Output = Result<F, RsmError>>,
+    {
+        let nodes = Members {
+            facade: self,
+            churn: view.churn,
+        };
+        let budget = answer_permit::budget_of(ctx);
+        let room = budget.stats().room_bytes;
+        let plan = gather::Plan {
+            ask: view.ask,
+            bucket_minutes: view.bucket_minutes,
+            at_first: view.at_first,
+            wait: RESERVE_WAIT,
+            end: view.end,
+            first_us: gather::FIRST_SLICE_US,
+            most: gather::most_per_node(room, gather::Nodes::members(&nodes).len()),
+            budget,
+        };
+        let read = gather::read_in_slices(&nodes, &plan, make).await?;
+        let mut out = ApiOut::json(200, read.text);
+        answer_permit::attach(&mut out, Some(read.permit));
+        Ok(out)
+    }
+}
+
+/// The 400 of a filter that cannot be read, in the view's own words.
+fn bad_filter(error: &str) -> ApiOut {
+    ApiOut::json(400, json!({ "error": error }).to_string())
 }
 
 /// The filter object built the way `filters_from_query`
 /// (handlers/mod.rs ≈671) does: the listed keys with a non-empty value.
-pub(super) fn filters(query: Option<&str>, keys: &[&str]) -> serde_json::Map<String, Value> {
+pub(super) fn filters(query: Option<&str>, keys: &[&str]) -> Map<String, Value> {
     let q = super::query_map(query);
     keys.iter()
         .filter_map(|k| {
@@ -157,36 +252,18 @@ pub(super) fn filters(query: Option<&str>, keys: &[&str]) -> serde_json::Map<Str
         .collect()
 }
 
-/// `[from, to]` of a filter object as the views resolve it (default the last
-/// hour), widened by `pad_us` on the left; an unparsable bound falls back to
-/// the default (the view itself answers the error).
-fn window(f: &serde_json::Map<String, Value>, now: i64, pad_us: i64) -> (i64, i64) {
-    use crate::rsm::dashboard::model::parse_ts_us;
-    let get = |k: &str| f.get(k).and_then(Value::as_str).and_then(parse_ts_us);
+/// `[from, to)` of a filter object as the views resolve it (default the last
+/// hour); an unparsable bound falls back to the default (the view itself
+/// answers the error).
+fn window(f: &Map<String, Value>, now: i64) -> (i64, i64) {
+    let get = |k: &str| {
+        f.get(k)
+            .and_then(Value::as_str)
+            .and_then(model::parse_ts_us)
+    };
     let to = get("to").unwrap_or(now);
     let from = get("from").unwrap_or(to - 3_600_000_000);
-    (from.min(to) - pad_us, to.max(from) + 1)
-}
-
-/// A view's answer: a top-level `error` means the input failed to parse,
-/// served as a 400.
-fn answer(v: Value) -> Result<ApiOut, RsmError> {
-    if v.get("error").is_some() {
-        return Ok(ApiOut::json(400, v.to_string()));
-    }
-    ok(v)
-}
-
-/// A gathered view's answer: [`answer`], with the nodes whose rows it lacks
-/// as `nodesMissing` (an empty array when every node answered, so a reader
-/// can tell "complete" from "a broker that does not say"). Only on an object
-/// answer: an error keeps its shape, and a bare array (`queue-lag`) has
-/// nowhere to carry it.
-fn answer_gathered(mut v: Value, missing: &[u64]) -> Result<ApiOut, RsmError> {
-    if let Some(o) = v.as_object_mut().filter(|o| !o.contains_key("error")) {
-        o.insert("nodesMissing".into(), serde_json::json!(missing));
-    }
-    answer(v)
+    (from.min(to), to.max(from) + 1)
 }
 
 impl RaftFacade {
@@ -194,104 +271,83 @@ impl RaftFacade {
     /// over every node's system rows.
     pub(super) async fn api_system_metrics(
         &self,
-        _ctx: super::ReqCtx,
+        ctx: ReqCtx,
         query: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
-        use crate::rsm::dashboard::node_views as nv;
         let f = filters(query, &nv::SYSTEM_METRICS_FILTER_KEYS);
-        let now = super::super::wall_micros();
-        let (from, to) = window(&f, now, 0);
-        let g = self.gather_rows(from, to, false).await;
-        answer_gathered(nv::system_metrics_json(&f, now, &g.rows.system), &g.missing)
+        let fold = match SystemMetricsFold::new(&f, super::super::wall_micros()) {
+            Ok(fold) => fold,
+            Err(e) => return Ok(bad_filter(&e)),
+        };
+        let view = View::of(&ctx, &["system"], fold.span());
+        self.read_view(&ctx, view, || ready(Ok(fold.clone()))).await
     }
 
     /// `GET /api/v1/analytics/worker-metrics` — `get_worker_metrics_timeseries_v1`
-    /// over every node's worker rows (and, for its per-queue part, the merged
-    /// queue rows).
+    /// over every node's worker rows (and, for its per-queue part, every
+    /// tenant's queue rows, merged).
     pub(super) async fn api_worker_metrics(
         &self,
-        _ctx: super::ReqCtx,
+        ctx: ReqCtx,
         query: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
-        use crate::rsm::dashboard::node_views as nv;
         let f = filters(query, &nv::WORKER_METRICS_FILTER_KEYS);
-        let now = super::super::wall_micros();
-        let (from, to) = window(&f, now, 0);
-        let g = self.gather_rows(from, to, true).await;
-        let queues = crate::rsm::dashboard::model::merge_queue_rows(g.rows.queue);
-        answer_gathered(
-            nv::worker_metrics_json(&f, now, &g.rows.worker, &queues),
-            &g.missing,
-        )
+        let fold = match WorkerMetricsFold::new(&f, super::super::wall_micros()) {
+            Ok(fold) => fold,
+            Err(e) => return Ok(bad_filter(&e)),
+        };
+        let mut view = View::of(&ctx, &["worker", "queue"], fold.span());
+        view.ask.tenant = None;
+        view.ask.totals = true;
+        self.read_view(&ctx, view, || ready(Ok(fold.clone()))).await
     }
 
     /// `GET /api/v1/status` — `get_status_v3`: the node rows of every node
     /// (the window, the last five minutes for the worker list, and each node's
     /// older totals), plus the replicated state ([`RaftFacade::status_state`]).
+    /// With a queue, namespace or task filter also the tenant's queue rows.
     pub(super) async fn api_status_v3(
         &self,
-        ctx: super::ReqCtx,
+        ctx: ReqCtx,
         query: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
-        use crate::rsm::dashboard::node_views as nv;
         let f = filters(query, &nv::STATUS_FILTER_KEYS);
-        let now = super::super::wall_micros();
-        let (from, to) = window(&f, now, 0);
-        let (from, to) = (from.min(now - 5 * 60_000_000), to.max(now + 1));
-        let g = self.gather_rows(from, to, true).await;
-        let mut state = self.status_state(&ctx).await?;
-        state.queue_rows = crate::rsm::dashboard::model::merge_queue_rows(g.rows.queue);
-        state.churn_rows = self.local_metrics.churn_rows(&ctx.tenant, from, to);
-        let mut v = nv::status_json(&f, now, &g.rows.worker, &g.rows.system, &state);
-        if let Some(o) = v.as_object_mut() {
-            o.insert("engine".into(), Value::String("raft".into()));
-        }
-        answer_gathered(v, &g.missing)
+        let f = match StatusFilters::of(&f, super::super::wall_micros()) {
+            Ok(f) => f,
+            Err(e) => return Ok(bad_filter(&e)),
+        };
+        let kinds: &[&str] = if f.of_queues() {
+            &["worker", "system", "queue"]
+        } else {
+            &["worker", "system"]
+        };
+        let mut view = View::of(&ctx, kinds, f.span());
+        view.ask.totals = true;
+        view.ask.queue = f.queue().map(str::to_string);
+        view.churn = f.of_queues();
+        view.at_first = self.queue_list_bytes(&ctx.tenant, view.end).await?;
+        let end = view.end;
+        self.read_view(&ctx, view, || async {
+            let state = self.status_state(&ctx.tenant, end).await?;
+            Ok(StatusFold::new(f.clone(), state))
+        })
+        .await
     }
 
     /// The replicated half of `get_status_v3`: the tenant's queues with their
     /// counts, the live leases and the dead letters.
-    async fn status_state(
-        &self,
-        ctx: &super::ReqCtx,
-    ) -> Result<crate::rsm::dashboard::node_views::StatusState, RsmError> {
-        use crate::rsm::dashboard::node_views::{
-            DlqErrorCount, StatusDlq, StatusLease, StatusQueue, StatusState,
-        };
-        use crate::rsm::store::{Store, TypedReads};
-        let tenant = ctx.tenant.as_str();
-        let snaps = self.queue_snapshots(ctx).await?;
-        let queues: Vec<StatusQueue> = snaps
-            .iter()
-            .map(|q| {
-                let n = |p: &str| q.pointer(p).and_then(Value::as_i64).unwrap_or(0);
-                let s = |k: &str| {
-                    q.get(k)
-                        .and_then(Value::as_str)
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_string)
-                };
-                StatusQueue {
-                    id: s("id").unwrap_or_default(),
-                    tenant: tenant.to_string(),
-                    name: s("name").unwrap_or_default(),
-                    namespace: s("namespace"),
-                    task: s("task"),
-                    partitions: n("/partitions"),
-                    total_messages: n("/messages/total"),
-                    // The list reports pending net of what is leased.
-                    pending_messages: n("/messages/pending") + n("/messages/processing"),
-                    processing_messages: n("/messages/processing"),
-                    completed_messages: n("/messages/completed"),
-                }
-            })
+    async fn status_state(&self, tenant: &str, end: Instant) -> Result<StatusState, RsmError> {
+        let queues: Vec<StatusQueue> = self
+            .queue_stats(tenant, Some(end), false)
+            .await?
+            .into_iter()
+            .map(|s| status_queue(tenant, s))
             .collect();
         let store = self.store.clone();
-        let until = ctx.walks_until();
         let t = tenant.to_string();
         let now = super::super::wall_micros();
         let (leases, dlq) = tokio::task::spawn_blocking(move || {
-            store.read_until(until, |r| {
+            store.read_until(Some(end), |r| {
                 let mut leases = Vec::new();
                 let mut qs = Vec::new();
                 crate::rsm::moving::scan_awake_queues(r, &t, usize::MAX, &mut |q, _| {
@@ -353,31 +409,63 @@ impl RaftFacade {
         .map_err(super::read_error)?;
         Ok(StatusState {
             queues,
-            queue_rows: Vec::new(),
-            churn_rows: Vec::new(),
             leases,
             dlq,
         })
     }
 }
 
-/// The tenant's slice of a gather ([`RaftFacade::tenant_queue_rows`]).
-struct TenantRows {
-    /// Every node's queue rows of the tenant, merged.
-    queue: Vec<QueueRow>,
-    parked: Vec<ParkedRow>,
-    /// This node's: apply records them identically on every node.
-    churn: Vec<ChurnRow>,
-    /// The window read, `[from, to]` before the minute's widening.
-    window: (i64, i64),
-    backlog: Vec<BacklogRow>,
-    /// The nodes that did not answer: their rows are not in the above.
-    missing: Vec<u64>,
+/// A queue as the status view reads it.
+fn status_queue(tenant: &str, s: stats::QueueStat) -> StatusQueue {
+    StatusQueue {
+        id: uuid_bytes_to_string(&s.cfg.id),
+        tenant: tenant.to_string(),
+        name: s.name,
+        namespace: s.cfg.namespace.filter(|v| !v.is_empty()),
+        task: s.cfg.task.filter(|v| !v.is_empty()),
+        partitions: s.fig.parts,
+        total_messages: s.fig.total,
+        pending_messages: s.fig.pending.max(s.fig.processing),
+        processing_messages: s.fig.processing,
+        completed_messages: (s.fig.total - s.fig.pending - s.dead_letter).max(0),
+    }
+}
+
+/// A queue as the queue views read it: its `queen.queues` columns and its live
+/// figures (the `queen.stats` 'queue' row and the group count).
+fn queue_now(s: stats::QueueStat, groups: i64) -> QueueNow {
+    QueueNow {
+        meta: QueueMeta {
+            name: s.name,
+            namespace: s.cfg.namespace.filter(|v| !v.is_empty()),
+            task: s.cfg.task.filter(|v| !v.is_empty()),
+            created_us: s.cfg.created_at_us,
+        },
+        pending: s.fig.pending.max(s.fig.processing),
+        processing: s.fig.processing,
+        dead_letter: s.dead_letter,
+        retained_bytes: s.retained,
+        partitions: s.fig.parts,
+        groups,
+    }
+}
+
+/// The most a queue takes in memory while the queue list is read: its row
+/// beside its figures, then the view's own form of it.
+fn queue_bytes(name: &str, c: &QueueConfig) -> u64 {
+    let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+    let strings = name.len() + text(&c.namespace) + text(&c.task) + c.retention_sink_hold.len();
+    let route = c.route().map_or(0, |r| {
+        let sources = r.sources.iter().map(|s| s.queue.len() + s.where_json.len());
+        let names = r.readers.iter().chain(&r.holders).map(String::len);
+        sources.chain(names).map(|len| len + 64).sum::<usize>() + 16 * r.marks.len()
+    });
+    (1_024 + 3 * strings + route) as u64
 }
 
 /// The raw query as the queue views read it: every key, empty values
 /// included (`namespace=` filters on the empty namespace in `get_workload_v1`).
-fn raw_filters(query: Option<&str>) -> serde_json::Map<String, Value> {
+fn raw_filters(query: Option<&str>) -> Map<String, Value> {
     super::query_map(query)
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
@@ -385,226 +473,174 @@ fn raw_filters(query: Option<&str>) -> serde_json::Map<String, Value> {
 }
 
 impl RaftFacade {
-    /// The tenant's queue catalog for the queue views: every queue with its
-    /// `queen.queues` columns ([`QueueMeta`]) and its live figures
-    /// ([`QueueNow`], the `queen.stats` 'queue' row and the group count).
-    async fn queue_catalog(
-        &self,
-        ctx: &super::ReqCtx,
-    ) -> Result<
-        (
-            Vec<crate::rsm::dashboard::queue_views::QueueMeta>,
-            Vec<crate::rsm::dashboard::queue_views::QueueNow>,
-        ),
-        RsmError,
-    > {
-        use crate::rsm::dashboard::model::parse_ts_us;
-        use crate::rsm::dashboard::queue_views::{QueueMeta, QueueNow};
-        use crate::rsm::store::{Store, TypedReads};
-        let snaps = self.queue_snapshots(ctx).await?;
+    /// About what the tenant's queue list takes while it is read
+    /// ([`RaftFacade::queue_catalog`]), counted without keeping any of it.
+    async fn queue_list_bytes(&self, tenant: &str, end: Instant) -> Result<u64, RsmError> {
         let store = self.store.clone();
-        let until = ctx.walks_until();
-        let t = ctx.tenant.clone();
-        let names: Vec<String> = snaps
-            .iter()
-            .filter_map(|q| q.get("name").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        let groups: std::collections::HashMap<String, i64> =
-            tokio::task::spawn_blocking(move || {
-                store.read_until(until, |r| {
-                    let mut out = std::collections::HashMap::new();
-                    for q in names {
-                        let mut n = 0i64;
-                        r.scan_groups(&t, &q, usize::MAX, &mut |_, g| {
-                            if g.meta.partition_name.is_empty() {
-                                n += 1;
-                            }
-                            true
-                        })?;
-                        out.insert(q, n);
-                    }
-                    Ok(out)
-                })
+        let tenant = tenant.to_string();
+        tokio::task::spawn_blocking(move || {
+            store.read_until(Some(end), |r| {
+                let mut bytes = 0;
+                crate::rsm::route::scan_visible(r, &tenant, &mut |name, cfg| {
+                    bytes += queue_bytes(name, &cfg);
+                    true
+                })?;
+                Ok(bytes)
             })
-            .await
-            .map_err(|e| RsmError::Internal(format!("group count read: {e}")))?
-            .map_err(super::read_error)?;
-        let mut metas = Vec::with_capacity(snaps.len());
-        let mut nows = Vec::with_capacity(snaps.len());
-        for q in &snaps {
-            let n = |p: &str| q.pointer(p).and_then(Value::as_i64).unwrap_or(0);
-            let s = |k: &str| {
-                q.get(k)
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_string)
-            };
-            let meta = QueueMeta {
-                name: s("name").unwrap_or_default(),
-                namespace: s("namespace"),
-                task: s("task"),
-                created_us: q
-                    .get("createdAt")
-                    .and_then(Value::as_str)
-                    .and_then(parse_ts_us)
-                    .unwrap_or(0),
-            };
-            let processing = n("/messages/processing");
-            nows.push(QueueNow {
-                groups: groups.get(&meta.name).copied().unwrap_or(0),
-                meta: meta.clone(),
-                // The list reports pending net of what is leased.
-                pending: n("/messages/pending") + processing,
-                processing,
-                dead_letter: n("/messages/deadLetter"),
-                retained_bytes: n("/retainedBytes"),
-                partitions: n("/partitions"),
-            });
-            metas.push(meta);
-        }
-        Ok((metas, nows))
+        })
+        .await
+        .map_err(|e| RsmError::Internal(format!("queue count: {e}")))?
+        .map_err(super::read_error)
     }
 
-    /// Every node's queue rows of the tenant in the window, merged (see
-    /// [`crate::rsm::dashboard::model::merge_queue_rows`]), plus this node's
-    /// churn rows, and the nodes whose rows are not in them.
-    async fn tenant_queue_rows(
+    /// The tenant's queues for the queue views, each with its figures now
+    /// ([`QueueNow`]).
+    async fn queue_catalog(&self, tenant: &str, end: Instant) -> Result<Catalog, RsmError> {
+        let stats = self.queue_stats(tenant, Some(end), false).await?;
+        let store = self.store.clone();
+        let tenant = tenant.to_string();
+        tokio::task::spawn_blocking(move || {
+            store.read_until(Some(end), |r| {
+                let mut queues = Vec::with_capacity(stats.len());
+                for s in stats {
+                    let mut groups = 0i64;
+                    r.scan_groups(&tenant, &s.name, usize::MAX, &mut |_, g| {
+                        if g.meta.partition_name.is_empty() {
+                            groups += 1;
+                        }
+                        true
+                    })?;
+                    queues.push(queue_now(s, groups));
+                }
+                Ok(Catalog::new(queues))
+            })
+        })
+        .await
+        .map_err(|e| RsmError::Internal(format!("group count read: {e}")))?
+        .map_err(super::read_error)
+    }
+
+    /// What a view of the tenant's queues reads: rows of `kinds`, of `queue`
+    /// when it names one, this node's churn, and the queue list.
+    async fn queue_view(
         &self,
-        tenant: &str,
-        f: &serde_json::Map<String, Value>,
-    ) -> TenantRows {
-        use crate::rsm::dashboard::model::{merge_queue_rows, US_PER_MIN};
-        let now = super::super::wall_micros();
-        // A bucket is the flush minute: widen by one on each side so a bucket
-        // straddling a bound is whole.
-        let (from, to) = window(f, now, US_PER_MIN);
-        let g = self.gather_rows(from, to + US_PER_MIN, false).await;
-        let queue = merge_queue_rows(g.rows.queue.into_iter().filter(|r| r.tenant == tenant));
-        let parked = g
-            .rows
-            .parked
-            .into_iter()
-            .filter(|r| r.tenant == tenant)
-            .collect();
-        let churn = self.local_metrics.churn_rows(tenant, from, to + US_PER_MIN);
-        let backlog = g
-            .rows
-            .backlog
-            .into_iter()
-            .filter(|r| r.tenant == tenant)
-            .collect();
-        TenantRows {
-            queue,
-            parked,
-            churn,
-            window: (from, to),
-            backlog,
-            missing: g.missing,
-        }
+        ctx: &ReqCtx,
+        kinds: &[&str],
+        span: Span,
+        queue: Option<&str>,
+    ) -> Result<View, RsmError> {
+        let mut view = View::of(ctx, kinds, span);
+        view.ask.queue = queue.map(str::to_string);
+        view.churn = true;
+        view.at_first = self.queue_list_bytes(&ctx.tenant, view.end).await?;
+        Ok(view)
     }
 
     /// `GET /api/v1/analytics/queue-ops` — `get_queue_ops_v1`.
     pub(super) async fn api_queue_ops_v1(
         &self,
-        ctx: super::ReqCtx,
+        ctx: ReqCtx,
         query: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
-        let f = raw_filters(query);
-        let t = self.tenant_queue_rows(&ctx.tenant, &f).await;
-        let (metas, _) = self.queue_catalog(&ctx).await?;
-        let now = super::super::wall_micros();
-        let mut v =
-            crate::rsm::dashboard::queue_views::queue_ops_json(&f, now, &t.queue, &t.churn, &metas);
-        if let Some(o) = v.as_object_mut().filter(|o| !o.contains_key("error")) {
-            o.insert(
-                "backlog".into(),
-                crate::rsm::dashboard::queue_views::backlog_json(&f, now, &t.backlog),
-            );
-        }
-        answer_gathered(v, &t.missing)
+        let f = match QueueFilters::of(&raw_filters(query), super::super::wall_micros()) {
+            Ok(f) => f,
+            Err(e) => return Ok(bad_filter(&e)),
+        };
+        let view = self
+            .queue_view(&ctx, &["queue", "backlog"], f.span(), f.queue())
+            .await?;
+        let end = view.end;
+        self.read_view(&ctx, view, || async {
+            let queues = self.queue_catalog(&ctx.tenant, end).await?;
+            Ok(QueueOpsFold::new(f.clone(), queues))
+        })
+        .await
     }
 
     /// `GET /api/v1/analytics/queue-parked-replicas` —
     /// `get_queue_parked_per_replica_v1`.
     pub(super) async fn api_parked_replicas_v1(
         &self,
-        ctx: super::ReqCtx,
+        ctx: ReqCtx,
         query: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
-        let f = raw_filters(query);
-        let t = self.tenant_queue_rows(&ctx.tenant, &f).await;
-        let now = super::super::wall_micros();
-        answer_gathered(
-            crate::rsm::dashboard::queue_views::parked_replicas_json(&f, now, &t.parked),
-            &t.missing,
-        )
+        let f = match QueueFilters::of(&raw_filters(query), super::super::wall_micros()) {
+            Ok(f) => f,
+            Err(e) => return Ok(bad_filter(&e)),
+        };
+        let mut view = View::of(&ctx, &["parked"], f.span());
+        view.ask.queue = f.queue().map(str::to_string);
+        self.read_view(&ctx, view, || ready(Ok(ParkedFold::new(f.clone()))))
+            .await
     }
 
     /// `GET /api/v1/analytics/workload` — `get_workload_v1` (400 on an
-    /// unknown `groupBy`).
+    /// unknown `groupBy`). It reads the rows of every queue, also with a
+    /// `queue` filter: its `tenant` adds them all up.
     pub(super) async fn api_workload_v1(
         &self,
-        ctx: super::ReqCtx,
+        ctx: ReqCtx,
         query: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
-        let f = raw_filters(query);
-        let t = self.tenant_queue_rows(&ctx.tenant, &f).await;
-        let (from, to) = t.window;
-        let (_, nows) = self.queue_catalog(&ctx).await?;
-        let retention = self.local_metrics.retention_rows(&ctx.tenant, from, to + 1);
-        let now = super::super::wall_micros();
-        match crate::rsm::dashboard::queue_views::workload_json(
-            &f, now, &t.queue, &t.churn, &retention, &nows,
-        ) {
-            Ok(v) => answer_gathered(v, &t.missing),
-            Err(e) => Ok(ApiOut::json(
-                400,
-                serde_json::json!({"error":e}).to_string(),
-            )),
-        }
+        let f = match WorkloadFilters::of(&raw_filters(query), super::super::wall_micros()) {
+            Ok(f) => f,
+            Err(e) => return Ok(bad_filter(&e)),
+        };
+        let view = self.queue_view(&ctx, &["queue"], f.span(), None).await?;
+        let end = view.end;
+        self.read_view(&ctx, view, || async {
+            let queues = self.queue_catalog(&ctx.tenant, end).await?;
+            Ok(WorkloadFold::new(f.clone(), queues))
+        })
+        .await
     }
 
-    /// `GET /api/v1/analytics/retention` — `get_retention_timeseries_v1`.
+    /// `GET /api/v1/analytics/retention` — `get_retention_timeseries_v1`, over
+    /// the retention steps this node keeps (a few thousand at most). The queue
+    /// list is what it has to pay for.
     pub(super) async fn api_retention_v1(
         &self,
-        ctx: super::ReqCtx,
+        ctx: ReqCtx,
         query: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
         let f = raw_filters(query);
         let now = super::super::wall_micros();
-        let (from, to) = window(&f, now, 0);
+        let (from, to) = window(&f, now);
+        let end = ends(&ctx);
+        let bytes = self.queue_list_bytes(&ctx.tenant, end).await?;
+        let budget = answer_permit::budget_of(&ctx);
+        let permit = gather::room(&budget, bytes, RESERVE_WAIT).await?;
+        let queues = self.queue_catalog(&ctx.tenant, end).await?;
         let rows = self.local_metrics.retention_rows(&ctx.tenant, from, to);
-        let (metas, _) = self.queue_catalog(&ctx).await?;
-        match crate::rsm::dashboard::queue_views::retention_json(&f, now, &rows, &metas) {
-            Ok(v) => answer(v),
-            Err(e) => Ok(ApiOut::json(
-                400,
-                serde_json::json!({"error":e}).to_string(),
-            )),
-        }
+        let mut out = match retention_json(&f, now, &rows, &queues) {
+            Ok(v) if v.get("error").is_some() => ApiOut::json(400, v.to_string()),
+            Ok(v) => ApiOut::json(200, v.to_string()),
+            Err(e) => bad_filter(&e),
+        };
+        answer_permit::attach(&mut out, Some(permit));
+        Ok(out)
     }
 
-    /// `GET /api/v1/analytics/queue-lag` — `get_queue_lag_v1`: a bare array.
+    /// `GET /api/v1/analytics/queue-lag` — `get_queue_lag_v1`: a bare array,
+    /// which has nowhere to name the nodes it lacks.
     pub(super) async fn api_queue_lag_v1(
         &self,
-        ctx: super::ReqCtx,
+        ctx: ReqCtx,
         query: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
-        let f = raw_filters(query);
-        // A bare array: it cannot carry `nodesMissing` (see `answer_gathered`).
-        let t = self.tenant_queue_rows(&ctx.tenant, &f).await;
-        let (metas, _) = self.queue_catalog(&ctx).await?;
-        let get = |k: &str| f.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
-        let now = super::super::wall_micros();
-        answer(crate::rsm::dashboard::queue_views::queue_lag_json(
-            get("from"),
-            get("to"),
-            get("queue"),
-            now,
-            &t.queue,
-            &t.churn,
-            &metas,
-        ))
+        let f = match QueueFilters::of_lag(&raw_filters(query), super::super::wall_micros()) {
+            Ok(f) => f,
+            Err(e) => return Ok(bad_filter(&e)),
+        };
+        let view = self
+            .queue_view(&ctx, &["queue"], f.span(), f.queue())
+            .await?;
+        let end = view.end;
+        self.read_view(&ctx, view, || async {
+            let queues = self.queue_catalog(&ctx.tenant, end).await?;
+            Ok(QueueLagFold::new(f.clone(), queues))
+        })
+        .await
     }
 }
 
@@ -643,18 +679,241 @@ mod tests {
 
     #[test]
     fn a_gathered_answer_names_the_missing_nodes() {
-        let body = |out: ApiOut| serde_json::from_str::<Value>(&out.body).expect("json");
-        let complete = answer_gathered(serde_json::json!({"series": []}), &[]).expect("200");
-        assert_eq!(complete.status, 200);
-        assert_eq!(body(complete)["nodesMissing"], serde_json::json!([]));
-        let partial = answer_gathered(serde_json::json!({"series": []}), &[2, 3]).expect("200");
-        assert_eq!(body(partial)["nodesMissing"], serde_json::json!([2, 3]));
+        fn written(fold: &impl Fold, missing: &[u64]) -> Value {
+            let mut text = String::new();
+            fold.write(missing, &mut |piece| {
+                text.push_str(piece);
+                Ok(())
+            })
+            .expect("written");
+            serde_json::from_str(&text).expect("json")
+        }
+        let f = QueueFilters::of(&Map::new(), 0).expect("no filter");
+        let parked = ParkedFold::new(f.clone());
+        assert_eq!(written(&parked, &[])["nodesMissing"], json!([]));
+        assert_eq!(written(&parked, &[2, 3])["nodesMissing"], json!([2, 3]));
         // An error keeps its shape and its 400.
-        let bad = answer_gathered(serde_json::json!({"error": "nope"}), &[2]).expect("400");
+        let bad = bad_filter("nope");
         assert_eq!(bad.status, 400);
-        assert!(body(bad).get("nodesMissing").is_none());
+        let body: Value = serde_json::from_str(&bad.body).expect("json");
+        assert_eq!(body, json!({"error": "nope"}));
         // A bare array has nowhere to carry it.
-        let arr = answer_gathered(serde_json::json!([1]), &[2]).expect("200");
-        assert_eq!(body(arr), serde_json::json!([1]));
+        let lag = QueueLagFold::new(f, Catalog::default());
+        assert_eq!(written(&lag, &[2]), json!([]));
+    }
+
+    /// A view's list of the queues says what their listing says
+    /// (`GET /api/v1/resources/queues`), and is paid for before it is made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn the_queue_list_is_paid_for_and_says_the_same() {
+        use crate::membudget::ByteBudget;
+        use crate::rsm::facade::{
+            pop_stream, AckReq, ApiReq, Deadline, PopOptions, PopReq, PushReq, Rsm, RsmBuildCtx,
+        };
+        // A small store map keeps the sparse file tiny on a laptop.
+        std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+        let dir = std::env::temp_dir().join(format!("queen-dash-queues-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let facade = RaftFacade::open(&RsmBuildCtx {
+            data_dir: dir.display().to_string(),
+            notifier: crate::notify::Notifier::new(false),
+            disk_high_pct: 85.0,
+            disk_low_pct: 80.0,
+        })
+        .expect("open facade");
+        const TENANT: &str = "dash-queues";
+        let ctx = || ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(30)));
+        let end = || Instant::now() + Duration::from_secs(30);
+        let api = |method: &str, path: &str, body: Value| {
+            let req = ApiReq {
+                method: method.into(),
+                path: path.into(),
+                query: None,
+                body: body.to_string().into_bytes(),
+            };
+            facade.api(ctx(), req)
+        };
+        let push = |items: Vec<Value>| {
+            let raw = json!({ "items": items }).to_string().into_bytes();
+            facade.push(ctx(), PushReq { raw })
+        };
+        for (queue, namespace, task) in [
+            ("billing", "money", "invoices"),
+            ("shop", "sales", ""),
+            ("idle", "", ""),
+        ] {
+            let body = json!({"queue": queue, "namespace": namespace, "task": task,
+                              "options": {"deadLetterQueue": true}});
+            let out = api("POST", "/api/v1/configure", body).await;
+            assert_eq!(out.expect("configure").status, 200);
+        }
+        let item = |queue: &str, partition: usize, n: usize| {
+            json!({"queue": queue, "partition": format!("p{partition}"), "payload": {"n": n},
+                   "transactionId": format!("{queue}-{n}")})
+        };
+        let items = (0..7).map(|n| item("billing", n % 2, n));
+        let items = items.chain((0..5).map(|n| item("shop", 0, n)));
+        push(items.collect()).await.expect("push");
+        let pop = |queue: &str, group: Option<&str>, batch: u32| {
+            facade.pop_wildcard(
+                ctx(),
+                PopReq {
+                    queue: queue.into(),
+                    group: group.map(str::to_string),
+                    batch,
+                    auto_ack: false,
+                    wait: false,
+                    timeout_ms: 1_000,
+                    options: PopOptions {
+                        subscription_mode: "all".into(),
+                        ..Default::default()
+                    },
+                },
+            )
+        };
+        // Two are leased, by a group; one of the other queue is a dead letter.
+        pop("billing", Some("g1"), 2).await.expect("pop");
+        let got: Value =
+            serde_json::from_str(&pop("shop", None, 1).await.expect("pop").body).expect("json");
+        let ack = json!({"consumerGroup": "__QUEUE_MODE__", "acknowledgments": [{
+            "transactionId": got["messages"][0]["transactionId"], "status": "dlq",
+            "partitionId": got["partitionId"], "leaseId": got["leaseId"]}]});
+        facade
+            .ack(
+                ctx(),
+                AckReq {
+                    queue: Some("shop".into()),
+                    group: "__QUEUE_MODE__".into(),
+                    raw: ack.to_string().into_bytes(),
+                },
+            )
+            .await
+            .expect("ack");
+
+        // The rows of an answered call are a few ms away from another reader.
+        let mut listing = Vec::new();
+        let n = |q: &Value, p: &str| q.pointer(p).and_then(Value::as_i64).unwrap_or(-1);
+        for _ in 0..400 {
+            listing = facade.queue_snapshots(&ctx()).await.expect("the listing");
+            let sum = |p: &str| listing.iter().map(|q| n(q, p)).sum::<i64>();
+            if sum("/messages/deadLetter") == 1 && sum("/messages/processing") == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        listing.sort_by_key(|q| q["name"].to_string());
+        let names: Vec<&Value> = listing.iter().map(|q| &q["name"]).collect();
+        assert_eq!(names, ["billing", "idle", "shop"]);
+        let some = |q: &Value, k: &str| {
+            let text = q[k].as_str().expect("a text");
+            (!text.is_empty()).then(|| text.to_string())
+        };
+        let mut state = facade.status_state(TENANT, end()).await.expect("state");
+        state.queues.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(state.queues.len(), listing.len());
+        for (s, q) in state.queues.iter().zip(&listing) {
+            let processing = n(q, "/messages/processing");
+            let want = StatusQueue {
+                id: some(q, "id").expect("an id"),
+                tenant: TENANT.into(),
+                name: some(q, "name").expect("a name"),
+                namespace: some(q, "namespace"),
+                task: some(q, "task"),
+                partitions: n(q, "/partitions"),
+                total_messages: n(q, "/messages/total"),
+                // The listing gives pending without what is leased.
+                pending_messages: n(q, "/messages/pending") + processing,
+                processing_messages: processing,
+                completed_messages: n(q, "/messages/completed"),
+            };
+            assert_eq!(*s, want);
+        }
+        assert_eq!(state.leases.len(), 1);
+        assert_eq!(state.dlq.current_messages, 1);
+        let catalog = facade.queue_catalog(TENANT, end()).await.expect("catalog");
+        let now = catalog.queues();
+        assert_eq!(now.len(), listing.len());
+        for (s, q) in now.iter().zip(&listing) {
+            let processing = n(q, "/messages/processing");
+            let want = QueueNow {
+                meta: QueueMeta {
+                    name: some(q, "name").expect("a name"),
+                    namespace: some(q, "namespace"),
+                    task: some(q, "task"),
+                    created_us: some(q, "createdAt")
+                        .and_then(|t| model::parse_ts_us(&t))
+                        .expect("a time"),
+                },
+                pending: n(q, "/messages/pending") + processing,
+                processing,
+                dead_letter: n(q, "/messages/deadLetter"),
+                retained_bytes: n(q, "/retainedBytes"),
+                partitions: n(q, "/partitions"),
+                // The one that took its messages without a group has one too.
+                groups: i64::from(q["name"] != "idle"),
+            };
+            assert_eq!(*s, want);
+        }
+
+        // This many take more than half of 512 KiB while they are read. The
+        // refusal is about them alone: a tenant without a queue is answered.
+        let long = "q".repeat(100);
+        let mut left: Vec<usize> = (0..140).collect();
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while !left.is_empty() {
+            assert!(Instant::now() < give_up, "{} are not made", left.len());
+            let made = left.iter().map(|i| {
+                let body = json!({"queue": format!("{long}{i}"), "namespace": long, "task": long});
+                api("POST", "/api/v1/configure", body)
+            });
+            // Each opens its queue log: on a slow disk some are told to come
+            // back.
+            let made = futures_util::future::join_all(made).await;
+            let done = |out: &Result<ApiOut, RsmError>| matches!(out, Ok(o) if o.status == 200);
+            let not_yet = left.iter().zip(&made).filter(|(_, out)| !done(out));
+            left = not_yet.map(|(i, _)| *i).collect();
+        }
+        let bytes = facade.queue_list_bytes(TENANT, end()).await.expect("bytes");
+        assert!((256 << 10..512 << 10).contains(&bytes), "{bytes}");
+        let list = facade.queue_catalog(TENANT, end()).await.expect("catalog");
+        assert_eq!(list.queues().len(), 143);
+        drop(list);
+        let (small, large) = (
+            ByteBudget::new("t", 512 << 10),
+            ByteBudget::new("t", 64 << 20),
+        );
+        for path in [
+            "/api/v1/status",
+            "/api/v1/analytics/queue-ops",
+            "/api/v1/analytics/queue-lag",
+            "/api/v1/analytics/workload",
+            "/api/v1/analytics/retention",
+        ] {
+            let call = |tenant: &str, budget: &ByteBudget| {
+                let c = ReqCtx {
+                    answers: Some(pop_stream::Budget(budget.clone())),
+                    ..ReqCtx::new(tenant, Deadline::after(Duration::from_secs(30)))
+                };
+                let req = ApiReq {
+                    method: "GET".into(),
+                    path: path.into(),
+                    query: None,
+                    body: Vec::new(),
+                };
+                facade.api(c, req)
+            };
+            match call(TENANT, &small).await {
+                Err(RsmError::Rejected { code, .. }) => assert_eq!(code, "read_too_large"),
+                other => panic!("{path}: {other:?}"),
+            }
+            assert_eq!(small.stats().held_bytes, 0, "{path}");
+            for (tenant, budget) in [("dash-no-queues", &small), (TENANT, &large)] {
+                let out = call(tenant, budget).await;
+                let out = out.unwrap_or_else(|e| panic!("{path} of {tenant}: {e}"));
+                assert_eq!(out.status, 200, "{path} of {tenant}: {}", out.body);
+            }
+        }
+        facade.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

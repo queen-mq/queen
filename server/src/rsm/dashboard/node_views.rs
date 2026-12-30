@@ -1,27 +1,27 @@
 //! Raft-mode implementations of the dashboard's node-metric views.
 //!
 //! Raft mode has no database: every node keeps its own [`WorkerRow`] /
-//! [`SystemRow`] / [`QueueRow`] rows (see [`super::model`]), a dashboard read
-//! gathers every node's rows, and the functions below aggregate them into the
-//! JSON the dashboard expects (same keys, nesting, types, null / 0 / `[]`
-//! semantics, ordering and bucket rules), so the Vue dashboard (app/src)
+//! [`SystemRow`] / [`QueueRow`] rows (see [`super::model`]). A dashboard read
+//! asks every node for them, one slice of time after the other
+//! ([`super::gather`]), and the sums below ([`Fold`]) take each slice and then
+//! write the JSON the dashboard expects (same keys, nesting, types, null / 0 /
+//! `[]` semantics, ordering and bucket rules), so the Vue dashboard (app/src)
 //! works unchanged.
 //!
-//! | function | route |
+//! | sums | route |
 //! |---|---|
-//! | [`system_metrics_json`] | `GET /api/v1/analytics/system-metrics` (handlers/analytics.rs:84) |
-//! | [`worker_metrics_json`] | `GET /api/v1/analytics/worker-metrics` (handlers/analytics.rs:97) |
-//! | [`status_json`] | `GET /api/v1/status` (handlers/status.rs:106) |
+//! | [`SystemMetricsFold`] | `GET /api/v1/analytics/system-metrics` (handlers/analytics.rs:84) |
+//! | [`WorkerMetricsFold`] | `GET /api/v1/analytics/worker-metrics` (handlers/analytics.rs:97) |
+//! | [`StatusFold`] | `GET /api/v1/status` (handlers/status.rs:106) |
 //!
 //! None of the three handlers post-processes the result: it is served
-//! verbatim, so these functions return the whole body.
+//! verbatim, so these write the whole body.
 //!
 //! Rules shared by the three, kept consistent on purpose:
 //!
-//! * **Rows in**: pass every retained row of every node, not only the rows of
-//!   `[from, to]` (`DashStore::range` is half-open: `to` itself is excluded).
-//!   The range is applied here; the lifetime totals, `statsAge` and the 2- /
-//!   5-minute worker lists read outside it.
+//! * **Rows in**: the rows of the view's `span`, slice by slice. The range is
+//!   applied here once more, because the lifetime totals, `statsAge` and the
+//!   2- / 5-minute worker lists read outside it.
 //! * **Filters** are the object built with `filters_from_query(params, KEYS)`
 //!   (handlers/mod.rs:671, non-empty query values only); the `*_FILTER_KEYS`
 //!   constants are those KEYS. A value is read as a JSON string as is, JSON
@@ -47,19 +47,22 @@
 //!   worker_id)` (its insert upserts), `worker_metrics` the FIRST per
 //!   `(hostname, worker_id, pid, bucket_time)` (its insert does nothing on
 //!   conflict, and neither does the summary trigger).
-//! * **Lifetime totals**: here they are the sums over ALL worker rows passed
-//!   in, whatever the range: they cover what the nodes still retain, not the
-//!   cell's whole life.
+//! * **Lifetime totals**: the sums over ALL worker rows that came, whatever
+//!   the range (the older ones as one row per node,
+//!   [`DashStore::rows`](super::store::DashStore::rows)): they cover what the
+//!   nodes still retain, not the cell's whole life.
 //! * **Not measured in raft mode**: `worker_metrics.db_connections` /
 //!   `avg_free_slots` / `min_free_slots` have no [`WorkerRow`] field, so every
 //!   key read from them is null; the job-queue and backoff keys are null too.
 //!   The `database` gauge family is absent from raft `metrics_json`, so its
 //!   leaves and the `dbPool*` points are null.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use serde_json::{json, Map, Number, Value};
 
+use super::gather::{open_object, tree_bytes, write_list, Fold, Out, Slice, Span, Stop};
 use super::model::*;
 
 /// Query keys `GET /api/v1/analytics/system-metrics` turns into the filter
@@ -76,13 +79,12 @@ pub const WORKER_METRICS_FILTER_KEYS: [&str; 5] = ["from", "to", "queue", "hostn
 pub const STATUS_FILTER_KEYS: [&str; 5] = ["from", "to", "queue", "namespace", "task"];
 
 // ---------------------------------------------------------------------------
-// Inputs of status_json
+// What the status says beside the rows
 // ---------------------------------------------------------------------------
 
-/// Everything [`status_json`] reads besides `worker_metrics` and
-/// `system_metrics`. In raft mode they come from the answering node's store.
-/// The view is cell-wide: there is no tenant predicate anywhere, so nothing
-/// here is tenant-filtered.
+/// Everything the status reads that is not a dashboard row: the answering
+/// node's store has it. The view is cell-wide: there is no tenant predicate
+/// anywhere, so nothing here is tenant-filtered.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StatusState {
     /// Every queue of every tenant, each with its `queen.stats` 'queue' row
@@ -93,21 +95,38 @@ pub struct StatusState {
     /// queue-scoped throughput branch: that branch's `JOIN queen.queues`, so
     /// rows of a queue that is not listed here are dropped.
     pub queues: Vec<StatusQueue>,
-    /// `queen.queue_lag_metrics` counters: every tenant's [`QueueRow`]s,
-    /// merged across nodes ([`merge_queue_rows`]). Read only when a `queue`,
-    /// `namespace` or `task` filter is set (019:761).
-    pub queue_rows: Vec<QueueRow>,
-    /// The partition-lifecycle rows ([`ChurnRow`], the answering node's). A
-    /// bucket that only saw partitions created or deleted is still a
-    /// throughput point, with every counter 0. Read only when a queue /
-    /// namespace / task filter is set.
-    pub churn_rows: Vec<ChurnRow>,
     /// Consumer-group lease rows. Any cursor may be passed: only the rows
     /// whose `lease_expires_us` is set and later than `now_us` count (it does
     /// not look at `worker_id`).
     pub leases: Vec<StatusLease>,
     /// `queen.log_dlq`, aggregated (019:1044).
     pub dlq: StatusDlq,
+}
+
+impl StatusState {
+    /// What it takes in memory, and what counting its leases and errors takes
+    /// on top.
+    fn bytes(&self) -> u64 {
+        let text = |t: &Option<String>| t.as_ref().map_or(0, String::capacity);
+        let queues: usize = self
+            .queues
+            .iter()
+            .map(|q| {
+                q.id.capacity()
+                    + q.tenant.capacity()
+                    + q.name.capacity()
+                    + text(&q.namespace)
+                    + text(&q.task)
+            })
+            .sum();
+        let errors: usize = self.dlq.errors.iter().map(|e| text(&e.error)).sum();
+        let lists = self.queues.capacity() * std::mem::size_of::<StatusQueue>()
+            + self.leases.capacity() * std::mem::size_of::<StatusLease>()
+            + self.dlq.errors.capacity() * std::mem::size_of::<DlqErrorCount>();
+        (queues + errors + lists) as u64
+            + tree_bytes::<u64, ()>(self.leases.len())
+            + tree_bytes::<&str, i128>(self.dlq.errors.len())
+    }
 }
 
 /// One queue and its aggregated stats row. A queue with no stats row yet
@@ -194,8 +213,8 @@ pub struct DlqErrorCount {
 /// that carry the leaf, `last` is the bucket's latest row's value (null when
 /// that row lacks it).
 ///
-/// This function names every path it aggregates explicitly rather than
-/// walking the object: `database` and `threadpool` come out as null leaves
+/// Every path it aggregates is named (`gauges`) rather than found by walking
+/// the object: `database` and `threadpool` come out as null leaves
 /// (raft rows carry no `database` family and no collector writes
 /// `threadpool`), `uptime_seconds` is dropped, and `shared_state` keeps its
 /// mixed shape (`enabled` is `bool_or`, the counters are the latest row's
@@ -213,276 +232,365 @@ pub struct DlqErrorCount {
 /// space reads `last` or `max`, since `avg` counts a row without the leaf in
 /// its denominator (the bucket a node was upgraded in reads low). Replicas are
 /// ordered by `(hostname, port, workerId)`, points by time ascending.
-pub fn system_metrics_json(filters: &Map<String, Value>, now_us: i64, rows: &[SystemRow]) -> Value {
-    let range = match Range::resolve(filters, now_us) {
-        Ok(r) => r,
-        Err(e) => return error_json(e),
-    };
-    let hostname = filter_text(filters, "hostname");
-    let worker_id = filter_text(filters, "workerId");
-
-    type ReplicaKey<'a> = (&'a str, i32, &'a str);
-    let mut replicas: BTreeMap<ReplicaKey, BTreeMap<i64, Vec<GaugeSample>>> = BTreeMap::new();
-    // dedup_systems sorts by (hostname, port, worker_id, at_us): each bucket's
-    // samples arrive in time order, so the last one is the bucket's latest.
-    for row in dedup_systems(rows) {
-        if !range.contains(row.at_us)
-            || hostname.as_deref().is_some_and(|h| h != row.hostname)
-            || worker_id.as_deref().is_some_and(|w| w != row.worker_id)
-        {
-            continue;
-        }
-        replicas
-            .entry((row.hostname.as_str(), row.port, row.worker_id.as_str()))
-            .or_default()
-            .entry(range.bucket(row.at_us))
-            .or_default()
-            .push(GaugeSample::of(row));
-    }
-
-    let mut point_count = 0usize;
-    let mut replicas_json = Vec::with_capacity(replicas.len());
-    for ((host, port, wid), buckets) in replicas {
-        let mut series = Vec::with_capacity(buckets.len());
-        for (bucket, samples) in buckets {
-            point_count += 1;
-            let sample_count: i64 = samples.iter().map(|s| s.sample_count).sum();
-            series.push(json!({
-                "timestamp": ts_ms(bucket),
-                "sampleCount": sample_count,
-                "metrics": gauge_metrics(&samples),
-            }));
-        }
-        replicas_json.push(json!({
-            "hostname": host,
-            "port": port,
-            "workerId": wid,
-            "timeSeries": series,
-        }));
-    }
-    json!({
-        "timeRange": range.time_range_json(),
-        "replicaCount": replicas_json.len(),
-        "replicas": replicas_json,
-        "bucketMinutes": range.bucket_minutes,
-        "pointCount": point_count,
-    })
+#[derive(Clone)]
+pub struct SystemMetricsFold {
+    range: Range,
+    hostname: Option<String>,
+    worker_id: Option<String>,
+    /// By `(hostname, port, workerId)`.
+    replicas: BTreeMap<(String, i32, String), Replica>,
 }
 
-/// One `system_metrics` row inside a bucket: its weight and parsed gauges. A
-/// `metrics_json` that does not parse reads as JSON null: the row still
-/// counts (its `sample_count` weighs every `avg`), every leaf of it is missing.
-struct GaugeSample {
-    sample_count: i64,
-    metrics: Value,
+/// The points of one replica.
+#[derive(Clone, Default)]
+struct Replica {
+    /// The finished ones by bucket, as their text.
+    points: BTreeMap<i64, Box<str>>,
+    texts: u64,
+    /// The bucket that the latest rows are in, and their sums.
+    open: Option<(i64, PointAcc)>,
 }
 
-impl GaugeSample {
-    fn of(row: &SystemRow) -> GaugeSample {
-        GaugeSample {
-            sample_count: i64::from(row.sample_count),
-            metrics: serde_json::from_str(&row.metrics_json).unwrap_or(Value::Null),
+impl Replica {
+    /// Add a row of `bucket`: rows come oldest first.
+    fn add(&mut self, bucket: i64, row: &SystemRow) {
+        if self.open.as_ref().is_some_and(|(b, _)| *b != bucket) {
+            self.close();
+        }
+        let (_, acc) = self.open.get_or_insert_with(|| (bucket, PointAcc::new()));
+        acc.add(row);
+    }
+
+    fn close(&mut self) {
+        if let Some((bucket, acc)) = self.open.take() {
+            let text = acc.json(bucket).to_string().into_boxed_str();
+            self.texts += text.len() as u64;
+            self.points.insert(bucket, text);
         }
     }
 }
 
-/// The `metrics` object of one point, built path by path, plus the raft
-/// family.
-fn gauge_metrics(s: &[GaugeSample]) -> Value {
-    let g = |path: &[&str]| leaf_stats(s, path);
-    let last = |path: &[&str]| latest_leaf_last(s, path);
-    let ops = |op: &str| {
-        json!({
-            "count": last(&["shared_state", "sidecar_ops", op, "count"]),
-            "latency_us": last(&["shared_state", "sidecar_ops", op, "latency_us"]),
-            "items": last(&["shared_state", "sidecar_ops", op, "items"]),
+impl SystemMetricsFold {
+    pub fn new(filters: &Map<String, Value>, now_us: i64) -> Result<SystemMetricsFold, String> {
+        Ok(SystemMetricsFold {
+            range: Range::resolve(filters, now_us)?,
+            hostname: filter_text(filters, "hostname"),
+            worker_id: filter_text(filters, "workerId"),
+            replicas: BTreeMap::new(),
         })
-    };
-    json!({
-        "cpu": {
-            "user_us": g(&["cpu", "user_us"]),
-            "system_us": g(&["cpu", "system_us"]),
-        },
-        "memory": {
-            "rss_bytes": g(&["memory", "rss_bytes"]),
-            "virtual_bytes": g(&["memory", "virtual_bytes"]),
-        },
-        "database": {
-            "pool_size": g(&["database", "pool_size"]),
-            "pool_idle": g(&["database", "pool_idle"]),
-            "pool_active": g(&["database", "pool_active"]),
-        },
-        "threadpool": {
-            "db": {
-                "pool_size": g(&["threadpool", "db", "pool_size"]),
-                "queue_size": g(&["threadpool", "db", "queue_size"]),
-            },
-            "system": {
-                "pool_size": g(&["threadpool", "system", "pool_size"]),
-                "queue_size": g(&["threadpool", "system", "queue_size"]),
-            },
-        },
-        "registries": {
-            "response": g(&["registries", "response"]),
-        },
-        "shared_state": {
-            "enabled": bool_or(s, &["shared_state", "enabled"]),
-            "sidecar_ops": {
-                "push": ops("push"),
-                "pop": ops("pop"),
-                "ack": ops("ack"),
-            },
-            "queue_backoff": {
-                "queues_with_backoff": last(&["shared_state", "queue_backoff", "queues_with_backoff"]),
-                "total_backed_off_groups": last(&["shared_state", "queue_backoff", "total_backed_off_groups"]),
-                "avg_interval_ms": last(&["shared_state", "queue_backoff", "avg_interval_ms"]),
-            },
-            "queue_backoff_summary": latest_present(s, &["shared_state", "queue_backoff_summary"]),
-            "queue_config_cache": {
-                "size": last(&["shared_state", "queue_config_cache", "size"]),
-                "hits": last(&["shared_state", "queue_config_cache", "hits"]),
-                "misses": last(&["shared_state", "queue_config_cache", "misses"]),
-            },
-            "consumer_presence": {
-                "queues_tracked": last(&["shared_state", "consumer_presence", "queues_tracked"]),
-                "servers_tracked": last(&["shared_state", "consumer_presence", "servers_tracked"]),
-                "total_registrations": last(&["shared_state", "consumer_presence", "total_registrations"]),
-            },
-            "server_health": {
-                "alive": last(&["shared_state", "server_health", "alive"]),
-                "dead": last(&["shared_state", "server_health", "dead"]),
-            },
-            "transport": {
-                "sent": last(&["shared_state", "transport", "sent"]),
-                "received": last(&["shared_state", "transport", "received"]),
-                "dropped": last(&["shared_state", "transport", "dropped"]),
-            },
-        },
-        "raft": {
-            "inflight": g(&["raft", "inflight"]),
-            "applied_lag": g(&["raft", "applied_lag"]),
-            "log_bytes": g(&["raft", "log_bytes"]),
-            "log_files": g(&["raft", "log_files"]),
-            "map_used_pct": g(&["raft", "map_used_pct"]),
-        },
-        "disk": {
-            "read_bytes_per_sec": g(&["disk", "read_bytes_per_sec"]),
-            "written_bytes_per_sec": g(&["disk", "written_bytes_per_sec"]),
-            "used_bytes": g(&["disk", "used_bytes"]),
-            "total_bytes": g(&["disk", "total_bytes"]),
-        },
-        "network": {
-            "received_bytes_per_sec": g(&["network", "received_bytes_per_sec"]),
-            "sent_bytes_per_sec": g(&["network", "sent_bytes_per_sec"]),
-        },
-        "raft_traffic": raft_traffic_stats(s),
-        // The minute's work (collector.rs `Work`): commits into the log, the
-        // commands the leader planned, the transactions this node committed.
-        "work": {
-            "commits_per_sec": g(&["work", "commits_per_sec"]),
-            "commands_per_sec": g(&["work", "commands_per_sec"]),
-            "transactions_per_sec": g(&["work", "transactions_per_sec"]),
-        },
-        "connections": crate::metrics::LISTENER_NAMES
-            .iter()
-            .map(|name| (name.to_string(), g(&["connections", name])))
-            .collect::<Map<String, Value>>(),
-    })
+    }
+
+    /// The window whose system rows it takes.
+    pub fn span(&self) -> Span {
+        self.range.span()
+    }
 }
 
-/// The `raft_traffic` family of one point: the node's total over the Raft
-/// RPC port and each channel, every leaf `{avg, min, max, last}` like the
-/// other gauges.
-fn raft_traffic_stats(s: &[GaugeSample]) -> Value {
+impl Fold for SystemMetricsFold {
+    fn add(&mut self, slice: Slice) {
+        for row in dedup_systems(slice.nodes.iter().flat_map(|n| &n.system)) {
+            if self.range.contains(row.at_us)
+                && self.hostname.as_ref().is_none_or(|h| *h == row.hostname)
+                && self.worker_id.as_ref().is_none_or(|w| *w == row.worker_id)
+            {
+                self.replicas
+                    .entry((row.hostname.clone(), row.port, row.worker_id.clone()))
+                    .or_default()
+                    .add(self.range.bucket(row.at_us), row);
+            }
+        }
+    }
+
+    fn end(&mut self) {
+        self.replicas.values_mut().for_each(Replica::close);
+    }
+
+    fn held(&self) -> u64 {
+        let open = std::mem::size_of_val(gauges()) as u64;
+        tree_bytes::<(String, i32, String), Replica>(self.replicas.len())
+            + self
+                .replicas
+                .iter()
+                .map(|((host, _, worker), r)| {
+                    (host.capacity() + worker.capacity()) as u64
+                        + tree_bytes::<i64, Box<str>>(r.points.len())
+                        + r.texts
+                        + r.open.as_ref().map_or(0, |_| open)
+                })
+                .sum::<u64>()
+    }
+
+    fn write(&self, missing: &[u64], out: &mut Out) -> Result<(), Stop> {
+        open_object(
+            out,
+            &json!({
+                "timeRange": self.range.time_range_json(),
+                "replicaCount": self.replicas.len(),
+                "bucketMinutes": self.range.bucket_minutes,
+                "pointCount": self.replicas.values().map(|r| r.points.len()).sum::<usize>(),
+                "nodesMissing": missing,
+            }),
+        )?;
+        out(",\"replicas\":[")?;
+        for (i, ((host, port, worker), r)) in self.replicas.iter().enumerate() {
+            if i > 0 {
+                out(",")?;
+            }
+            open_object(
+                out,
+                &json!({"hostname": host, "port": port, "workerId": worker}),
+            )?;
+            write_list(out, "timeSeries", r.points.values())?;
+            out("}")?;
+        }
+        out("]}")
+    }
+}
+
+/// One value of a point in the making: how the rows of a bucket, oldest first,
+/// make it.
+#[derive(Clone)]
+enum Leaf {
+    /// `{avg, min, max, last}` of a gauge.
+    Stats {
+        /// `Σ(avg × sample_count)` over the rows that carry the gauge.
+        weighted: Option<f64>,
+        min: Option<(f64, Value)>,
+        max: Option<(f64, Value)>,
+        last: Value,
+    },
+    /// `(array_agg((leaf->>'last')::numeric ORDER BY timestamp DESC))[1]`: the
+    /// latest row's value, null when that row lacks it (array_agg keeps NULLs,
+    /// so an older row never stands in).
+    Last(Value),
+    /// `bool_or((path)::boolean)`: null when no row carries the flag.
+    AnyTrue(Option<bool>),
+    /// `(array_agg(path ORDER BY timestamp DESC) FILTER (WHERE path IS NOT
+    /// NULL))[1]`: the latest row in which the key is present. A JSON null
+    /// still counts as present; only a missing key does not.
+    Present(Option<Value>),
+}
+
+impl Leaf {
+    const STATS: Leaf = Leaf::Stats {
+        weighted: None,
+        min: None,
+        max: None,
+        last: Value::Null,
+    };
+
+    /// `v` is what the row has at this leaf's path, `samples` what the row
+    /// weighs.
+    fn add(&mut self, v: Option<&Value>, samples: i64) {
+        let of = |key: &str| numeric(v.and_then(|v| v.get(key)));
+        let latest = || of("last").map_or(Value::Null, |(_, raw)| raw);
+        match self {
+            Leaf::Stats {
+                weighted,
+                min,
+                max,
+                last,
+            } => {
+                if let Some((avg, _)) = of("avg") {
+                    *weighted.get_or_insert(0.0) += avg * samples as f64;
+                }
+                if let Some(new) = of("min") {
+                    if min.as_ref().is_none_or(|old| new.0 < old.0) {
+                        *min = Some(new);
+                    }
+                }
+                if let Some(new) = of("max") {
+                    if max.as_ref().is_none_or(|old| new.0 > old.0) {
+                        *max = Some(new);
+                    }
+                }
+                *last = latest();
+            }
+            Leaf::Last(last) => *last = latest(),
+            Leaf::AnyTrue(any) => {
+                if let Some(b) = boolean(v) {
+                    *any = Some(any.unwrap_or(false) || b);
+                }
+            }
+            Leaf::Present(present) => {
+                if let Some(v) = v {
+                    *present = Some(v.clone());
+                }
+            }
+        }
+    }
+
+    /// `weight`: `NULLIF(SUM(sample_count), 0)` over every row of the bucket,
+    /// also those without this leaf.
+    fn json(self, weight: i64) -> Value {
+        match self {
+            Leaf::Stats {
+                weighted,
+                min,
+                max,
+                last,
+            } => json!({
+                "avg": match weighted {
+                    Some(sum) if weight != 0 => float(sum / weight as f64),
+                    _ => Value::Null,
+                },
+                "min": min.map_or(Value::Null, |(_, raw)| raw),
+                "max": max.map_or(Value::Null, |(_, raw)| raw),
+                "last": last,
+            }),
+            Leaf::Last(last) => last,
+            Leaf::AnyTrue(any) => any.map_or(Value::Null, Value::Bool),
+            Leaf::Present(present) => present.unwrap_or(Value::Null),
+        }
+    }
+}
+
+/// Every value of a point: its path, which is the same in a row's
+/// `metrics_json` and in the answer, and what it is before the first row.
+fn gauges() -> &'static [(Vec<&'static str>, Leaf)] {
     use crate::rsm::replicator::raft::traffic::Channel;
-    let pair = |base: &[&str]| {
-        let at = |leaf: &str| {
-            let mut path = base.to_vec();
-            path.push(leaf);
-            leaf_stats(s, &path)
-        };
-        json!({
-            "sent_bytes_per_sec": at("sent_bytes_per_sec"),
-            "received_bytes_per_sec": at("received_bytes_per_sec"),
-        })
-    };
-    let mut out = match pair(&["raft_traffic"]) {
-        Value::Object(o) => o,
-        _ => Map::new(),
-    };
-    for ch in Channel::ALL {
-        out.insert(ch.as_str().into(), pair(&["raft_traffic", ch.as_str()]));
-    }
-    Value::Object(out)
-}
-
-/// `{avg, min, max, last}` of one gauge leaf over a bucket's samples.
-fn leaf_stats(samples: &[GaugeSample], path: &[&str]) -> Value {
-    let mut weighted: Option<f64> = None;
-    let mut weight: i64 = 0;
-    let mut min: Option<(f64, Value)> = None;
-    let mut max: Option<(f64, Value)> = None;
-    for s in samples {
-        // NULLIF(SUM(sample_count), 0) runs over every row, leaf or not.
-        weight += s.sample_count;
-        let leaf = at(&s.metrics, path);
-        if let Some((avg, _)) = numeric(leaf.and_then(|l| l.get("avg"))) {
-            *weighted.get_or_insert(0.0) += avg * s.sample_count as f64;
-        }
-        if let Some((v, raw)) = numeric(leaf.and_then(|l| l.get("min"))) {
-            if min.as_ref().is_none_or(|(m, _)| v < *m) {
-                min = Some((v, raw));
+    static GAUGES: OnceLock<Vec<(Vec<&'static str>, Leaf)>> = OnceLock::new();
+    GAUGES.get_or_init(|| {
+        const STATS: &[&str] = &[
+            "cpu.user_us",
+            "cpu.system_us",
+            "memory.rss_bytes",
+            "memory.virtual_bytes",
+            "database.pool_size",
+            "database.pool_idle",
+            "database.pool_active",
+            "threadpool.db.pool_size",
+            "threadpool.db.queue_size",
+            "threadpool.system.pool_size",
+            "threadpool.system.queue_size",
+            "registries.response",
+            "raft.inflight",
+            "raft.applied_lag",
+            "raft.log_bytes",
+            "raft.log_files",
+            "raft.map_used_pct",
+            "disk.read_bytes_per_sec",
+            "disk.written_bytes_per_sec",
+            "disk.used_bytes",
+            "disk.total_bytes",
+            "network.received_bytes_per_sec",
+            "network.sent_bytes_per_sec",
+            // The node's total over the Raft RPC port; each channel is below.
+            "raft_traffic.sent_bytes_per_sec",
+            "raft_traffic.received_bytes_per_sec",
+            // The minute's work (collector.rs `Work`): commits into the log,
+            // the commands the leader planned, the transactions this node
+            // committed.
+            "work.commits_per_sec",
+            "work.commands_per_sec",
+            "work.transactions_per_sec",
+        ];
+        const LAST: &[&str] = &[
+            "shared_state.sidecar_ops.push.count",
+            "shared_state.sidecar_ops.push.latency_us",
+            "shared_state.sidecar_ops.push.items",
+            "shared_state.sidecar_ops.pop.count",
+            "shared_state.sidecar_ops.pop.latency_us",
+            "shared_state.sidecar_ops.pop.items",
+            "shared_state.sidecar_ops.ack.count",
+            "shared_state.sidecar_ops.ack.latency_us",
+            "shared_state.sidecar_ops.ack.items",
+            "shared_state.queue_backoff.queues_with_backoff",
+            "shared_state.queue_backoff.total_backed_off_groups",
+            "shared_state.queue_backoff.avg_interval_ms",
+            "shared_state.queue_config_cache.size",
+            "shared_state.queue_config_cache.hits",
+            "shared_state.queue_config_cache.misses",
+            "shared_state.consumer_presence.queues_tracked",
+            "shared_state.consumer_presence.servers_tracked",
+            "shared_state.consumer_presence.total_registrations",
+            "shared_state.server_health.alive",
+            "shared_state.server_health.dead",
+            "shared_state.transport.sent",
+            "shared_state.transport.received",
+            "shared_state.transport.dropped",
+        ];
+        let path = |p: &'static str| p.split('.').collect::<Vec<_>>();
+        let mut all: Vec<(Vec<&'static str>, Leaf)> = Vec::new();
+        all.extend(STATS.iter().map(|p| (path(p), Leaf::STATS)));
+        for ch in Channel::ALL {
+            for way in ["sent_bytes_per_sec", "received_bytes_per_sec"] {
+                all.push((vec!["raft_traffic", ch.as_str(), way], Leaf::STATS));
             }
         }
-        if let Some((v, raw)) = numeric(leaf.and_then(|l| l.get("max"))) {
-            if max.as_ref().is_none_or(|(m, _)| v > *m) {
-                max = Some((v, raw));
-            }
+        for name in crate::metrics::LISTENER_NAMES {
+            all.push((vec!["connections", name], Leaf::STATS));
         }
-    }
-    let avg = match weighted {
-        Some(sum) if weight != 0 => float(sum / weight as f64),
-        _ => Value::Null,
-    };
-    json!({
-        "avg": avg,
-        "min": min.map_or(Value::Null, |(_, raw)| raw),
-        "max": max.map_or(Value::Null, |(_, raw)| raw),
-        "last": latest_leaf_last(samples, path),
+        all.extend(LAST.iter().map(|p| (path(p), Leaf::Last(Value::Null))));
+        all.push((path("shared_state.enabled"), Leaf::AnyTrue(None)));
+        all.push((
+            path("shared_state.queue_backoff_summary"),
+            Leaf::Present(None),
+        ));
+        all
     })
 }
 
-/// `(array_agg((leaf->>'last')::numeric ORDER BY timestamp DESC))[1]`: the
-/// latest sample's value, null when that sample lacks it (array_agg keeps
-/// NULLs, so an older sample never stands in).
-fn latest_leaf_last(samples: &[GaugeSample], path: &[&str]) -> Value {
-    samples
-        .last()
-        .and_then(|s| numeric(at(&s.metrics, path).and_then(|l| l.get("last"))))
-        .map_or(Value::Null, |(_, raw)| raw)
+/// One point in the making: the sums over the rows of one replica and bucket,
+/// which come oldest first and once each.
+#[derive(Clone)]
+struct PointAcc {
+    /// `Σ sample_count`.
+    weight: i64,
+    /// In the order of [`gauges`].
+    leaves: Vec<Leaf>,
 }
 
-/// `bool_or((path)::boolean)`: null when no sample carries the flag.
-fn bool_or(samples: &[GaugeSample], path: &[&str]) -> Value {
-    let mut out: Option<bool> = None;
-    for s in samples {
-        if let Some(b) = boolean(at(&s.metrics, path)) {
-            out = Some(out.unwrap_or(false) || b);
+impl PointAcc {
+    fn new() -> PointAcc {
+        PointAcc {
+            weight: 0,
+            leaves: gauges().iter().map(|(_, leaf)| leaf.clone()).collect(),
         }
     }
-    out.map_or(Value::Null, Value::Bool)
+
+    /// A `metrics_json` that does not parse reads as JSON null: the row still
+    /// counts (its `sample_count` weighs every `avg`), every leaf of it is
+    /// missing.
+    fn add(&mut self, row: &SystemRow) {
+        let metrics: Value = serde_json::from_str(&row.metrics_json).unwrap_or(Value::Null);
+        let samples = i64::from(row.sample_count);
+        self.weight += samples;
+        for ((path, _), leaf) in gauges().iter().zip(&mut self.leaves) {
+            leaf.add(at(&metrics, path), samples);
+        }
+    }
+
+    /// The element of `timeSeries`.
+    fn json(self, bucket: i64) -> Value {
+        let mut metrics = Map::new();
+        for ((path, _), leaf) in gauges().iter().zip(self.leaves) {
+            put_at(&mut metrics, path, leaf.json(self.weight));
+        }
+        json!({
+            "timestamp": ts_ms(bucket),
+            "sampleCount": self.weight,
+            "metrics": metrics,
+        })
+    }
 }
 
-/// `(array_agg(path ORDER BY timestamp DESC) FILTER (WHERE path IS NOT
-/// NULL))[1]`: the latest sample in which the key is present. A JSON null
-/// still counts as present; only a missing key does not.
-fn latest_present(samples: &[GaugeSample], path: &[&str]) -> Value {
-    samples
-        .iter()
-        .rev()
-        .find_map(|s| at(&s.metrics, path))
-        .cloned()
-        .unwrap_or(Value::Null)
+/// Set `v` at `path`, with the objects on the way.
+fn put_at(object: &mut Map<String, Value>, path: &[&str], v: Value) {
+    match path {
+        [] => {}
+        [key] => {
+            object.insert(key.to_string(), v);
+        }
+        [key, rest @ ..] => {
+            let inner = object
+                .entry(key.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(inner) = inner {
+                put_at(inner, rest, v);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -504,159 +612,272 @@ fn latest_present(samples: &[GaugeSample], path: &[&str]) -> Value {
 /// * `workers`: rows of the last 5 minutes by `(hostname, workerId)`, no
 ///   filter applied.
 /// * `queues`: the [`QueueRow`]s in range grouped by queue NAME (not
-///   tenant-filtered: pass every tenant's rows), `avgLagMs` weighted by
+///   tenant-filtered: it takes every tenant's rows), `avgLagMs` weighted by
 ///   `pop_count`, ordered by `popCount`
 ///   descending (ties by name).
 /// * `summary`: the lifetime totals (see the module notes) over every row.
-pub fn worker_metrics_json(
-    filters: &Map<String, Value>,
-    now_us: i64,
-    workers: &[WorkerRow],
-    queues: &[QueueRow],
-) -> Value {
-    // Validation order: from, to, hostname, workerId, bucket width.
-    let (from_us, to_us) = match parse_range(filters, now_us) {
-        Ok(r) => r,
-        Err(e) => return error_json(e),
-    };
-    let hostname = filter_text(filters, "hostname");
-    let worker_id = match filter_int(filters, "workerId") {
-        Ok(v) => v,
-        Err(e) => return error_json(e),
-    };
-    let range = match Range::new(from_us, to_us) {
-        Ok(r) => r,
-        Err(e) => return error_json(e),
-    };
-    let rows = dedup_workers(workers);
+#[derive(Clone)]
+pub struct WorkerMetricsFold {
+    range: Range,
+    hostname: Option<String>,
+    worker_id: Option<i32>,
+    /// The first moment of `workers`.
+    since: i64,
+    buckets: BTreeMap<i64, WorkerAcc>,
+    /// By `(hostname, workerId)`.
+    workers: BTreeMap<(String, i32), WorkerAcc>,
+    queues: BTreeMap<String, QueueLagAcc>,
+    totals: Totals,
+}
 
-    let mut buckets: BTreeMap<i64, WorkerAcc> = BTreeMap::new();
-    for r in &rows {
-        if range.contains(r.at_us)
-            && hostname.as_deref().is_none_or(|h| h == r.hostname)
-            && worker_id.is_none_or(|w| w == r.worker_id)
-        {
-            buckets.entry(range.bucket(r.at_us)).or_default().add(r);
+impl WorkerMetricsFold {
+    pub fn new(filters: &Map<String, Value>, now_us: i64) -> Result<WorkerMetricsFold, String> {
+        // Validation order: from, to, hostname, workerId, bucket width.
+        let (from_us, to_us) = parse_range(filters, now_us)?;
+        let hostname = filter_text(filters, "hostname");
+        let worker_id = filter_int(filters, "workerId")?;
+        Ok(WorkerMetricsFold {
+            range: Range::new(from_us, to_us)?,
+            hostname,
+            worker_id,
+            since: now_us.saturating_sub(5 * US_PER_MIN),
+            buckets: BTreeMap::new(),
+            workers: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            totals: Totals::default(),
+        })
+    }
+
+    /// The window whose worker and queue rows it takes, with the totals. A
+    /// range that ends before it begins has no points, but `workers` and
+    /// `summary` still read the rows between the two.
+    pub fn span(&self) -> Span {
+        self.range.span_either_way()
+    }
+
+    fn point(&self, bucket: i64, a: &WorkerAcc) -> Value {
+        let range = &self.range;
+        json!({
+            "timestamp": ts_s(bucket),
+            "pushMessages": int(a.push_msg),
+            "popMessages": int(a.pop_msg),
+            "ackMessages": int(a.ack_msg),
+            "pushRequests": int(a.push_req),
+            "popRequests": int(a.pop_req),
+            "ackRequests": int(a.ack_req),
+            "jobsDone": int(a.push_req),
+            "pushPerSecond": range.rate(a.push_msg),
+            "popPerSecond": range.rate(a.pop_msg),
+            "ackPerSecond": range.rate(a.ack_msg),
+            "avgEventLoopLagMs": a.avg_event_loop(),
+            "maxEventLoopLagMs": opt_int(a.el_max),
+            "avgFreeSlots": Value::Null,
+            "minFreeSlots": Value::Null,
+            "dbConnections": Value::Null,
+            "avgJobQueueSize": Value::Null,
+            "maxJobQueueSize": Value::Null,
+            "backoffSize": Value::Null,
+            "avgLagMs": if a.lag_count > 0 {
+                int(div_round(a.lag_weighted, a.lag_count))
+            } else {
+                int(0)
+            },
+            "maxLagMs": opt_int(a.lag_max),
+            "lagCount": int(a.lag_count),
+            "dbErrors": int(a.db_errors),
+            "ackSuccess": int(a.ack_success),
+            "ackFailed": int(a.ack_failed),
+            "dlqCount": int(a.dlq),
+        })
+    }
+}
+
+impl Fold for WorkerMetricsFold {
+    fn add(&mut self, mut slice: Slice) {
+        for r in dedup_workers(slice.nodes.iter().flat_map(|n| &n.worker)) {
+            self.totals.add(r);
+            if self.range.contains(r.at_us)
+                && self.hostname.as_ref().is_none_or(|h| *h == r.hostname)
+                && self.worker_id.is_none_or(|w| w == r.worker_id)
+            {
+                self.buckets
+                    .entry(self.range.bucket(r.at_us))
+                    .or_default()
+                    .add(r);
+            }
+            if r.at_us >= self.since {
+                self.workers
+                    .entry((r.hostname.clone(), r.worker_id))
+                    .or_default()
+                    .add(r);
+            }
+        }
+        let queues = slice
+            .nodes
+            .iter_mut()
+            .flat_map(|n| std::mem::take(&mut n.queue));
+        for q in merge_queue_rows(queues) {
+            if self.range.contains(q.bucket_us) {
+                match self.queues.get_mut(&q.queue) {
+                    Some(acc) => acc.add(&q),
+                    None => self.queues.entry(q.queue.clone()).or_default().add(&q),
+                }
+            }
         }
     }
-    let time_series: Vec<Value> = buckets
-        .iter()
-        .rev()
-        .map(|(bucket, a)| {
-            json!({
-                "timestamp": ts_s(*bucket),
-                "pushMessages": int(a.push_msg),
-                "popMessages": int(a.pop_msg),
-                "ackMessages": int(a.ack_msg),
-                "pushRequests": int(a.push_req),
-                "popRequests": int(a.pop_req),
-                "ackRequests": int(a.ack_req),
-                "jobsDone": int(a.push_req),
-                "pushPerSecond": range.rate(a.push_msg),
-                "popPerSecond": range.rate(a.pop_msg),
-                "ackPerSecond": range.rate(a.ack_msg),
-                "avgEventLoopLagMs": a.avg_event_loop(),
-                "maxEventLoopLagMs": opt_int(a.el_max),
-                "avgFreeSlots": Value::Null,
-                "minFreeSlots": Value::Null,
-                "dbConnections": Value::Null,
-                "avgJobQueueSize": Value::Null,
-                "maxJobQueueSize": Value::Null,
-                "backoffSize": Value::Null,
-                "avgLagMs": if a.lag_count > 0 {
-                    int(div_round(a.lag_weighted, a.lag_count))
-                } else {
-                    int(0)
+
+    fn held(&self) -> u64 {
+        tree_bytes::<i64, WorkerAcc>(self.buckets.len())
+            + worker_bytes(&self.workers)
+            + tree_bytes::<String, QueueLagAcc>(self.queues.len())
+            // Their names, and the list that sorts them.
+            + self
+                .queues
+                .keys()
+                .map(|name| name.capacity() as u64 + 32)
+                .sum::<u64>()
+    }
+
+    fn write(&self, missing: &[u64], out: &mut Out) -> Result<(), Stop> {
+        let workers: Vec<Value> = self
+            .workers
+            .iter()
+            .map(|((host, wid), a)| {
+                json!({
+                    "hostname": host,
+                    "workerId": wid,
+                    "avgEventLoopLagMs": a.avg_event_loop(),
+                    "maxEventLoopLagMs": opt_int(a.el_max),
+                    "freeSlots": Value::Null,
+                    "dbConnections": Value::Null,
+                    "jobQueueSize": Value::Null,
+                    "backoffSize": Value::Null,
+                    "messagesProcessed": int(a.push_msg + a.ack_msg),
+                    "lastSeen": a.last_at_us.map_or(Value::Null, |t| Value::String(ts_s(t))),
+                })
+            })
+            .collect();
+        let t = &self.totals;
+        open_object(
+            out,
+            &json!({
+                "timeRange": self.range.time_range_json(),
+                "bucketMinutes": self.range.bucket_minutes,
+                "pointCount": self.buckets.len(),
+                "workers": workers,
+                "summary": {
+                    "totalPushMessages": int(t.push_messages),
+                    "totalPopMessages": int(t.pop_messages),
+                    "totalAckMessages": int(t.ack_messages),
+                    "totalPushRequests": int(t.push_requests),
+                    "totalPopRequests": int(t.pop_requests),
+                    "totalAckRequests": int(t.ack_requests),
+                    "totalDbErrors": int(t.db_errors),
+                    "totalAckFailed": int(t.ack_failed),
+                    "totalDlq": int(t.dlq),
+                    "pendingMessages": int(t.push_messages - t.pop_messages),
                 },
-                "maxLagMs": opt_int(a.lag_max),
-                "lagCount": int(a.lag_count),
-                "dbErrors": int(a.db_errors),
-                "ackSuccess": int(a.ack_success),
-                "ackFailed": int(a.ack_failed),
-                "dlqCount": int(a.dlq),
-            })
-        })
-        .collect();
-
-    let since = now_us.saturating_sub(5 * US_PER_MIN);
-    let mut per_worker: BTreeMap<(&str, i32), WorkerAcc> = BTreeMap::new();
-    for r in &rows {
-        if r.at_us >= since {
-            per_worker
-                .entry((r.hostname.as_str(), r.worker_id))
-                .or_default()
-                .add(r);
-        }
+                "nodesMissing": missing,
+            }),
+        )?;
+        write_list(
+            out,
+            "timeSeries",
+            self.buckets
+                .iter()
+                .rev()
+                .map(|(bucket, a)| self.point(*bucket, a).to_string()),
+        )?;
+        let mut queues: Vec<(&String, &QueueLagAcc)> = self.queues.iter().collect();
+        // ORDER BY pop_cnt DESC; the BTreeMap order breaks ties by name.
+        queues.sort_by(|a, b| b.1.pops.cmp(&a.1.pops));
+        write_list(
+            out,
+            "queues",
+            queues.into_iter().map(|(name, a)| {
+                json!({
+                    "queueName": name,
+                    "popCount": int(a.pops),
+                    "avgLagMs": if a.pops > 0 {
+                        int(div_round(a.lag_weighted, a.pops))
+                    } else {
+                        int(0)
+                    },
+                    "maxLagMs": opt_int(a.lag_max),
+                })
+                .to_string()
+            }),
+        )?;
+        out("}")
     }
-    let workers_json: Vec<Value> = per_worker
-        .iter()
-        .map(|((host, wid), a)| {
-            json!({
-                "hostname": host,
-                "workerId": wid,
-                "avgEventLoopLagMs": a.avg_event_loop(),
-                "maxEventLoopLagMs": opt_int(a.el_max),
-                "freeSlots": Value::Null,
-                "dbConnections": Value::Null,
-                "jobQueueSize": Value::Null,
-                "backoffSize": Value::Null,
-                "messagesProcessed": int(a.push_msg + a.ack_msg),
-                "lastSeen": a.last_at_us.map_or(Value::Null, |t| Value::String(ts_s(t))),
-            })
-        })
-        .collect();
+}
 
-    let mut per_queue: BTreeMap<&str, QueueLagAcc> = BTreeMap::new();
-    for q in queues {
-        if range.contains(q.bucket_us) {
-            per_queue.entry(q.queue.as_str()).or_default().add(q);
-        }
-    }
-    let mut per_queue: Vec<(&str, QueueLagAcc)> = per_queue.into_iter().collect();
-    // ORDER BY pop_cnt DESC; the BTreeMap order breaks ties by name.
-    per_queue.sort_by(|a, b| b.1.pops.cmp(&a.1.pops));
-    let queues_json: Vec<Value> = per_queue
-        .iter()
-        .map(|(name, a)| {
-            json!({
-                "queueName": name,
-                "popCount": int(a.pops),
-                "avgLagMs": if a.pops > 0 {
-                    int(div_round(a.lag_weighted, a.pops))
-                } else {
-                    int(0)
-                },
-                "maxLagMs": opt_int(a.lag_max),
-            })
-        })
-        .collect();
-
-    let t = Totals::of(&rows);
-    json!({
-        "timeRange": range.time_range_json(),
-        "bucketMinutes": range.bucket_minutes,
-        "pointCount": time_series.len(),
-        "timeSeries": time_series,
-        "workers": workers_json,
-        "queues": queues_json,
-        "summary": {
-            "totalPushMessages": int(t.push_messages),
-            "totalPopMessages": int(t.pop_messages),
-            "totalAckMessages": int(t.ack_messages),
-            "totalPushRequests": int(t.push_requests),
-            "totalPopRequests": int(t.pop_requests),
-            "totalAckRequests": int(t.ack_requests),
-            "totalDbErrors": int(t.db_errors),
-            "totalAckFailed": int(t.ack_failed),
-            "totalDlq": int(t.dlq),
-            "pendingMessages": int(t.push_messages - t.pop_messages),
-        },
-    })
+/// What the sums of a worker list take, and its JSON, which is written whole.
+fn worker_bytes(workers: &BTreeMap<(String, i32), WorkerAcc>) -> u64 {
+    tree_bytes::<(String, i32), WorkerAcc>(workers.len())
+        + workers
+            .keys()
+            .map(|(host, _)| 2 * host.capacity() as u64 + 2_048)
+            .sum::<u64>()
 }
 
 // ---------------------------------------------------------------------------
 // GET /api/v1/status
 // ---------------------------------------------------------------------------
+
+/// The filters of `GET /api/v1/status`, read before anything is asked.
+#[derive(Clone)]
+pub struct StatusFilters {
+    range: Range,
+    queue: Option<String>,
+    namespace: Option<String>,
+    task: Option<String>,
+    now_us: i64,
+}
+
+impl StatusFilters {
+    pub fn of(filters: &Map<String, Value>, now_us: i64) -> Result<StatusFilters, String> {
+        Ok(StatusFilters {
+            range: Range::resolve(filters, now_us)?,
+            queue: filter_text(filters, "queue"),
+            namespace: filter_text(filters, "namespace"),
+            task: filter_text(filters, "task"),
+            now_us,
+        })
+    }
+
+    /// The window whose worker and system rows the status takes, with the
+    /// totals. The last five minutes are always in it: `workers` and
+    /// `statsAge` read them.
+    pub fn span(&self) -> Span {
+        let span = self.range.span_either_way();
+        Span {
+            from_us: span.from_us.min(self.now_us - 5 * US_PER_MIN),
+            to_us: span.to_us.max(self.now_us + 1),
+            ..span
+        }
+    }
+
+    /// Whether `throughput` is of some queues only: then it takes the
+    /// tenant's queue rows and churn rows too.
+    pub fn of_queues(&self) -> bool {
+        self.queue.is_some() || self.namespace.is_some() || self.task.is_some()
+    }
+
+    /// The one queue it is about, when a filter names it.
+    pub fn queue(&self) -> Option<&str> {
+        self.queue.as_deref()
+    }
+
+    fn selects(&self, q: &StatusQueue) -> bool {
+        let is = |filter: &Option<String>, value: Option<&str>| {
+            filter.as_deref().is_none_or(|f| value == Some(f))
+        };
+        is(&self.queue, Some(&q.name))
+            && is(&self.namespace, q.namespace.as_deref())
+            && is(&self.task, q.task.as_deref())
+    }
+}
 
 /// The body of `GET /api/v1/status` (handlers/status.rs:106; the handler adds
 /// nothing).
@@ -670,7 +891,9 @@ pub fn worker_metrics_json(
 ///   selected queues' [`QueueRow`] / [`ChurnRow`]s (`ingested` = pushed,
 ///   `processed` = acked, `avgLagMs` weighted by pops), with the worker
 ///   signals (`avgEventLoopLagMs`, `maxEventLoopLagMs`, `dbErrors`,
-///   `dlqCount`) attached by bucket and null where no worker row landed.
+///   `dlqCount`) attached by bucket and null where no worker row landed. A
+///   bucket that only saw partitions created or deleted is a point too, with
+///   every counter 0.
 ///   Either way `queenCpuUserPct` / `queenCpuSysPct` (`ROUND(AVG(avg / 100), 2)`),
 ///   `queenRssMb` (`ROUND(AVG(avg / 1 MiB), 1)`) and `dbPool*` are the plain
 ///   average over every system row of the bucket (all replicas), null where
@@ -678,294 +901,381 @@ pub fn worker_metrics_json(
 /// * `workers`: worker rows of the last 2 minutes by `(hostname, workerId)`.
 /// * `queues`, `messages.pending` / `processing`, `leases` and
 ///   `deadLetterQueue.currentMessages` / `affectedPartitions` / `topErrors`
-///   come from `state`; `messages.total` / `completed` / `failed` /
+///   come from the [`StatusState`]; `messages.total` / `completed` / `failed` /
 ///   `deadLetter` / `requests` / `batchEfficiency`, `errors` and
 ///   `deadLetterQueue.totalMessages` are the lifetime totals of the worker rows.
 /// * `statsAge`: seconds since the newest worker row, -1 when there is none.
-pub fn status_json(
-    filters: &Map<String, Value>,
-    now_us: i64,
-    workers: &[WorkerRow],
-    systems: &[SystemRow],
-    state: &StatusState,
-) -> Value {
-    let range = match Range::resolve(filters, now_us) {
-        Ok(r) => r,
-        Err(e) => return error_json(e),
-    };
-    let queue = filter_text(filters, "queue");
-    let namespace = filter_text(filters, "namespace");
-    let task = filter_text(filters, "task");
-    let rows = dedup_workers(workers);
+pub struct StatusFold {
+    filters: StatusFilters,
+    /// Its queues sorted by `(name, tenant, id)`: the order of `queues`.
+    state: StatusState,
+    state_bytes: u64,
+    /// The worker signals per bucket, never scoped to a queue (019:789, :854).
+    wm: BTreeMap<i64, WorkerAcc>,
+    /// CPU / RSS / pool gauges per bucket across replicas (019:802, :875).
+    sm: BTreeMap<i64, SystemAcc>,
+    /// The rows of the buckets that are not in `sm` yet. A mean of floats
+    /// depends on the order they are added in, and slices bring a bucket's
+    /// rows by time, not by replica: they are added once the bucket is whole.
+    sm_open: BTreeMap<i64, BTreeMap<SystemKey, SystemAvgs>>,
+    /// The selected queues' counters per bucket (019:761).
+    qlm: BTreeMap<i64, QueueOpsAcc>,
+    workers: BTreeMap<(String, i32), WorkerAcc>,
+    totals: Totals,
+}
 
-    // wm: worker signals per bucket, never scoped to a queue (019:789, :854).
-    let mut wm: BTreeMap<i64, WorkerAcc> = BTreeMap::new();
-    for r in &rows {
-        if range.contains(r.at_us) {
-            wm.entry(range.bucket(r.at_us)).or_default().add(r);
+/// `(hostname, port, workerId, at_us)`.
+type SystemKey = (String, i32, String, i64);
+
+impl StatusFold {
+    pub fn new(filters: StatusFilters, mut state: StatusState) -> StatusFold {
+        state
+            .queues
+            .sort_by(|a, b| (&a.name, &a.tenant, &a.id).cmp(&(&b.name, &b.tenant, &b.id)));
+        StatusFold {
+            filters,
+            state_bytes: state.bytes(),
+            state,
+            wm: BTreeMap::new(),
+            sm: BTreeMap::new(),
+            sm_open: BTreeMap::new(),
+            qlm: BTreeMap::new(),
+            workers: BTreeMap::new(),
+            totals: Totals::default(),
         }
     }
-    // sm: CPU / RSS / pool gauges per bucket across replicas (019:802, :875).
-    let mut sm: BTreeMap<i64, SystemAcc> = BTreeMap::new();
-    for row in dedup_systems(systems) {
-        if range.contains(row.at_us) {
-            let metrics: Value = serde_json::from_str(&row.metrics_json).unwrap_or(Value::Null);
-            sm.entry(range.bucket(row.at_us)).or_default().add(&metrics);
+
+    /// The rows of a queue that is not in the list are dropped: this is the
+    /// `JOIN queen.queues`.
+    fn selected(&self, tenant: &str, name: &str) -> bool {
+        self.state
+            .queues
+            .binary_search_by(|q| (q.name.as_str(), q.tenant.as_str()).cmp(&(name, tenant)))
+            .is_ok_and(|i| self.filters.selects(&self.state.queues[i]))
+    }
+
+    /// Add up the buckets before `end`: all their rows are here.
+    fn close_before(&mut self, end: i64) {
+        while let Some(first) = self.sm_open.first_entry() {
+            if *first.key() >= end {
+                break;
+            }
+            let (bucket, rows) = first.remove_entry();
+            let acc = self.sm.entry(bucket).or_default();
+            rows.values().for_each(|avgs| acc.add(avgs));
         }
     }
 
-    let queue_scoped = queue.is_some() || namespace.is_some() || task.is_some();
-    let queue_selected = |q: &StatusQueue| {
-        queue.as_deref().is_none_or(|v| q.name == v)
-            && namespace
-                .as_deref()
-                .is_none_or(|v| q.namespace.as_deref() == Some(v))
-            && task.as_deref().is_none_or(|v| q.task.as_deref() == Some(v))
-    };
+    fn queue_point(&self, bucket: i64, q: &QueueOpsAcc) -> Value {
+        let range = &self.filters.range;
+        let w = self.wm.get(&bucket);
+        let s = self.sm.get(&bucket);
+        json!({
+            "timestamp": ts_s(bucket),
+            "ingested": int(q.push_msg),
+            "processed": int(q.ack_msg),
+            "popMessages": int(q.pop_msg),
+            "ingestedPerSecond": range.rate(q.push_msg),
+            "processedPerSecond": range.rate(q.ack_msg),
+            "popPerSecond": range.rate(q.pop_msg),
+            "avgLagMs": if q.pop_msg > 0 {
+                float(ratio(q.lag_weighted, q.pop_msg))
+            } else {
+                int(0)
+            },
+            "maxLagMs": opt_int(q.lag_max),
+            "avgEventLoopLagMs": w.map_or(Value::Null, WorkerAcc::avg_event_loop),
+            "maxEventLoopLagMs": opt_int(w.and_then(|w| w.el_max)),
+            "minFreeSlots": Value::Null,
+            "dbErrors": w.map_or(Value::Null, |w| int(w.db_errors)),
+            "ackFailed": int(q.ack_failed),
+            "dlqCount": w.map_or(Value::Null, |w| int(w.dlq)),
+            "queenCpuUserPct": rounded(s.and_then(|s| s.cpu_user.get()), 2),
+            "queenCpuSysPct": rounded(s.and_then(|s| s.cpu_sys.get()), 2),
+            "queenRssMb": rounded(s.and_then(|s| s.rss_mb.get()), 1),
+            "dbPoolActive": rounded(s.and_then(|s| s.pool_active.get()), 1),
+            "dbPoolIdle": rounded(s.and_then(|s| s.pool_idle.get()), 1),
+            "dbPoolSize": rounded(s.and_then(|s| s.pool_size.get()), 1),
+        })
+    }
 
-    let throughput: Vec<Value> = if queue_scoped {
-        // qlm (019:761): the selected queues' ops counters, JOIN queen.queues.
-        let catalog: HashMap<(&str, &str), &StatusQueue> = state
+    fn worker_point(&self, bucket: i64, w: &WorkerAcc) -> Value {
+        let range = &self.filters.range;
+        let s = self.sm.get(&bucket);
+        json!({
+            "timestamp": ts_s(bucket),
+            "ingested": int(w.push_msg),
+            "processed": int(w.ack_msg),
+            "popMessages": int(w.pop_msg),
+            "ingestedPerSecond": range.rate(w.push_msg),
+            "processedPerSecond": range.rate(w.ack_msg),
+            "popPerSecond": range.rate(w.pop_msg),
+            "avgLagMs": if w.lag_count > 0 {
+                float(ratio(w.lag_weighted, w.lag_count))
+            } else {
+                int(0)
+            },
+            "maxLagMs": opt_int(w.lag_max),
+            "avgEventLoopLagMs": w.avg_event_loop(),
+            "maxEventLoopLagMs": opt_int(w.el_max),
+            "minFreeSlots": Value::Null,
+            "dbErrors": int(w.db_errors),
+            "ackFailed": int(w.ack_failed),
+            "dlqCount": int(w.dlq),
+            "queenCpuUserPct": rounded(s.and_then(|s| s.cpu_user.get()), 2),
+            "queenCpuSysPct": rounded(s.and_then(|s| s.cpu_sys.get()), 2),
+            "queenRssMb": rounded(s.and_then(|s| s.rss_mb.get()), 1),
+            "dbPoolActive": rounded(s.and_then(|s| s.pool_active.get()), 1),
+            "dbPoolIdle": rounded(s.and_then(|s| s.pool_idle.get()), 1),
+            "dbPoolSize": rounded(s.and_then(|s| s.pool_size.get()), 1),
+        })
+    }
+
+    fn messages(&self) -> Value {
+        let t = &self.totals;
+        // Live watermarks over every queue, unfiltered (019:979).
+        let sum = |of: fn(&StatusQueue) -> i64| -> i128 {
+            self.state.queues.iter().map(|q| i128::from(of(q))).sum()
+        };
+        let pending = sum(|q| q.pending_messages);
+        let processing = sum(|q| q.processing_messages);
+        json!({
+            "total": int(t.push_messages),
+            "pending": int((pending - processing).max(0)),
+            "processing": int(processing),
+            "completed": int(t.ack_success),
+            "failed": int(t.ack_failed),
+            "deadLetter": int(t.dlq),
+            "requests": {
+                "push": int(t.push_requests),
+                "pop": int(t.pop_requests),
+                "ack": int(t.ack_requests),
+            },
+            "batchEfficiency": {
+                "push": per_request(t.push_messages, t.push_requests),
+                "pop": per_request(t.pop_messages, t.pop_requests),
+                "ack": per_request(t.ack_messages, t.ack_requests),
+            },
+        })
+    }
+
+    /// Leases (019:1026): live leases only; totalAcked is a structural 0.
+    fn leases(&self) -> Value {
+        let now_us = self.filters.now_us;
+        let live = || {
+            self.state
+                .leases
+                .iter()
+                .filter(|l| l.lease_expires_us.is_some_and(|e| e > now_us))
+        };
+        let leased_partitions: BTreeSet<u64> = live().map(|l| l.partition_id).collect();
+        let batch: i128 = live()
+            .map(|l| {
+                let end = i128::from(l.batch_end.unwrap_or(l.committed));
+                (end - i128::from(l.committed)).max(0)
+            })
+            .sum();
+        json!({
+            "active": live().count(),
+            "partitionsWithLeases": leased_partitions.len(),
+            "totalBatchSize": int(batch),
+            "totalAcked": 0,
+        })
+    }
+
+    /// DLQ (019:1044): top five errors by row count.
+    fn dead_letters(&self) -> Value {
+        let mut by_error: BTreeMap<&str, i128> = BTreeMap::new();
+        for e in &self.state.dlq.errors {
+            if e.count > 0 {
+                *by_error
+                    .entry(e.error.as_deref().unwrap_or("unknown"))
+                    .or_default() += i128::from(e.count);
+            }
+        }
+        let mut top: Vec<(&str, i128)> = by_error.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        top.truncate(5);
+        json!({
+            "totalMessages": int(self.totals.dlq),
+            "currentMessages": self.state.dlq.current_messages,
+            "affectedPartitions": self.state.dlq.affected_partitions,
+            "topErrors": top
+                .iter()
+                .map(|(error, count)| json!({"error": error, "count": int(*count)}))
+                .collect::<Vec<Value>>(),
+        })
+    }
+}
+
+impl Fold for StatusFold {
+    fn add(&mut self, mut slice: Slice) {
+        let range = self.filters.range;
+        // Worker health, last 2 minutes (019:925).
+        let since = self.filters.now_us.saturating_sub(2 * US_PER_MIN);
+        for r in dedup_workers(slice.nodes.iter().flat_map(|n| &n.worker)) {
+            self.totals.add(r);
+            if range.contains(r.at_us) {
+                self.wm.entry(range.bucket(r.at_us)).or_default().add(r);
+            }
+            if r.at_us >= since {
+                self.workers
+                    .entry((r.hostname.clone(), r.worker_id))
+                    .or_default()
+                    .add(r);
+            }
+        }
+        for row in dedup_systems(slice.nodes.iter().flat_map(|n| &n.system)) {
+            if range.contains(row.at_us) {
+                let key = (
+                    row.hostname.clone(),
+                    row.port,
+                    row.worker_id.clone(),
+                    row.at_us,
+                );
+                self.sm_open
+                    .entry(range.bucket(row.at_us))
+                    .or_default()
+                    .insert(key, SystemAvgs::of(row));
+            }
+        }
+        self.close_before(range.bucket(slice.to_us));
+
+        if self.filters.of_queues() {
+            // qlm (019:761): the selected queues' ops counters.
+            let rows = slice
+                .nodes
+                .iter_mut()
+                .flat_map(|n| std::mem::take(&mut n.queue));
+            for r in merge_queue_rows(rows) {
+                if range.contains(r.bucket_us) && self.selected(&r.tenant, &r.queue) {
+                    self.qlm
+                        .entry(range.bucket(r.bucket_us))
+                        .or_default()
+                        .add(&r);
+                }
+            }
+            for c in &slice.churn {
+                if range.contains(c.bucket_us) && self.selected(&c.tenant, &c.queue) {
+                    self.qlm
+                        .entry(range.bucket(c.bucket_us))
+                        .or_default()
+                        .add_churn();
+                }
+            }
+        }
+    }
+
+    fn end(&mut self) {
+        self.close_before(i64::MAX);
+    }
+
+    fn held(&self) -> u64 {
+        self.state_bytes
+            + tree_bytes::<i64, WorkerAcc>(self.wm.len())
+            + tree_bytes::<i64, SystemAcc>(self.sm.len())
+            + tree_bytes::<i64, QueueOpsAcc>(self.qlm.len())
+            + worker_bytes(&self.workers)
+            + tree_bytes::<i64, BTreeMap<SystemKey, SystemAvgs>>(self.sm_open.len())
+            + self
+                .sm_open
+                .values()
+                .map(|rows| {
+                    let names = |(host, _, worker, _): &SystemKey| {
+                        (host.capacity() + worker.capacity()) as u64
+                    };
+                    tree_bytes::<SystemKey, SystemAvgs>(rows.len())
+                        + rows.keys().map(names).sum::<u64>()
+                })
+                .sum::<u64>()
+    }
+
+    fn write(&self, missing: &[u64], out: &mut Out) -> Result<(), Stop> {
+        let by_queue = self.filters.of_queues();
+        let workers: Vec<Value> = self
+            .workers
+            .iter()
+            .map(|((host, wid), a)| {
+                json!({
+                    "hostname": host,
+                    "workerId": wid,
+                    "avgEventLoopLagMs": a.avg_event_loop(),
+                    "maxEventLoopLagMs": opt_int(a.el_max),
+                    "freeSlots": Value::Null,
+                    "dbConnections": Value::Null,
+                    "jobQueueSize": Value::Null,
+                    "messagesProcessed": int(a.push_msg + a.ack_msg),
+                })
+            })
+            .collect();
+        let t = &self.totals;
+        let stats_age = match t.last_at_us {
+            Some(last) => int(div_round(
+                i128::from(self.filters.now_us) - i128::from(last),
+                i128::from(US_PER_SEC),
+            )),
+            None => int(-1),
+        };
+        open_object(
+            out,
+            &json!({
+                "engine": "raft",
+                "timeRange": self.filters.range.time_range_json(),
+                "bucketMinutes": self.filters.range.bucket_minutes,
+                "pointCount": if by_queue { self.qlm.len() } else { self.wm.len() },
+                "messages": self.messages(),
+                "leases": self.leases(),
+                "deadLetterQueue": self.dead_letters(),
+                "workers": workers,
+                "errors": {
+                    "dbErrors": int(t.db_errors),
+                    "ackFailed": int(t.ack_failed),
+                    "dlqMessages": int(t.dlq),
+                },
+                "statsAge": stats_age,
+                "nodesMissing": missing,
+            }),
+        )?;
+        if by_queue {
+            let points = self.qlm.iter().rev();
+            write_list(
+                out,
+                "throughput",
+                points.map(|(bucket, q)| self.queue_point(*bucket, q).to_string()),
+            )?;
+        } else {
+            let points = self.wm.iter().rev();
+            write_list(
+                out,
+                "throughput",
+                points.map(|(bucket, w)| self.worker_point(*bucket, w).to_string()),
+            )?;
+        }
+        // Active queues (019:954): filtered, only queues holding retained
+        // frames. jsonb_agg has no ORDER BY there; name order is the
+        // deterministic choice.
+        let listed = self
+            .state
             .queues
             .iter()
-            .map(|q| ((q.tenant.as_str(), q.name.as_str()), q))
-            .collect();
-        let selected = |tenant: &str, name: &str| {
-            catalog
-                .get(&(tenant, name))
-                .is_some_and(|q| queue_selected(q))
-        };
-        let mut qlm: BTreeMap<i64, QueueOpsAcc> = BTreeMap::new();
-        for r in &state.queue_rows {
-            if range.contains(r.bucket_us) && selected(&r.tenant, &r.queue) {
-                qlm.entry(range.bucket(r.bucket_us)).or_default().add(r);
-            }
-        }
-        for c in &state.churn_rows {
-            if range.contains(c.bucket_us) && selected(&c.tenant, &c.queue) {
-                qlm.entry(range.bucket(c.bucket_us))
-                    .or_default()
-                    .add_churn();
-            }
-        }
-        qlm.iter()
-            .rev()
-            .map(|(bucket, q)| {
-                let w = wm.get(bucket);
-                let s = sm.get(bucket);
+            .filter(|q| q.total_messages > 0 && self.filters.selects(q));
+        write_list(
+            out,
+            "queues",
+            listed.map(|q| {
                 json!({
-                    "timestamp": ts_s(*bucket),
-                    "ingested": int(q.push_msg),
-                    "processed": int(q.ack_msg),
-                    "popMessages": int(q.pop_msg),
-                    "ingestedPerSecond": range.rate(q.push_msg),
-                    "processedPerSecond": range.rate(q.ack_msg),
-                    "popPerSecond": range.rate(q.pop_msg),
-                    "avgLagMs": if q.pop_msg > 0 {
-                        float(ratio(q.lag_weighted, q.pop_msg))
-                    } else {
-                        int(0)
-                    },
-                    "maxLagMs": opt_int(q.lag_max),
-                    "avgEventLoopLagMs": w.map_or(Value::Null, WorkerAcc::avg_event_loop),
-                    "maxEventLoopLagMs": opt_int(w.and_then(|w| w.el_max)),
-                    "minFreeSlots": Value::Null,
-                    "dbErrors": w.map_or(Value::Null, |w| int(w.db_errors)),
-                    "ackFailed": int(q.ack_failed),
-                    "dlqCount": w.map_or(Value::Null, |w| int(w.dlq)),
-                    "queenCpuUserPct": rounded(s.and_then(|s| s.cpu_user.get()), 2),
-                    "queenCpuSysPct": rounded(s.and_then(|s| s.cpu_sys.get()), 2),
-                    "queenRssMb": rounded(s.and_then(|s| s.rss_mb.get()), 1),
-                    "dbPoolActive": rounded(s.and_then(|s| s.pool_active.get()), 1),
-                    "dbPoolIdle": rounded(s.and_then(|s| s.pool_idle.get()), 1),
-                    "dbPoolSize": rounded(s.and_then(|s| s.pool_size.get()), 1),
+                    "id": q.id,
+                    "name": q.name,
+                    "namespace": q.namespace,
+                    "task": q.task,
+                    "partitions": q.partitions,
+                    "totalConsumed": q.completed_messages,
                 })
-            })
-            .collect()
-    } else {
-        wm.iter()
-            .rev()
-            .map(|(bucket, w)| {
-                let s = sm.get(bucket);
-                json!({
-                    "timestamp": ts_s(*bucket),
-                    "ingested": int(w.push_msg),
-                    "processed": int(w.ack_msg),
-                    "popMessages": int(w.pop_msg),
-                    "ingestedPerSecond": range.rate(w.push_msg),
-                    "processedPerSecond": range.rate(w.ack_msg),
-                    "popPerSecond": range.rate(w.pop_msg),
-                    "avgLagMs": if w.lag_count > 0 {
-                        float(ratio(w.lag_weighted, w.lag_count))
-                    } else {
-                        int(0)
-                    },
-                    "maxLagMs": opt_int(w.lag_max),
-                    "avgEventLoopLagMs": w.avg_event_loop(),
-                    "maxEventLoopLagMs": opt_int(w.el_max),
-                    "minFreeSlots": Value::Null,
-                    "dbErrors": int(w.db_errors),
-                    "ackFailed": int(w.ack_failed),
-                    "dlqCount": int(w.dlq),
-                    "queenCpuUserPct": rounded(s.and_then(|s| s.cpu_user.get()), 2),
-                    "queenCpuSysPct": rounded(s.and_then(|s| s.cpu_sys.get()), 2),
-                    "queenRssMb": rounded(s.and_then(|s| s.rss_mb.get()), 1),
-                    "dbPoolActive": rounded(s.and_then(|s| s.pool_active.get()), 1),
-                    "dbPoolIdle": rounded(s.and_then(|s| s.pool_idle.get()), 1),
-                    "dbPoolSize": rounded(s.and_then(|s| s.pool_size.get()), 1),
-                })
-            })
-            .collect()
-    };
-
-    // Worker health, last 2 minutes (019:925).
-    let since = now_us.saturating_sub(2 * US_PER_MIN);
-    let mut per_worker: BTreeMap<(&str, i32), WorkerAcc> = BTreeMap::new();
-    for r in &rows {
-        if r.at_us >= since {
-            per_worker
-                .entry((r.hostname.as_str(), r.worker_id))
-                .or_default()
-                .add(r);
-        }
+                .to_string()
+            }),
+        )?;
+        out("}")
     }
-    let workers_json: Vec<Value> = per_worker
-        .iter()
-        .map(|((host, wid), a)| {
-            json!({
-                "hostname": host,
-                "workerId": wid,
-                "avgEventLoopLagMs": a.avg_event_loop(),
-                "maxEventLoopLagMs": opt_int(a.el_max),
-                "freeSlots": Value::Null,
-                "dbConnections": Value::Null,
-                "jobQueueSize": Value::Null,
-                "messagesProcessed": int(a.push_msg + a.ack_msg),
-            })
-        })
-        .collect();
-
-    // Active queues (019:954): filtered, only queues holding retained frames.
-    // jsonb_agg has no ORDER BY there; name order is the deterministic choice.
-    let mut listed: Vec<&StatusQueue> = state
-        .queues
-        .iter()
-        .filter(|q| q.total_messages > 0 && queue_selected(q))
-        .collect();
-    listed.sort_by(|a, b| (&a.name, &a.tenant, &a.id).cmp(&(&b.name, &b.tenant, &b.id)));
-    let queues_json: Vec<Value> = listed
-        .iter()
-        .map(|q| {
-            json!({
-                "id": q.id,
-                "name": q.name,
-                "namespace": q.namespace,
-                "task": q.task,
-                "partitions": q.partitions,
-                "totalConsumed": q.completed_messages,
-            })
-        })
-        .collect();
-
-    let t = Totals::of(&rows);
-    // Live watermarks over every queue, unfiltered (019:979).
-    let pending: i128 = state
-        .queues
-        .iter()
-        .map(|q| i128::from(q.pending_messages))
-        .sum();
-    let processing: i128 = state
-        .queues
-        .iter()
-        .map(|q| i128::from(q.processing_messages))
-        .sum();
-    let messages = json!({
-        "total": int(t.push_messages),
-        "pending": int((pending - processing).max(0)),
-        "processing": int(processing),
-        "completed": int(t.ack_success),
-        "failed": int(t.ack_failed),
-        "deadLetter": int(t.dlq),
-        "requests": {
-            "push": int(t.push_requests),
-            "pop": int(t.pop_requests),
-            "ack": int(t.ack_requests),
-        },
-        "batchEfficiency": {
-            "push": per_request(t.push_messages, t.push_requests),
-            "pop": per_request(t.pop_messages, t.pop_requests),
-            "ack": per_request(t.ack_messages, t.ack_requests),
-        },
-    });
-
-    // Leases (019:1026): live leases only; totalAcked is a structural 0.
-    let live: Vec<&StatusLease> = state
-        .leases
-        .iter()
-        .filter(|l| l.lease_expires_us.is_some_and(|e| e > now_us))
-        .collect();
-    let leased_partitions: BTreeSet<u64> = live.iter().map(|l| l.partition_id).collect();
-    let batch: i128 = live
-        .iter()
-        .map(|l| {
-            let end = i128::from(l.batch_end.unwrap_or(l.committed));
-            (end - i128::from(l.committed)).max(0)
-        })
-        .sum();
-    let leases = json!({
-        "active": live.len(),
-        "partitionsWithLeases": leased_partitions.len(),
-        "totalBatchSize": int(batch),
-        "totalAcked": 0,
-    });
-
-    // DLQ (019:1044): top five errors by row count.
-    let mut by_error: BTreeMap<&str, i128> = BTreeMap::new();
-    for e in &state.dlq.errors {
-        if e.count > 0 {
-            *by_error
-                .entry(e.error.as_deref().unwrap_or("unknown"))
-                .or_default() += i128::from(e.count);
-        }
-    }
-    let mut top: Vec<(&str, i128)> = by_error.into_iter().collect();
-    top.sort_by(|a, b| b.1.cmp(&a.1));
-    top.truncate(5);
-    let dead_letter_queue = json!({
-        "totalMessages": int(t.dlq),
-        "currentMessages": state.dlq.current_messages,
-        "affectedPartitions": state.dlq.affected_partitions,
-        "topErrors": top
-            .iter()
-            .map(|(error, count)| json!({"error": error, "count": int(*count)}))
-            .collect::<Vec<Value>>(),
-    });
-
-    let stats_age = match t.last_at_us {
-        Some(last) => int(div_round(
-            i128::from(now_us) - i128::from(last),
-            i128::from(US_PER_SEC),
-        )),
-        None => int(-1),
-    };
-
-    json!({
-        "timeRange": range.time_range_json(),
-        "bucketMinutes": range.bucket_minutes,
-        "pointCount": throughput.len(),
-        "throughput": throughput,
-        "queues": queues_json,
-        "messages": messages,
-        "leases": leases,
-        "deadLetterQueue": dead_letter_queue,
-        "workers": workers_json,
-        "errors": {
-            "dbErrors": int(t.db_errors),
-            "ackFailed": int(t.ack_failed),
-            "dlqMessages": int(t.dlq),
-        },
-        "statsAge": stats_age,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -973,7 +1283,7 @@ pub fn status_json(
 // ---------------------------------------------------------------------------
 
 /// The per-group sums the two worker-row views take.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WorkerAcc {
     rows: i128,
     push_msg: i128,
@@ -1059,7 +1369,7 @@ impl QueueOpsAcc {
 }
 
 /// get_worker_metrics_timeseries_v1's per-queue lag sums (019:1240).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct QueueLagAcc {
     pops: i128,
     /// `Σ(avg_lag_ms × pop_count)`.
@@ -1075,6 +1385,26 @@ impl QueueLagAcc {
     }
 }
 
+/// What get_status_v3 averages of one system row (019:802, :875), in the
+/// order of [`SystemAcc`]'s means. A value that the row does not have is
+/// `None`.
+struct SystemAvgs([Option<f64>; 6]);
+
+impl SystemAvgs {
+    fn of(row: &SystemRow) -> SystemAvgs {
+        let m: Value = serde_json::from_str(&row.metrics_json).unwrap_or(Value::Null);
+        let avg = |path: &[&str]| numeric(at(&m, path).and_then(|l| l.get("avg"))).map(|(v, _)| v);
+        SystemAvgs([
+            avg(&["cpu", "user_us"]).map(|v| v / 100.0),
+            avg(&["cpu", "system_us"]).map(|v| v / 100.0),
+            avg(&["memory", "rss_bytes"]).map(|v| v / 1_048_576.0),
+            avg(&["database", "pool_active"]),
+            avg(&["database", "pool_idle"]),
+            avg(&["database", "pool_size"]),
+        ])
+    }
+}
+
 /// get_status_v3's per-bucket `system_metrics` averages (019:802, :875).
 #[derive(Default)]
 struct SystemAcc {
@@ -1087,17 +1417,18 @@ struct SystemAcc {
 }
 
 impl SystemAcc {
-    fn add(&mut self, m: &Value) {
-        let avg = |path: &[&str]| numeric(at(m, path).and_then(|l| l.get("avg"))).map(|(v, _)| v);
-        self.cpu_user
-            .add(avg(&["cpu", "user_us"]).map(|v| v / 100.0));
-        self.cpu_sys
-            .add(avg(&["cpu", "system_us"]).map(|v| v / 100.0));
-        self.rss_mb
-            .add(avg(&["memory", "rss_bytes"]).map(|v| v / 1_048_576.0));
-        self.pool_active.add(avg(&["database", "pool_active"]));
-        self.pool_idle.add(avg(&["database", "pool_idle"]));
-        self.pool_size.add(avg(&["database", "pool_size"]));
+    fn add(&mut self, avgs: &SystemAvgs) {
+        let means = [
+            &mut self.cpu_user,
+            &mut self.cpu_sys,
+            &mut self.rss_mb,
+            &mut self.pool_active,
+            &mut self.pool_idle,
+            &mut self.pool_size,
+        ];
+        for (mean, v) in means.into_iter().zip(avgs.0) {
+            mean.add(v);
+        }
     }
 }
 
@@ -1123,7 +1454,7 @@ impl Mean {
 
 /// The lifetime summary derived from the rows: every numeric field summed,
 /// plus the newest row's timestamp as its `last_updated_at`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Totals {
     push_requests: i128,
     pop_requests: i128,
@@ -1139,22 +1470,18 @@ struct Totals {
 }
 
 impl Totals {
-    fn of(rows: &[&WorkerRow]) -> Totals {
-        let mut t = Totals::default();
-        for r in rows {
-            t.push_requests += i128::from(r.push_requests);
-            t.pop_requests += i128::from(r.pop_requests);
-            t.ack_requests += i128::from(r.ack_requests);
-            t.push_messages += i128::from(r.push_messages);
-            t.pop_messages += i128::from(r.pop_messages);
-            t.ack_messages += i128::from(r.ack_messages);
-            t.ack_success += i128::from(r.ack_success);
-            t.ack_failed += i128::from(r.ack_failed);
-            t.db_errors += i128::from(r.db_errors);
-            t.dlq += i128::from(r.dlq);
-            t.last_at_us = Some(t.last_at_us.map_or(r.at_us, |l| l.max(r.at_us)));
-        }
-        t
+    fn add(&mut self, r: &WorkerRow) {
+        self.push_requests += i128::from(r.push_requests);
+        self.pop_requests += i128::from(r.pop_requests);
+        self.ack_requests += i128::from(r.ack_requests);
+        self.push_messages += i128::from(r.push_messages);
+        self.pop_messages += i128::from(r.pop_messages);
+        self.ack_messages += i128::from(r.ack_messages);
+        self.ack_success += i128::from(r.ack_success);
+        self.ack_failed += i128::from(r.ack_failed);
+        self.db_errors += i128::from(r.db_errors);
+        self.dlq += i128::from(r.dlq);
+        self.last_at_us = Some(self.last_at_us.map_or(r.at_us, |l| l.max(r.at_us)));
     }
 }
 
@@ -1164,7 +1491,7 @@ impl Totals {
 
 /// `worker_metrics` is UNIQUE(hostname, worker_id, pid, bucket_time) and its
 /// insert is ON CONFLICT DO NOTHING: the first row of a key is the one kept.
-fn dedup_workers(rows: &[WorkerRow]) -> Vec<&WorkerRow> {
+fn dedup_workers<'a>(rows: impl IntoIterator<Item = &'a WorkerRow>) -> Vec<&'a WorkerRow> {
     let mut seen: BTreeMap<(&str, i32, i32, i64), &WorkerRow> = BTreeMap::new();
     for r in rows {
         seen.entry((r.hostname.as_str(), r.worker_id, r.pid, r.at_us))
@@ -1176,7 +1503,7 @@ fn dedup_workers(rows: &[WorkerRow]) -> Vec<&WorkerRow> {
 /// `system_metrics` is UNIQUE(timestamp, hostname, port, worker_id) and its
 /// insert upserts: the last row of a key is the one kept. Sorted by
 /// `(hostname, port, worker_id, at_us)`.
-fn dedup_systems(rows: &[SystemRow]) -> Vec<&SystemRow> {
+fn dedup_systems<'a>(rows: impl IntoIterator<Item = &'a SystemRow>) -> Vec<&'a SystemRow> {
     let mut seen: BTreeMap<(&str, i32, &str, i64), &SystemRow> = BTreeMap::new();
     for r in rows {
         seen.insert(
@@ -1192,6 +1519,7 @@ fn dedup_systems(rows: &[SystemRow]) -> Vec<&SystemRow> {
 // ---------------------------------------------------------------------------
 
 /// The resolved `from` / `to` and the bucket width derived from them.
+#[derive(Clone, Copy)]
 struct Range {
     from_us: i64,
     to_us: i64,
@@ -1215,6 +1543,25 @@ impl Range {
     /// `t >= v_from_ts AND t <= v_to_ts`.
     fn contains(&self, t: i64) -> bool {
         t >= self.from_us && t <= self.to_us
+    }
+
+    /// The window [`Range::contains`] is about; empty when `to` is before
+    /// `from`.
+    fn span(&self) -> Span {
+        Span {
+            from_us: self.from_us,
+            to_us: self.to_us.saturating_add(1),
+            bucket_minutes: self.bucket_minutes,
+        }
+    }
+
+    /// The window between the two bounds, whichever comes first.
+    fn span_either_way(&self) -> Span {
+        Span {
+            from_us: self.from_us.min(self.to_us),
+            to_us: self.from_us.max(self.to_us).saturating_add(1),
+            bucket_minutes: self.bucket_minutes,
+        }
     }
 
     fn bucket(&self, t: i64) -> i64 {
@@ -1272,7 +1619,7 @@ fn bucket_minutes_for(from_us: i64, to_us: i64) -> Result<i64, String> {
 /// `date_trunc('minute', t) - (EXTRACT(minute FROM t)::integer % width) *
 /// INTERVAL '1 minute'` in UTC. The minute of the hour never reaches 360, so a
 /// 360-minute width truncates to the hour.
-fn bucket_start(t_us: i64, bucket_minutes: i64) -> i64 {
+pub(super) fn bucket_start(t_us: i64, bucket_minutes: i64) -> i64 {
     let minute = trunc_us(t_us, US_PER_MIN);
     let minute_of_hour = minute.div_euclid(US_PER_MIN).rem_euclid(60);
     minute - (minute_of_hour % bucket_minutes.max(1)) * US_PER_MIN
@@ -1306,11 +1653,6 @@ fn filter_int(filters: &Map<String, Value>, key: &str) -> Result<Option<i32>, St
 // ---------------------------------------------------------------------------
 // JSON and numeric helpers
 // ---------------------------------------------------------------------------
-
-/// The `{"error": ...}` body used whenever a filter fails to parse.
-fn error_json(message: String) -> Value {
-    json!({ "error": message })
-}
 
 /// `to_char(t AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`:
 /// milliseconds, truncated.
@@ -1435,8 +1777,87 @@ fn float(v: f64) -> Value {
     Number::from_f64(v).map_or(Value::Null, Value::Number)
 }
 
+/// The three answers over rows handed in as they are, without the node ids
+/// that only a gathered answer has. A filter that does not parse is the
+/// `{"error": ...}` body.
+#[cfg(test)]
+pub(crate) mod whole {
+    use super::super::gather::{in_one_slice, Rows};
+    use super::*;
+
+    pub(crate) fn system_metrics_json(
+        filters: &Map<String, Value>,
+        now_us: i64,
+        rows: &[SystemRow],
+    ) -> Value {
+        let rows = Rows {
+            system: rows.to_vec(),
+            ..Default::default()
+        };
+        match SystemMetricsFold::new(filters, now_us) {
+            Ok(fold) => in_one_slice(fold, rows, Vec::new()),
+            Err(e) => json!({ "error": e }),
+        }
+    }
+
+    pub(crate) fn worker_metrics_json(
+        filters: &Map<String, Value>,
+        now_us: i64,
+        workers: &[WorkerRow],
+        queues: &[QueueRow],
+    ) -> Value {
+        let rows = Rows {
+            worker: workers.to_vec(),
+            queue: queues.to_vec(),
+            ..Default::default()
+        };
+        match WorkerMetricsFold::new(filters, now_us) {
+            Ok(fold) => in_one_slice(fold, rows, Vec::new()),
+            Err(e) => json!({ "error": e }),
+        }
+    }
+
+    pub(crate) fn status_json(
+        filters: &Map<String, Value>,
+        now_us: i64,
+        workers: &[WorkerRow],
+        systems: &[SystemRow],
+        state: &StatusState,
+    ) -> Value {
+        status_of_queues_json(filters, now_us, workers, systems, state, &[], &[])
+    }
+
+    pub(crate) fn status_of_queues_json(
+        filters: &Map<String, Value>,
+        now_us: i64,
+        workers: &[WorkerRow],
+        systems: &[SystemRow],
+        state: &StatusState,
+        queue_rows: &[QueueRow],
+        churn_rows: &[ChurnRow],
+    ) -> Value {
+        let rows = Rows {
+            worker: workers.to_vec(),
+            system: systems.to_vec(),
+            queue: queue_rows.to_vec(),
+            ..Default::default()
+        };
+        match StatusFilters::of(filters, now_us) {
+            Ok(f) => {
+                let fold = StatusFold::new(f, state.clone());
+                let mut v = in_one_slice(fold, rows, churn_rows.to_vec());
+                assert_eq!(v["engine"], "raft");
+                v.as_object_mut().expect("an object").remove("engine");
+                v
+            }
+            Err(e) => json!({ "error": e }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::whole::*;
     use super::*;
 
     const HOUR: i64 = 60 * US_PER_MIN;
@@ -2383,7 +2804,7 @@ mod tests {
     #[test]
     fn status_queue_scope_uses_queue_rows_catalog_and_churn() {
         let now = t("2026-09-24T10:30:00Z");
-        let mut state = StatusState {
+        let state = StatusState {
             queues: vec![
                 StatusQueue {
                     total_messages: 10,
@@ -2398,6 +2819,7 @@ mod tests {
                     pending_messages: 5,
                     ..squeue("mails", None)
                 },
+                squeue("returns", Some("shop")),
                 StatusQueue {
                     tenant: "t2".to_string(),
                     ..squeue("orders", Some("other"))
@@ -2405,7 +2827,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        state.queue_rows = vec![
+        let queue_rows = vec![
             QueueRow {
                 push_messages: 120,
                 pop_messages: 30,
@@ -2415,11 +2837,13 @@ mod tests {
                 max_lag_ms: 250,
                 ..qrow("orders", t("2026-09-24T10:05:00Z"))
             },
+            // Another queue of the namespace: two rows of one queue and minute
+            // are what two nodes said of it, and are merged first.
             QueueRow {
                 pop_messages: 10,
                 avg_lag_ms: 201,
                 max_lag_ms: 999,
-                ..qrow("orders", t("2026-09-24T10:05:00Z"))
+                ..qrow("returns", t("2026-09-24T10:05:00Z"))
             },
             QueueRow {
                 push_messages: 1_000,
@@ -2436,7 +2860,7 @@ mod tests {
                 ..qrow("ghost", t("2026-09-24T10:05:00Z"))
             },
         ];
-        state.churn_rows = vec![ChurnRow {
+        let churn_rows = vec![ChurnRow {
             bucket_us: t("2026-09-24T10:07:00Z"),
             tenant: "t1".to_string(),
             queue: "orders".to_string(),
@@ -2451,12 +2875,14 @@ mod tests {
             raft_metrics(500.0, 1.0, 0.0),
         )];
 
-        let v = status_json(
+        let v = status_of_queues_json(
             &filters(&[("namespace", "shop")]),
             now,
             &workers,
             &systems,
             &state,
+            &queue_rows,
+            &churn_rows,
         );
         assert_eq!(v["pointCount"], 2);
         let churn_only = &v["throughput"][0];
@@ -2491,12 +2917,16 @@ mod tests {
         assert_eq!(v["messages"]["processing"], 1);
 
         // By name: both tenants' "orders"; the queue list skips the empty one.
-        let v = status_json(&filters(&[("queue", "orders")]), now, &workers, &[], &state);
+        let of = |f: &[(&str, &str)]| {
+            let f = filters(f);
+            status_of_queues_json(&f, now, &workers, &[], &state, &queue_rows, &churn_rows)
+        };
+        let v = of(&[("queue", "orders")]);
         assert_eq!(v["pointCount"], 3);
         assert_eq!(v["throughput"][1]["ingested"], 7);
         assert_eq!(v["queues"].as_array().map(Vec::len), Some(1));
         // A NULL namespace matches no namespace filter.
-        let v = status_json(&filters(&[("task", "x")]), now, &workers, &[], &state);
+        let v = of(&[("task", "x")]);
         assert_eq!(v["throughput"], json!([]));
         assert_eq!(v["pointCount"], 0);
     }
@@ -2724,5 +3154,331 @@ mod tests {
             v,
             json!({"error": "invalid input syntax for type timestamp with time zone: \"2026-13-01\""})
         );
+    }
+
+    /// What a fold writes.
+    fn text_of(fold: &impl Fold) -> String {
+        let mut text = String::new();
+        fold.write(&[], &mut |piece| {
+            text.push_str(piece);
+            Ok(())
+        })
+        .expect("written");
+        text
+    }
+
+    /// The week of a node with one flush a minute: what is kept of it are the
+    /// points, not the rows.
+    #[test]
+    fn a_week_of_node_rows_is_read_in_little_memory() {
+        let now = t("2026-12-28T12:00:00Z");
+        let rows: Vec<SystemRow> = (0..10_080i64)
+            .rev()
+            .map(|m| {
+                let metrics = raft_metrics(12.5 + m as f64, 4e8, 3.0);
+                sys("queen-0", now - m * US_PER_MIN, 60, metrics)
+            })
+            .collect();
+        let f = filters(&[
+            ("from", "2026-12-21T12:00:00Z"),
+            ("to", "2026-12-28T12:00:00Z"),
+        ]);
+        let (text, peak) = crate::test_alloc::peak_during(|| {
+            let mut fold = SystemMetricsFold::new(&f, now).expect("filters");
+            // An hour of rows at a time is here, as in a read.
+            for hour in rows.chunks(60) {
+                fold.add(Slice {
+                    from_us: hour[0].at_us,
+                    to_us: hour[hour.len() - 1].at_us + 1,
+                    nodes: vec![super::super::gather::Rows {
+                        system: hour.to_vec(),
+                        ..Default::default()
+                    }],
+                    churn: Vec::new(),
+                });
+            }
+            fold.end();
+            text_of(&fold)
+        });
+        let v: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(v["bucketMinutes"], 60);
+        assert_eq!(v["pointCount"], 169);
+        // The whole rows in one go say the same.
+        let mut whole = system_metrics_json(&f, now, &rows);
+        whole["nodesMissing"] = json!([]);
+        assert_eq!(v, whole);
+        if let Some(peak) = peak {
+            assert!(peak < 16 << 20, "{peak} bytes at the peak");
+        }
+    }
+
+    /// The values of a point from all the rows of its bucket at once, path by
+    /// path: how the SQL they come from says them.
+    mod all_rows_at_once {
+        use super::*;
+
+        pub(super) struct GaugeSample {
+            sample_count: i64,
+            metrics: Value,
+        }
+
+        impl GaugeSample {
+            pub(super) fn of(row: &SystemRow) -> GaugeSample {
+                GaugeSample {
+                    sample_count: i64::from(row.sample_count),
+                    metrics: serde_json::from_str(&row.metrics_json).unwrap_or(Value::Null),
+                }
+            }
+        }
+
+        /// The `metrics` object of one point.
+        pub(super) fn gauge_metrics(s: &[GaugeSample]) -> Value {
+            let g = |path: &[&str]| leaf_stats(s, path);
+            let last = |path: &[&str]| latest_leaf_last(s, path);
+            let ops = |op: &str| {
+                json!({
+                    "count": last(&["shared_state", "sidecar_ops", op, "count"]),
+                    "latency_us": last(&["shared_state", "sidecar_ops", op, "latency_us"]),
+                    "items": last(&["shared_state", "sidecar_ops", op, "items"]),
+                })
+            };
+            json!({
+                "cpu": {
+                    "user_us": g(&["cpu", "user_us"]),
+                    "system_us": g(&["cpu", "system_us"]),
+                },
+                "memory": {
+                    "rss_bytes": g(&["memory", "rss_bytes"]),
+                    "virtual_bytes": g(&["memory", "virtual_bytes"]),
+                },
+                "database": {
+                    "pool_size": g(&["database", "pool_size"]),
+                    "pool_idle": g(&["database", "pool_idle"]),
+                    "pool_active": g(&["database", "pool_active"]),
+                },
+                "threadpool": {
+                    "db": {
+                        "pool_size": g(&["threadpool", "db", "pool_size"]),
+                        "queue_size": g(&["threadpool", "db", "queue_size"]),
+                    },
+                    "system": {
+                        "pool_size": g(&["threadpool", "system", "pool_size"]),
+                        "queue_size": g(&["threadpool", "system", "queue_size"]),
+                    },
+                },
+                "registries": {
+                    "response": g(&["registries", "response"]),
+                },
+                "shared_state": {
+                    "enabled": bool_or(s, &["shared_state", "enabled"]),
+                    "sidecar_ops": {
+                        "push": ops("push"),
+                        "pop": ops("pop"),
+                        "ack": ops("ack"),
+                    },
+                    "queue_backoff": {
+                        "queues_with_backoff": last(&["shared_state", "queue_backoff", "queues_with_backoff"]),
+                        "total_backed_off_groups": last(&["shared_state", "queue_backoff", "total_backed_off_groups"]),
+                        "avg_interval_ms": last(&["shared_state", "queue_backoff", "avg_interval_ms"]),
+                    },
+                    "queue_backoff_summary": latest_present(s, &["shared_state", "queue_backoff_summary"]),
+                    "queue_config_cache": {
+                        "size": last(&["shared_state", "queue_config_cache", "size"]),
+                        "hits": last(&["shared_state", "queue_config_cache", "hits"]),
+                        "misses": last(&["shared_state", "queue_config_cache", "misses"]),
+                    },
+                    "consumer_presence": {
+                        "queues_tracked": last(&["shared_state", "consumer_presence", "queues_tracked"]),
+                        "servers_tracked": last(&["shared_state", "consumer_presence", "servers_tracked"]),
+                        "total_registrations": last(&["shared_state", "consumer_presence", "total_registrations"]),
+                    },
+                    "server_health": {
+                        "alive": last(&["shared_state", "server_health", "alive"]),
+                        "dead": last(&["shared_state", "server_health", "dead"]),
+                    },
+                    "transport": {
+                        "sent": last(&["shared_state", "transport", "sent"]),
+                        "received": last(&["shared_state", "transport", "received"]),
+                        "dropped": last(&["shared_state", "transport", "dropped"]),
+                    },
+                },
+                "raft": {
+                    "inflight": g(&["raft", "inflight"]),
+                    "applied_lag": g(&["raft", "applied_lag"]),
+                    "log_bytes": g(&["raft", "log_bytes"]),
+                    "log_files": g(&["raft", "log_files"]),
+                    "map_used_pct": g(&["raft", "map_used_pct"]),
+                },
+                "disk": {
+                    "read_bytes_per_sec": g(&["disk", "read_bytes_per_sec"]),
+                    "written_bytes_per_sec": g(&["disk", "written_bytes_per_sec"]),
+                    "used_bytes": g(&["disk", "used_bytes"]),
+                    "total_bytes": g(&["disk", "total_bytes"]),
+                },
+                "network": {
+                    "received_bytes_per_sec": g(&["network", "received_bytes_per_sec"]),
+                    "sent_bytes_per_sec": g(&["network", "sent_bytes_per_sec"]),
+                },
+                "raft_traffic": raft_traffic_stats(s),
+                "work": {
+                    "commits_per_sec": g(&["work", "commits_per_sec"]),
+                    "commands_per_sec": g(&["work", "commands_per_sec"]),
+                    "transactions_per_sec": g(&["work", "transactions_per_sec"]),
+                },
+                "connections": crate::metrics::LISTENER_NAMES
+                    .iter()
+                    .map(|name| (name.to_string(), g(&["connections", name])))
+                    .collect::<Map<String, Value>>(),
+            })
+        }
+
+        /// The node's total over the Raft RPC port and each channel.
+        fn raft_traffic_stats(s: &[GaugeSample]) -> Value {
+            use crate::rsm::replicator::raft::traffic::Channel;
+            let pair = |base: &[&str]| {
+                let at = |leaf: &str| {
+                    let mut path = base.to_vec();
+                    path.push(leaf);
+                    leaf_stats(s, &path)
+                };
+                json!({
+                    "sent_bytes_per_sec": at("sent_bytes_per_sec"),
+                    "received_bytes_per_sec": at("received_bytes_per_sec"),
+                })
+            };
+            let mut out = match pair(&["raft_traffic"]) {
+                Value::Object(o) => o,
+                _ => Map::new(),
+            };
+            for ch in Channel::ALL {
+                out.insert(ch.as_str().into(), pair(&["raft_traffic", ch.as_str()]));
+            }
+            Value::Object(out)
+        }
+
+        fn leaf_stats(samples: &[GaugeSample], path: &[&str]) -> Value {
+            let mut weighted: Option<f64> = None;
+            let mut weight: i64 = 0;
+            let mut min: Option<(f64, Value)> = None;
+            let mut max: Option<(f64, Value)> = None;
+            for s in samples {
+                weight += s.sample_count;
+                let leaf = at(&s.metrics, path);
+                if let Some((avg, _)) = numeric(leaf.and_then(|l| l.get("avg"))) {
+                    *weighted.get_or_insert(0.0) += avg * s.sample_count as f64;
+                }
+                if let Some((v, raw)) = numeric(leaf.and_then(|l| l.get("min"))) {
+                    if min.as_ref().is_none_or(|(m, _)| v < *m) {
+                        min = Some((v, raw));
+                    }
+                }
+                if let Some((v, raw)) = numeric(leaf.and_then(|l| l.get("max"))) {
+                    if max.as_ref().is_none_or(|(m, _)| v > *m) {
+                        max = Some((v, raw));
+                    }
+                }
+            }
+            let avg = match weighted {
+                Some(sum) if weight != 0 => float(sum / weight as f64),
+                _ => Value::Null,
+            };
+            json!({
+                "avg": avg,
+                "min": min.map_or(Value::Null, |(_, raw)| raw),
+                "max": max.map_or(Value::Null, |(_, raw)| raw),
+                "last": latest_leaf_last(samples, path),
+            })
+        }
+
+        fn latest_leaf_last(samples: &[GaugeSample], path: &[&str]) -> Value {
+            samples
+                .last()
+                .and_then(|s| numeric(at(&s.metrics, path).and_then(|l| l.get("last"))))
+                .map_or(Value::Null, |(_, raw)| raw)
+        }
+
+        fn bool_or(samples: &[GaugeSample], path: &[&str]) -> Value {
+            let mut out: Option<bool> = None;
+            for s in samples {
+                if let Some(b) = boolean(at(&s.metrics, path)) {
+                    out = Some(out.unwrap_or(false) || b);
+                }
+            }
+            out.map_or(Value::Null, Value::Bool)
+        }
+
+        fn latest_present(samples: &[GaugeSample], path: &[&str]) -> Value {
+            samples
+                .iter()
+                .rev()
+                .find_map(|s| at(&s.metrics, path))
+                .cloned()
+                .unwrap_or(Value::Null)
+        }
+    }
+
+    #[test]
+    fn a_point_is_what_all_its_rows_at_once_say() {
+        use all_rows_at_once::{gauge_metrics, GaugeSample};
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 8) % n
+        };
+        // Numbers of every kind a row may hold, and what is no number.
+        let number = |below: &mut dyn FnMut(u64) -> u64| match below(12) {
+            0 => Value::Null,
+            1 => json!(below(9)),
+            2 => json!(-(below(1_000) as i64)),
+            3 => json!((below(1_000) as f64 / 3.0).to_string()),
+            4 => json!("no number"),
+            5 => json!(true),
+            _ => json!(below(1_000_000_000) as f64 / 7.0),
+        };
+        let bucket = t("2026-12-28T12:00:00Z");
+        for _ in 0..300 {
+            let rows: Vec<SystemRow> = (0..1 + below(6))
+                .map(|m| {
+                    let mut metrics = Map::new();
+                    for (path, _) in gauges() {
+                        let v = match below(10) {
+                            0 => continue,
+                            1 => number(&mut below),
+                            _ => {
+                                let mut leaf = Map::new();
+                                for key in ["avg", "min", "max", "last"] {
+                                    if below(8) > 0 {
+                                        leaf.insert(key.into(), number(&mut below));
+                                    }
+                                }
+                                Value::Object(leaf)
+                            }
+                        };
+                        put_at(&mut metrics, path, v);
+                    }
+                    if below(20) == 0 {
+                        metrics.insert("shared_state".into(), Value::Null);
+                    }
+                    let mut row = sys("n1", bucket + m as i64, below(61) as i32, json!({}));
+                    row.metrics_json = match below(15) {
+                        0 => "{not json".into(),
+                        _ => Value::Object(metrics).to_string(),
+                    };
+                    row
+                })
+                .collect();
+            let mut acc = PointAcc::new();
+            rows.iter().for_each(|r| acc.add(r));
+            let samples: Vec<GaugeSample> = rows.iter().map(GaugeSample::of).collect();
+            let want = json!({
+                "timestamp": ts_ms(bucket),
+                "sampleCount": rows.iter().map(|r| i64::from(r.sample_count)).sum::<i64>(),
+                "metrics": gauge_metrics(&samples),
+            });
+            // As text: a last digit counts too.
+            assert_eq!(acc.json(bucket).to_string(), want.to_string());
+        }
     }
 }

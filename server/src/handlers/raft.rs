@@ -1661,7 +1661,8 @@ async fn one_spelling(mut req: axum::extract::Request, next: axum::middleware::N
 /// that waits [`crate::memguard::HEAVY_READ_WAIT`] for its turn answers `429
 /// overloaded`. Until 2.12 they were all refused there, which left an
 /// operator of a full cluster unable to list its queues to decide what to
-/// delete. What one of them holds is bounded by the answers budget.
+/// delete. What one of them holds is bounded by the answers budget, of which a
+/// dashboard read (analytics, status) takes half at most.
 ///
 /// Heavy reads also take one of [`crate::memguard::heavy_reads_max`] slots for
 /// as long as their handler runs, and answer `503 busy` when none frees up

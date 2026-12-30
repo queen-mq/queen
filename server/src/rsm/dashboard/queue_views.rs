@@ -1,31 +1,30 @@
 //! Queue-scoped dashboard views of raft mode (PLAN_RAFT.md D17, §14.6).
 //!
 //! Pure views over the per-queue metrics, computed over the node-local rows
-//! of [`super::model`]:
+//! of [`super::model`], which come one slice of time after the other
+//! ([`super::gather`]):
 //!
-//! | function | route |
+//! | sums | route |
 //! |---|---|
-//! | [`queue_ops_json`] | `GET /api/v1/analytics/queue-ops` |
-//! | [`backlog_json`] | its `backlog` array |
-//! | [`parked_replicas_json`] | `GET /api/v1/analytics/queue-parked-replicas` |
-//! | [`workload_json`] | `GET /api/v1/analytics/workload` (`handle_workload`) |
-//! | [`retention_json`] | `GET /api/v1/analytics/retention` (`handle_retention`) |
-//! | [`queue_lag_json`] | `GET /api/v1/analytics/queue-lag` |
+//! | [`QueueOpsFold`] | `GET /api/v1/analytics/queue-ops`, its `backlog` array included |
+//! | [`ParkedFold`] | `GET /api/v1/analytics/queue-parked-replicas` |
+//! | [`WorkloadFold`] | `GET /api/v1/analytics/workload` (`handle_workload`) |
+//! | [`QueueLagFold`] | `GET /api/v1/analytics/queue-lag` |
+//! | [`retention_json`] | `GET /api/v1/analytics/retention` (`handle_retention`): this node's rows only |
 //!
 //! # Inputs
 //!
 //! `filters` is the request's query string as a JSON object of strings (the
 //! `Query<HashMap<String, String>>` a handler receives, empty values
 //! included); the filters JSON built from it (`filters_from_query`,
-//! handlers/mod.rs:671) works as well. Each function applies the handler's
+//! handlers/mod.rs:671) works as well. Each view applies the handler's
 //! rules itself: an empty value is an absent filter, except `namespace=` /
 //! `task=` on the workload route; keys a handler does not forward are
-//! ignored; `_tenant` is ignored because every row slice arrives already
-//! filtered to the request tenant. `now_us` plays `NOW()` (the default window
-//! is `[now - 1 h, now]`).
+//! ignored; `_tenant` is ignored because only rows of the request tenant are
+//! asked for. `now_us` plays `NOW()` (the default window is `[now - 1 h, now]`).
 //!
-//! The [`QueueRow`] slice must hold one row per `(bucket_us, queue)` (the
-//! output of [`merge_queue_rows`]), like the table's unique key
+//! The [`QueueRow`]s of every node are merged first ([`merge_queue_rows`]):
+//! one row per `(bucket_us, queue)`, like the table's unique key
 //! `(bucket_time, queue_id)`; [`ChurnRow`]s of the same minute and queue are
 //! folded into that row, as the partition triggers upsert into it.
 //!
@@ -50,14 +49,18 @@
 //! which a caller answers 400.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
+use super::gather::{
+    open_object, tree_bytes, write_array, write_list, Fold, Out, Slice, Span, Stop,
+};
 use super::model::*;
 
 const US_PER_HOUR: i64 = 60 * US_PER_MIN;
 
-/// Longest bucket axis [`workload_json`] builds. 200 000 buckets is 137 years
+/// Longest bucket axis [`WorkloadFold`] builds. 200 000 buckets is 137 years
 /// of six-hour steps, so only a nonsense range (`from=0001-01-01`) reaches it.
 const MAX_AXIS_BUCKETS: i128 = 200_000;
 
@@ -127,6 +130,104 @@ pub struct QueueNow {
     pub groups: i64,
 }
 
+/// The tenant's queues in the order of their names: a row finds its queue by
+/// name, and the sums keep its place here instead of the name. A second queue
+/// of the same name is ignored (`queen.queues` is unique on (tenant, name)).
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    queues: Vec<QueueNow>,
+}
+
+impl Catalog {
+    pub fn new(mut queues: Vec<QueueNow>) -> Catalog {
+        queues.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        queues.dedup_by(|later, first| later.meta.name == first.meta.name);
+        Catalog { queues }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queues(&self) -> &[QueueNow] {
+        &self.queues
+    }
+
+    fn name(&self, q: usize) -> &str {
+        self.queues.get(q).map_or("", |n| n.meta.name.as_str())
+    }
+
+    fn find(&self, name: &str) -> Option<(usize, &QueueMeta)> {
+        let q = self
+            .queues
+            .binary_search_by(|n| n.meta.name.as_str().cmp(name))
+            .ok()?;
+        Some((q, &self.queues[q].meta))
+    }
+
+    /// The queue a minute row of `name` belongs to: the current queue of that
+    /// name, unless the minute precedes its creation minute.
+    fn resolve_bucket(&self, name: &str, bucket_us: i64) -> Option<usize> {
+        let (q, m) = self.find(name)?;
+        (bucket_us >= trunc_us(m.created_us, US_PER_MIN)).then_some(q)
+    }
+
+    /// The queue an event of `name` at `at_us` belongs to.
+    fn resolve_at(&self, name: &str, at_us: i64) -> Option<usize> {
+        let (q, m) = self.find(name)?;
+        (at_us >= m.created_us).then_some(q)
+    }
+
+    /// What it takes in memory.
+    fn bytes(&self) -> u64 {
+        let text = |t: &Option<String>| t.as_ref().map_or(0, String::capacity);
+        let strings: usize = self
+            .queues
+            .iter()
+            .map(|q| q.meta.name.capacity() + text(&q.meta.namespace) + text(&q.meta.task))
+            .sum();
+        (strings + self.queues.capacity() * std::mem::size_of::<QueueNow>()) as u64
+    }
+}
+
+/// The window and the queue a view is asked for, read before anything else is.
+#[derive(Clone, Debug)]
+pub struct QueueFilters {
+    win: Window,
+    queue: Option<String>,
+}
+
+impl QueueFilters {
+    /// `from`, `to` and `queue` as queue-ops and queue-parked-replicas read
+    /// them.
+    pub fn of(filters: &Map<String, Value>, now_us: i64) -> Result<QueueFilters, String> {
+        Ok(QueueFilters {
+            win: Window::from_filters(filters, now_us)?,
+            queue: filter_set(filters, "queue"),
+        })
+    }
+
+    /// The same as queue-lag reads them. Its width rule is the status rule on
+    /// the UNROUNDED span (`EXTRACT(EPOCH ...) / 60 <= 60`), so a 60 min 20 s
+    /// range is 5-minute here and 1-minute on the other views (which round it
+    /// to 60 minutes first).
+    pub fn of_lag(filters: &Map<String, Value>, now_us: i64) -> Result<QueueFilters, String> {
+        let mut f = QueueFilters::of(filters, now_us)?;
+        f.win.bucket_min = lag_bucket_minutes(f.win.from_us, f.win.to_us);
+        Ok(f)
+    }
+
+    /// The window whose rows the view takes.
+    pub fn span(&self) -> Span {
+        self.win.span()
+    }
+
+    pub fn queue(&self) -> Option<&str> {
+        self.queue.as_deref()
+    }
+
+    fn takes(&self, queue: &str) -> bool {
+        self.queue.as_deref().is_none_or(|q| q == queue)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // get_queue_ops_v1
 // ---------------------------------------------------------------------------
@@ -134,8 +235,8 @@ pub struct QueueNow {
 /// `GET /api/v1/analytics/queue-ops`, behind `handle_queue_ops`
 /// (handlers/analytics.rs:138), which forwards `from`, `to`, `queue`.
 ///
-/// `{timeRange, bucketMinutes, series, queues}`: one `series` element per
-/// (bucket, queue) that has rows, ordered by bucket then queue, no gap
+/// `{timeRange, bucketMinutes, series, queues, backlog}`: one `series` element
+/// per (bucket, queue) that has rows, ordered by bucket then queue, no gap
 /// filling. `avgLagMs` is the pop-weighted mean of the rows' `avg_lag_ms` and,
 /// with `maxLagMs`, is `null` for a bucket without pops. `partitionCount` is
 /// always `null`: nothing has ever written that column. Rates divide by the
@@ -147,123 +248,175 @@ pub struct QueueNow {
 /// reads and which `popMessages` never counted. They are reads, not
 /// deliveries — no lease, no ack, and one record read by two Kafka groups
 /// counts twice — so they are their own keys, outside `popMessages` and the
-/// pop-weighted lag. The served answer also carries `backlog` and
-/// `nodesMissing`, added by the facade around this view.
-pub fn queue_ops_json(
-    filters: &Map<String, Value>,
-    now_us: i64,
-    rows: &[QueueRow],
-    churn: &[ChurnRow],
-    queues: &[QueueMeta],
-) -> Value {
-    let win = match Window::from_filters(filters, now_us) {
-        Ok(w) => w,
-        Err(e) => return sp_error(e),
-    };
-    let queue = filter_set(filters, "queue");
-    let ix = QueueIndex::new(queues);
-
-    let mut rolled: BTreeMap<(i64, &str), Rolled> = BTreeMap::new();
-    for_each_lag_row(rows, churn, &win, &ix, |minute, q, r| {
-        let name = ix.name(q);
-        if queue.as_deref().is_some_and(|f| f != name) {
-            return;
-        }
-        rolled.entry((win.floor(minute), name)).or_default().add(r);
-    });
-
-    let series: Vec<Value> = rolled
-        .iter()
-        .map(|(&(bucket, name), r)| {
-            let popped = r.pop > 0;
-            json!({
-                "bucket": to_char_s(bucket),
-                "queueName": name,
-                "pushRequests": int(r.push_req),
-                "pushMessages": int(r.push_msg),
-                "popMessages": int(r.pop),
-                "popEmpty": int(r.pop_empty),
-                "ackRequests": int(r.ack_req),
-                "ackSuccess": int(r.ack_ok),
-                "ackFailed": int(r.ack_fail),
-                "transactions": int(r.trx),
-                "fetchMessages": int(r.fetch),
-                "partitionsCreated": int(r.created),
-                "partitionsDeleted": int(r.deleted),
-                "partitionCount": Value::Null,
-                "avgLagMs": if popped { quotient(r.lag_weight, r.pop) } else { Value::Null },
-                // CASE WHEN SUM(pop_count) > 0 THEN MAX(max_lag_ms): the max
-                // over EVERY row of the bucket, pop-less rows included.
-                "maxLagMs": if popped { opt_int(r.max_lag_all) } else { Value::Null },
-                "pushPerSecond": win.per_second(r.push_msg),
-                "popPerSecond": win.per_second(r.pop),
-                "ackPerSecond": win.per_second(r.ack_ok + r.ack_fail),
-                "emptyPerSecond": win.per_second(r.pop_empty),
-                "fetchPerSecond": win.per_second(r.fetch),
-                "parkedCount": avg_2dp(r.parked_sum, r.rows),
-            })
-        })
-        .collect();
-    let names: BTreeSet<&str> = rolled.keys().map(|&(_, name)| name).collect();
-
-    json!({
-        "timeRange": win.time_range(),
-        "bucketMinutes": win.bucket_min,
-        "series": series,
-        "queues": names.into_iter().collect::<Vec<_>>(),
-    })
+/// pop-weighted lag.
+///
+/// `backlog` is another: the backlog as sampled once a minute
+/// ([`BacklogRow`]), one `{bucket, pending, processing}` per bucket — the
+/// tenant's, or with `queue` that queue's. A level, not a sum: a bucket holds
+/// its LAST reading, where a wide bucket ended. A bucket without a reading is
+/// absent (no gap filling, as in `series`); a reading without a row for the
+/// queue is a queue that held nothing then, so it reads 0.
+pub struct QueueOpsFold {
+    filters: QueueFilters,
+    queues: Catalog,
+    /// By bucket and queue (its place in `queues`): the order of `series`.
+    cells: BTreeMap<(i64, usize), Rolled>,
+    /// The last reading of each bucket.
+    backlog: BTreeMap<i64, Reading>,
 }
 
-/// The `backlog` array of `GET /api/v1/analytics/queue-ops`: the backlog as
-/// sampled once a minute ([`BacklogRow`]), one `{bucket, pending, processing}`
-/// per bucket of the view's window — the tenant's, or with `queue` that
-/// queue's. A level, not a sum: a bucket holds its LAST reading, where a wide
-/// bucket ended. A bucket without a reading is absent (no gap filling, as in
-/// `series`); a reading without a row for the queue is a queue that held
-/// nothing then, so it reads 0. `null` on a window the view refuses.
-pub fn backlog_json(filters: &Map<String, Value>, now_us: i64, rows: &[BacklogRow]) -> Value {
-    let Ok(win) = Window::from_filters(filters, now_us) else {
-        return Value::Null;
-    };
-    let queue = filter_set(filters, "queue");
-    // A reading is its tenant row; the last one of each bucket stands for it.
-    let mut last: BTreeMap<i64, &BacklogRow> = BTreeMap::new();
-    for r in rows
-        .iter()
-        .filter(|r| r.queue.is_empty() && win.contains(r.bucket_us))
-    {
-        let b = win.floor(r.bucket_us);
-        if last
-            .get(&b)
-            .is_none_or(|p| (p.bucket_us, p.at_us) < (r.bucket_us, r.at_us))
-        {
-            last.insert(b, r);
+struct Reading {
+    /// `(bucket_us, at_us)` of the reading.
+    when: (i64, i64),
+    pending: i64,
+    processing: i64,
+}
+
+impl QueueOpsFold {
+    pub fn new(filters: QueueFilters, queues: Catalog) -> QueueOpsFold {
+        QueueOpsFold {
+            filters,
+            queues,
+            cells: BTreeMap::new(),
+            backlog: BTreeMap::new(),
         }
     }
-    let of_queue = |t: &BacklogRow, q: &str| {
-        rows.iter()
-            .find(|r| {
-                r.queue == q
-                    && r.tenant == t.tenant
-                    && (r.bucket_us, r.at_us) == (t.bucket_us, t.at_us)
-            })
-            .map_or((0, 0), |r| (r.pending, r.processing))
-    };
-    Value::Array(
-        last.iter()
-            .map(|(&b, t)| {
-                let (pending, processing) = match queue.as_deref() {
-                    Some(q) => of_queue(t, q),
-                    None => (t.pending, t.processing),
-                };
+
+    fn add_backlog<'a>(&mut self, rows: impl Iterator<Item = &'a BacklogRow> + Clone) {
+        let win = self.filters.win;
+        // A reading is its tenant row; the last one of each bucket stands for
+        // it. All rows of a reading have one stamp, so they are all here.
+        let mut last: BTreeMap<i64, &BacklogRow> = BTreeMap::new();
+        for r in rows
+            .clone()
+            .filter(|r| r.queue.is_empty() && win.contains(r.bucket_us))
+        {
+            let b = win.floor(r.bucket_us);
+            if last
+                .get(&b)
+                .is_none_or(|p| (p.bucket_us, p.at_us) < (r.bucket_us, r.at_us))
+            {
+                last.insert(b, r);
+            }
+        }
+        for (b, t) in last {
+            let when = (t.bucket_us, t.at_us);
+            if self.backlog.get(&b).is_some_and(|p| p.when >= when) {
+                continue;
+            }
+            let (pending, processing) = match self.filters.queue() {
+                Some(q) => rows
+                    .clone()
+                    .find(|r| {
+                        r.queue == q && r.tenant == t.tenant && (r.bucket_us, r.at_us) == when
+                    })
+                    .map_or((0, 0), |r| (r.pending, r.processing)),
+                None => (t.pending, t.processing),
+            };
+            self.backlog.insert(
+                b,
+                Reading {
+                    when,
+                    pending,
+                    processing,
+                },
+            );
+        }
+    }
+
+    fn point(&self, bucket: i64, q: usize, r: &Rolled) -> Value {
+        let win = &self.filters.win;
+        let popped = r.pop > 0;
+        json!({
+            "bucket": to_char_s(bucket),
+            "queueName": self.queues.name(q),
+            "pushRequests": int(r.push_req),
+            "pushMessages": int(r.push_msg),
+            "popMessages": int(r.pop),
+            "popEmpty": int(r.pop_empty),
+            "ackRequests": int(r.ack_req),
+            "ackSuccess": int(r.ack_ok),
+            "ackFailed": int(r.ack_fail),
+            "transactions": int(r.trx),
+            "fetchMessages": int(r.fetch),
+            "partitionsCreated": int(r.created),
+            "partitionsDeleted": int(r.deleted),
+            "partitionCount": Value::Null,
+            "avgLagMs": if popped { quotient(r.lag_weight, r.pop) } else { Value::Null },
+            // CASE WHEN SUM(pop_count) > 0 THEN MAX(max_lag_ms): the max
+            // over EVERY row of the bucket, pop-less rows included.
+            "maxLagMs": if popped { opt_int(r.max_lag_all) } else { Value::Null },
+            "pushPerSecond": win.per_second(r.push_msg),
+            "popPerSecond": win.per_second(r.pop),
+            "ackPerSecond": win.per_second(r.ack_ok + r.ack_fail),
+            "emptyPerSecond": win.per_second(r.pop_empty),
+            "fetchPerSecond": win.per_second(r.fetch),
+            "parkedCount": avg_2dp(r.parked_sum, r.rows),
+        })
+    }
+}
+
+impl Fold for QueueOpsFold {
+    fn add(&mut self, mut slice: Slice) {
+        self.add_backlog(slice.nodes.iter().flat_map(|n| &n.backlog));
+        let filters = &self.filters;
+        let (queues, cells) = (&self.queues, &mut self.cells);
+        for_each_lag_row(&mut slice, &filters.win, queues, |minute, q, r| {
+            if filters.takes(queues.name(q)) {
+                cells
+                    .entry((filters.win.floor(minute), q))
+                    .or_default()
+                    .add(r);
+            }
+        });
+    }
+
+    fn held(&self) -> u64 {
+        self.queues.bytes()
+            + tree_bytes::<(i64, usize), Rolled>(self.cells.len())
+            + tree_bytes::<i64, Reading>(self.backlog.len())
+            // The names that have rows, sorted.
+            + tree_bytes::<usize, ()>(self.cells.len().min(self.queues.queues.len()))
+    }
+
+    fn write(&self, missing: &[u64], out: &mut Out) -> Result<(), Stop> {
+        open_object(
+            out,
+            &json!({
+                "timeRange": self.filters.win.time_range(),
+                "bucketMinutes": self.filters.win.bucket_min,
+                "nodesMissing": missing,
+            }),
+        )?;
+        let named: BTreeSet<usize> = self.cells.keys().map(|&(_, q)| q).collect();
+        write_list(
+            out,
+            "queues",
+            named
+                .into_iter()
+                .map(|q| Value::from(self.queues.name(q)).to_string()),
+        )?;
+        write_list(
+            out,
+            "backlog",
+            self.backlog.iter().map(|(&b, r)| {
                 json!({
                     "bucket": to_char_s(b),
-                    "pending": pending,
-                    "processing": processing,
+                    "pending": r.pending,
+                    "processing": r.processing,
                 })
-            })
-            .collect(),
-    )
+                .to_string()
+            }),
+        )?;
+        write_list(
+            out,
+            "series",
+            self.cells
+                .iter()
+                .map(|(&(bucket, q), r)| self.point(bucket, q, r).to_string()),
+        )?;
+        out("}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -279,344 +432,443 @@ pub fn backlog_json(filters: &Map<String, Value>, now_us: i64, rows: &[BacklogRo
 /// hostname, worker id; `replicas` the distinct (hostname, workerId) pairs of
 /// the window. The table is keyed by queue NAME, so rows of a deleted queue
 /// still show; no queue list is needed.
-pub fn parked_replicas_json(
-    filters: &Map<String, Value>,
-    now_us: i64,
-    rows: &[ParkedRow],
-) -> Value {
-    let win = match Window::from_filters(filters, now_us) {
-        Ok(w) => w,
-        Err(e) => return sp_error(e),
-    };
-    let queue = filter_set(filters, "queue");
+#[derive(Clone)]
+pub struct ParkedFold {
+    filters: QueueFilters,
+    /// Every queue name and hostname once: the cells share them.
+    names: BTreeSet<Arc<str>>,
+    /// `(bucket, queue, hostname, worker_id)` → `(Σ parked_count, rows)`.
+    cells: BTreeMap<(i64, Arc<str>, Arc<str>, i32), (i128, i128)>,
+    replicas: BTreeSet<(Arc<str>, i32)>,
+}
 
-    // (bucket, queue, hostname, worker_id) -> (Σ parked_count, rows)
-    let mut rolled: BTreeMap<(i64, &str, &str, i32), (i128, i128)> = BTreeMap::new();
-    let mut replicas: BTreeSet<(&str, i32)> = BTreeSet::new();
-    for r in rows {
-        if !win.contains(r.bucket_us) || queue.as_deref().is_some_and(|f| f != r.queue) {
-            continue;
+impl ParkedFold {
+    pub fn new(filters: QueueFilters) -> ParkedFold {
+        ParkedFold {
+            filters,
+            names: BTreeSet::new(),
+            cells: BTreeMap::new(),
+            replicas: BTreeSet::new(),
         }
-        let e = rolled
-            .entry((win.floor(r.bucket_us), &r.queue, &r.hostname, r.worker_id))
-            .or_default();
-        e.0 += i128::from(r.parked_count);
-        e.1 += 1;
-        replicas.insert((&r.hostname, r.worker_id));
     }
 
-    let series: Vec<Value> = rolled
-        .iter()
-        .map(|(&(bucket, queue, host, worker), &(sum, n))| {
-            json!({
-                "bucket": to_char_s(bucket),
-                "queueName": queue,
-                "hostname": host,
-                "workerId": worker,
-                "parkedCount": avg_2dp(sum, n),
-            })
-        })
-        .collect();
-    let replicas: Vec<Value> = replicas
-        .into_iter()
-        .map(|(host, worker)| json!({ "hostname": host, "workerId": worker }))
-        .collect();
+    fn name(&mut self, name: &str) -> Arc<str> {
+        match self.names.get(name) {
+            Some(n) => n.clone(),
+            None => {
+                let n: Arc<str> = name.into();
+                self.names.insert(n.clone());
+                n
+            }
+        }
+    }
+}
 
-    json!({
-        "timeRange": win.time_range(),
-        "bucketMinutes": win.bucket_min,
-        "series": series,
-        "replicas": replicas,
-    })
+impl Fold for ParkedFold {
+    fn add(&mut self, slice: Slice) {
+        let win = self.filters.win;
+        for r in slice.nodes.iter().flat_map(|n| &n.parked) {
+            if !win.contains(r.bucket_us) || !self.filters.takes(&r.queue) {
+                continue;
+            }
+            let (queue, host) = (self.name(&r.queue), self.name(&r.hostname));
+            self.replicas.insert((host.clone(), r.worker_id));
+            let e = self
+                .cells
+                .entry((win.floor(r.bucket_us), queue, host, r.worker_id))
+                .or_default();
+            e.0 += i128::from(r.parked_count);
+            e.1 += 1;
+        }
+    }
+
+    fn held(&self) -> u64 {
+        tree_bytes::<(i64, Arc<str>, Arc<str>, i32), (i128, i128)>(self.cells.len())
+            + tree_bytes::<(Arc<str>, i32), ()>(self.replicas.len())
+            + tree_bytes::<Arc<str>, ()>(self.names.len())
+            // The two counters of an `Arc` stand before its text.
+            + self.names.iter().map(|n| n.len() as u64 + 24).sum::<u64>()
+    }
+
+    fn write(&self, missing: &[u64], out: &mut Out) -> Result<(), Stop> {
+        open_object(
+            out,
+            &json!({
+                "timeRange": self.filters.win.time_range(),
+                "bucketMinutes": self.filters.win.bucket_min,
+                "nodesMissing": missing,
+            }),
+        )?;
+        write_list(
+            out,
+            "replicas",
+            self.replicas.iter().map(|(host, worker)| {
+                json!({ "hostname": &**host, "workerId": worker }).to_string()
+            }),
+        )?;
+        write_list(
+            out,
+            "series",
+            self.cells
+                .iter()
+                .map(|((bucket, queue, host, worker), &(sum, n))| {
+                    json!({
+                        "bucket": to_char_s(*bucket),
+                        "queueName": &**queue,
+                        "hostname": &**host,
+                        "workerId": worker,
+                        "parkedCount": avg_2dp(sum, n),
+                    })
+                    .to_string()
+                }),
+        )?;
+        out("}")
+    }
 }
 
 // ---------------------------------------------------------------------------
 // get_workload_v1
 // ---------------------------------------------------------------------------
 
+/// The filters of `GET /api/v1/analytics/workload`, read before anything is
+/// asked: `from`, `to`, `groupBy` (default `namespace`), `namespace`, `task`,
+/// `queue`. As in the handler, `namespace=` and `task=` with an EMPTY value
+/// are filters for the empty namespace / task, while an empty `queue=` is no
+/// filter.
+#[derive(Clone, Debug)]
+pub struct WorkloadFilters {
+    win: Window,
+    group_by: GroupBy,
+    namespace: Option<String>,
+    task: Option<String>,
+    queue: Option<String>,
+    /// The buckets of the answer: `generate_series(v_from_bucket, v_to_bucket,
+    /// bucket)`.
+    first: i64,
+    axis: i64,
+}
+
+impl WorkloadFilters {
+    /// `Err` is the 400's message: `"bad groupBy"` for a non-empty `groupBy`
+    /// other than `namespace` / `task` / `queue`, a timestamp that does not
+    /// parse, a window of too many buckets.
+    pub fn of(filters: &Map<String, Value>, now_us: i64) -> Result<WorkloadFilters, String> {
+        let group_by = group_by_filter(filters)?.unwrap_or(GroupBy::Namespace);
+        let win = Window::from_filters(filters, now_us)?;
+        let first = win.floor(win.from_us);
+        let last = win.floor(win.to_us);
+        let axis = if last < first {
+            0
+        } else {
+            (i128::from(last) - i128::from(first)) / i128::from(win.step()) + 1
+        };
+        if axis > MAX_AXIS_BUCKETS {
+            return Err(format!(
+                "workload window spans {axis} buckets (limit {MAX_AXIS_BUCKETS})"
+            ));
+        }
+        Ok(WorkloadFilters {
+            win,
+            group_by,
+            namespace: filter_text(filters, "namespace"),
+            task: filter_text(filters, "task"),
+            queue: filter_set(filters, "queue"),
+            first,
+            axis: i64::try_from(axis).unwrap_or(0),
+        })
+    }
+
+    /// The window whose rows the view takes.
+    pub fn span(&self) -> Span {
+        self.win.span()
+    }
+
+    fn axis(&self) -> impl Iterator<Item = i64> + '_ {
+        (0..self.axis).map(|i| self.first + i * self.win.step())
+    }
+
+    fn selects(&self, m: &QueueMeta) -> bool {
+        let is =
+            |filter: &Option<String>, value: &str| filter.as_deref().is_none_or(|f| f == value);
+        is(&self.namespace, m.namespace.as_deref().unwrap_or(""))
+            && is(&self.task, m.task.as_deref().unwrap_or(""))
+            && is(&self.queue, &m.name)
+    }
+}
+
 /// `GET /api/v1/analytics/workload`, the body of `handle_workload`
 /// (handlers/analytics.rs:153-187).
 ///
-/// `Err(msg)` is the handler's 400: `msg` is `"bad groupBy"`, sent as
-/// `{"error":"bad groupBy"}`, for a non-empty `groupBy` other than
-/// `namespace` / `task` / `queue`. Every other outcome is `Ok` (an unparsable
-/// timestamp is the procedure's `{"error": ...}` object, see the module
-/// docs).
-///
-/// Filters: `from`, `to`, `groupBy` (default `namespace`), `namespace`,
-/// `task`, `queue`. As in the handler, `namespace=` and `task=` with an EMPTY
-/// value are filters for the empty namespace / task, while an empty `queue=`
-/// is no filter. The filters pick the `rows`; `tenant` aggregates every queue
-/// of the tenant regardless.
-///
-/// `queues` is every queue of the request tenant with its live figures (see
-/// [`QueueNow`]). `retention` is not read: the procedure does not touch
-/// `queen.retention_history`; the parameter only keeps the call shape of the
-/// other views.
-pub fn workload_json(
-    filters: &Map<String, Value>,
-    now_us: i64,
-    rows: &[QueueRow],
-    churn: &[ChurnRow],
-    retention: &[RetentionRow],
-    queues: &[QueueNow],
-) -> Result<Value, String> {
-    let _ = retention;
-    let group_by = group_by_filter(filters)?.unwrap_or(GroupBy::Namespace);
-    let namespace = filter_text(filters, "namespace");
-    let task = filter_text(filters, "task");
-    let queue = filter_set(filters, "queue");
-    let win = match Window::from_filters(filters, now_us) {
-        Ok(w) => w,
-        Err(e) => return Ok(sp_error(e)),
-    };
-
-    // generate_series(v_from_bucket, v_to_bucket, bucket): the axis.
-    let step = win.bucket_min * US_PER_MIN;
-    let first = win.floor(win.from_us);
-    let last = win.floor(win.to_us);
-    let n_axis = if last < first {
-        0
-    } else {
-        (i128::from(last) - i128::from(first)) / i128::from(step) + 1
-    };
-    if n_axis > MAX_AXIS_BUCKETS {
-        return Ok(sp_error(format!(
-            "workload window spans {n_axis} buckets (limit {MAX_AXIS_BUCKETS})"
-        )));
-    }
-    let axis: Vec<i64> = (0..i64::try_from(n_axis).unwrap_or(0))
-        .map(|i| first + i * step)
-        .collect();
-
-    // q_all / rolled: every queue of the tenant and its (bucket) rollups.
-    let ix = QueueIndex::new(queues.iter().map(|q| &q.meta));
-    let mut per_queue: Vec<BTreeMap<i64, Rolled>> = vec![BTreeMap::new(); ix.len()];
-    for_each_lag_row(rows, churn, &win, &ix, |minute, q, r| {
-        if let Some(m) = per_queue.get_mut(q) {
-            m.entry(win.floor(minute)).or_default().add(r);
-        }
-    });
-    let nows: Vec<&QueueNow> = ix.pos.iter().filter_map(|&p| queues.get(p)).collect();
-
-    // q_scoped 'row': the filtered queues under their group key.
-    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (q, m) in ix.metas.iter().enumerate() {
-        let keep = namespace
-            .as_deref()
-            .is_none_or(|f| m.namespace.as_deref().unwrap_or("") == f)
-            && task
-                .as_deref()
-                .is_none_or(|f| m.task.as_deref().unwrap_or("") == f)
-            && queue.as_deref().is_none_or(|f| m.name == f);
-        if keep {
-            groups.entry(group_by.key(m)).or_default().push(q);
-        }
-    }
-
-    let group = |members: &[usize]| group_base(members, &per_queue, &nows, &axis);
-    let out_rows: Vec<Value> = groups
-        .iter()
-        .map(|(&key, members)| {
-            let mut o = Map::new();
-            o.insert("key".into(), Value::from(key));
-            o.extend(group(members));
-            if group_by == GroupBy::Queue {
-                // MIN(ns) / MIN(tk) of the group: its one queue's.
-                let ns = members
-                    .iter()
-                    .filter_map(|&q| ix.meta(q))
-                    .map(|m| m.namespace.as_deref().unwrap_or(""))
-                    .min()
-                    .unwrap_or("");
-                let tk = members
-                    .iter()
-                    .filter_map(|&q| ix.meta(q))
-                    .map(|m| m.task.as_deref().unwrap_or(""))
-                    .min()
-                    .unwrap_or("");
-                o.insert("namespace".into(), Value::from(ns));
-                o.insert("task".into(), Value::from(tk));
-            }
-            Value::Object(o)
-        })
-        .collect();
-
-    // q_scoped 'tenant': every queue, filters ignored; '{}' without queues.
-    let tenant = if ix.len() == 0 {
-        Value::Object(Map::new())
-    } else {
-        let all: Vec<usize> = (0..ix.len()).collect();
-        Value::Object(group(&all))
-    };
-
-    Ok(json!({
-        "timeRange": win.time_range(),
-        "bucketMinutes": win.bucket_min,
-        "groupBy": group_by.as_str(),
-        "buckets": axis.iter().map(|&b| to_char_s(b)).collect::<Vec<_>>(),
-        "rows": out_rows,
-        "tenant": tenant,
-    }))
+/// The filters pick the `rows`; `tenant` aggregates every queue of the tenant
+/// regardless. So the rows of every queue are needed, and the [`Catalog`]
+/// holds every queue of the request tenant with its live figures (see
+/// [`QueueNow`]).
+pub struct WorkloadFold {
+    filters: WorkloadFilters,
+    queues: Catalog,
+    /// By queue (its place in `queues`) and bucket: a group walks its queues.
+    cells: BTreeMap<(usize, i64), Rolled>,
 }
 
-/// The `base` object of one workload group (`built`, 019:1876-1921):
-/// `{queues, window, series, now}` over the member queues.
-///
-/// Raft-mode additions: `window.fetchMessages` and `series.fetch`, the
-/// records Kafka clients fetched (see [`queue_ops_json`]); and a queue counts
-/// in `queuesActive` when it was fetched from, so a topic only Kafka
-/// consumers read is not reported as idle.
-fn group_base(
-    members: &[usize],
-    per_queue: &[BTreeMap<i64, Rolled>],
-    nows: &[&QueueNow],
-    axis: &[i64],
-) -> Map<String, Value> {
-    // sb: the group's per-bucket sums (019:1753-1767).
-    let mut sb: BTreeMap<i64, Rolled> = BTreeMap::new();
-    // win (019:1817-1841) over qwin (019:1792-1816).
-    let mut w = Rolled::default();
-    let mut parked_avg = Num::ZERO;
-    let mut touched = 0i128;
-    let mut active = 0i128;
-    for &q in members {
-        let Some(buckets) = per_queue.get(q) else {
-            continue;
-        };
-        let mut qw = Rolled::default();
-        for (&bucket, r) in buckets {
-            let e = sb.entry(bucket).or_default();
-            e.merge(r);
-            // SUM(r.parked_sum / r.parked_n): each queue's bucket average.
-            if let Some(avg) = Num::int(r.parked_sum).div(Num::int(r.rows)) {
-                e.parked = e.parked.add(avg);
-            }
-            qw.merge(r);
+impl WorkloadFold {
+    pub fn new(filters: WorkloadFilters, queues: Catalog) -> WorkloadFold {
+        WorkloadFold {
+            filters,
+            queues,
+            cells: BTreeMap::new(),
         }
-        // SUM(parked_sum / NULLIF(parked_n, 0)): the queue's window average.
-        if let Some(avg) = Num::int(qw.parked_sum).div(Num::int(qw.rows)) {
-            parked_avg = parked_avg.add(avg);
-        }
-        if !buckets.is_empty() {
-            touched += 1;
-        }
-        // A topic only Kafka clients read is active too: its reads are
-        // fetches, which no pop counts.
-        if qw.push_msg + qw.pop + qw.fetch > 0 {
-            active += 1;
-        }
-        w.merge(&qw);
     }
 
-    let mut s_push = Vec::with_capacity(axis.len());
-    let mut s_pop = Vec::with_capacity(axis.len());
-    let mut s_fetch = Vec::with_capacity(axis.len());
-    let mut s_empty = Vec::with_capacity(axis.len());
-    let mut s_fail = Vec::with_capacity(axis.len());
-    let mut s_parked = Vec::with_capacity(axis.len());
-    let mut s_avg = Vec::with_capacity(axis.len());
-    let mut s_max = Vec::with_capacity(axis.len());
-    for b in axis {
-        match sb.get(b) {
-            // CROSS JOIN the axis: an untouched bucket is a null hole.
-            None => {
-                for s in [
-                    &mut s_push,
-                    &mut s_pop,
-                    &mut s_fetch,
-                    &mut s_empty,
-                    &mut s_fail,
-                    &mut s_parked,
-                    &mut s_avg,
-                    &mut s_max,
-                ] {
-                    s.push(Value::Null);
+    /// The most buckets that can have rows. More than the axis has when the
+    /// width is six hours: those buckets begin at every hour.
+    fn buckets(&self) -> usize {
+        let win = &self.filters.win;
+        let width = win.bucket_min.clamp(1, 60) * US_PER_MIN;
+        let window = win.to_us.saturating_sub(win.from_us).max(0);
+        self.cells.len().min((window / width) as usize + 2)
+    }
+
+    /// One element of `rows`: the queues of one group.
+    fn row(&self, key: &str, members: &[(&str, usize)]) -> Value {
+        let mut o = Map::new();
+        o.insert("key".into(), Value::from(key));
+        o.extend(self.group_base(members.iter().map(|&(_, q)| q)));
+        if self.filters.group_by == GroupBy::Queue {
+            // MIN(ns) / MIN(tk) of the group: its one queue's.
+            let least = |of: fn(&QueueMeta) -> &Option<String>| {
+                members
+                    .iter()
+                    .filter_map(|&(_, q)| self.queues.queues.get(q))
+                    .map(|n| of(&n.meta).as_deref().unwrap_or(""))
+                    .min()
+                    .unwrap_or("")
+            };
+            o.insert("namespace".into(), Value::from(least(|m| &m.namespace)));
+            o.insert("task".into(), Value::from(least(|m| &m.task)));
+        }
+        Value::Object(o)
+    }
+
+    /// The `base` object of one workload group (`built`, 019:1876-1921):
+    /// `{queues, window, series, now}` over the member queues.
+    ///
+    /// Raft-mode additions: `window.fetchMessages` and `series.fetch`, the
+    /// records Kafka clients fetched (see [`QueueOpsFold`]); and a queue counts
+    /// in `queuesActive` when it was fetched from, so a topic only Kafka
+    /// consumers read is not reported as idle.
+    fn group_base(
+        &self,
+        members: impl ExactSizeIterator<Item = usize> + Clone,
+    ) -> Map<String, Value> {
+        // sb: the group's per-bucket sums (019:1753-1767).
+        let mut sb: BTreeMap<i64, Rolled> = BTreeMap::new();
+        // win (019:1817-1841) over qwin (019:1792-1816).
+        let mut w = Rolled::default();
+        let mut parked_avg = Num::ZERO;
+        let mut touched = 0i128;
+        let mut active = 0i128;
+        for q in members.clone() {
+            let mut qw = Rolled::default();
+            for (&(_, bucket), r) in self.cells.range((q, i64::MIN)..=(q, i64::MAX)) {
+                let e = sb.entry(bucket).or_default();
+                e.merge(r);
+                // SUM(r.parked_sum / r.parked_n): each queue's bucket average.
+                if let Some(avg) = Num::int(r.parked_sum).div(Num::int(r.rows)) {
+                    e.parked = e.parked.add(avg);
+                }
+                qw.merge(r);
+            }
+            // SUM(parked_sum / NULLIF(parked_n, 0)): the queue's window average.
+            if let Some(avg) = Num::int(qw.parked_sum).div(Num::int(qw.rows)) {
+                parked_avg = parked_avg.add(avg);
+            }
+            if qw.rows > 0 {
+                touched += 1;
+            }
+            // A topic only Kafka clients read is active too: its reads are
+            // fetches, which no pop counts.
+            if qw.push_msg + qw.pop + qw.fetch > 0 {
+                active += 1;
+            }
+            w.merge(&qw);
+        }
+
+        let axis = self.filters.axis as usize;
+        let mut s_push = Vec::with_capacity(axis);
+        let mut s_pop = Vec::with_capacity(axis);
+        let mut s_fetch = Vec::with_capacity(axis);
+        let mut s_empty = Vec::with_capacity(axis);
+        let mut s_fail = Vec::with_capacity(axis);
+        let mut s_parked = Vec::with_capacity(axis);
+        let mut s_avg = Vec::with_capacity(axis);
+        let mut s_max = Vec::with_capacity(axis);
+        for b in self.filters.axis() {
+            match sb.get(&b) {
+                // CROSS JOIN the axis: an untouched bucket is a null hole.
+                None => {
+                    for s in [
+                        &mut s_push,
+                        &mut s_pop,
+                        &mut s_fetch,
+                        &mut s_empty,
+                        &mut s_fail,
+                        &mut s_parked,
+                        &mut s_avg,
+                        &mut s_max,
+                    ] {
+                        s.push(Value::Null);
+                    }
+                }
+                Some(e) => {
+                    s_push.push(int(e.push_msg));
+                    s_pop.push(int(e.pop));
+                    s_fetch.push(int(e.fetch));
+                    s_empty.push(int(e.pop_empty));
+                    s_fail.push(int(e.ack_fail));
+                    s_parked.push(e.parked.round(2).to_json());
+                    s_avg.push(rounded_quotient(e.lag_weight, e.pop));
+                    s_max.push(opt_int(e.max_lag_popped));
                 }
             }
-            Some(e) => {
-                s_push.push(int(e.push_msg));
-                s_pop.push(int(e.pop));
-                s_fetch.push(int(e.fetch));
-                s_empty.push(int(e.pop_empty));
-                s_fail.push(int(e.ack_fail));
-                s_parked.push(e.parked.round(2).to_json());
-                s_avg.push(rounded_quotient(e.lag_weight, e.pop));
-                s_max.push(opt_int(e.max_lag_popped));
+        }
+
+        let (mut pending, mut processing, mut dead, mut bytes, mut parts, mut cgs) =
+            (0i128, 0i128, 0i128, 0i128, 0i128, 0i128);
+        let (mut without_group, mut pending_without_group) = (0i128, 0i128);
+        let queues = members.len();
+        for q in members {
+            let Some(n) = self.queues.queues.get(q) else {
+                continue;
+            };
+            pending += i128::from(n.pending);
+            processing += i128::from(n.processing);
+            dead += i128::from(n.dead_letter);
+            bytes += i128::from(n.retained_bytes);
+            parts += i128::from(n.partitions);
+            cgs += i128::from(n.groups);
+            if n.groups == 0 {
+                without_group += 1;
+                pending_without_group += i128::from(n.pending);
             }
         }
+
+        let mut o = Map::new();
+        o.insert("queues".into(), int(queues as i128));
+        o.insert(
+            "window".into(),
+            json!({
+                "pushMessages": int(w.push_msg),
+                "pushRequests": int(w.push_req),
+                "popMessages": int(w.pop),
+                "fetchMessages": int(w.fetch),
+                "popEmpty": int(w.pop_empty),
+                "ackRequests": int(w.ack_req),
+                "ackSuccess": int(w.ack_ok),
+                "ackFailed": int(w.ack_fail),
+                "transactions": int(w.trx),
+                "conflated": int(w.conflated),
+                "partitionsCreated": int(w.created),
+                "partitionsDeleted": int(w.deleted),
+                "parkedAvg": parked_avg.round(2).to_json(),
+                "avgLagMs": rounded_quotient(w.lag_weight, w.pop),
+                "maxLagMs": opt_int(w.max_lag_popped),
+            }),
+        );
+        o.insert(
+            "series".into(),
+            json!({
+                "push": s_push,
+                "pop": s_pop,
+                "fetch": s_fetch,
+                "popEmpty": s_empty,
+                "ackFailed": s_fail,
+                "parked": s_parked,
+                "avgLagMs": s_avg,
+                "maxLagMs": s_max,
+            }),
+        );
+        o.insert(
+            "now".into(),
+            json!({
+                "pending": int(pending),
+                "processing": int(processing),
+                "deadLetter": int(dead),
+                "retainedBytes": int(bytes),
+                "partitions": int(parts),
+                "groups": int(cgs),
+                "queuesWithoutGroup": int(without_group),
+                "pendingWithoutGroup": int(pending_without_group),
+                "queuesTouched": int(touched),
+                "queuesActive": int(active),
+            }),
+        );
+        o
+    }
+}
+
+impl Fold for WorkloadFold {
+    fn add(&mut self, mut slice: Slice) {
+        let win = self.filters.win;
+        let cells = &mut self.cells;
+        for_each_lag_row(&mut slice, &win, &self.queues, |minute, q, r| {
+            cells.entry((q, win.floor(minute))).or_default().add(r);
+        });
     }
 
-    let (mut pending, mut processing, mut dead, mut bytes, mut parts, mut cgs) =
-        (0i128, 0i128, 0i128, 0i128, 0i128, 0i128);
-    let (mut without_group, mut pending_without_group) = (0i128, 0i128);
-    for &q in members {
-        let Some(n) = nows.get(q) else {
-            continue;
-        };
-        pending += i128::from(n.pending);
-        processing += i128::from(n.processing);
-        dead += i128::from(n.dead_letter);
-        bytes += i128::from(n.retained_bytes);
-        parts += i128::from(n.partitions);
-        cgs += i128::from(n.groups);
-        if n.groups == 0 {
-            without_group += 1;
-            pending_without_group += i128::from(n.pending);
+    fn held(&self) -> u64 {
+        // One group is a value at a time: eight series of the whole axis and
+        // what is around them, and its sums per bucket before that.
+        let series = 8 * std::mem::size_of::<Value>() as u64 * self.filters.axis as u64;
+        self.queues.bytes()
+            + tree_bytes::<(usize, i64), Rolled>(self.cells.len())
+            + (self.queues.queues.len() * std::mem::size_of::<(&str, usize)>()) as u64
+            + tree_bytes::<i64, Rolled>(self.buckets())
+            + series
+            + (16 << 10)
+    }
+
+    fn write(&self, missing: &[u64], out: &mut Out) -> Result<(), Stop> {
+        open_object(
+            out,
+            &json!({
+                "timeRange": self.filters.win.time_range(),
+                "bucketMinutes": self.filters.win.bucket_min,
+                "groupBy": self.filters.group_by.as_str(),
+                "nodesMissing": missing,
+            }),
+        )?;
+        write_list(
+            out,
+            "buckets",
+            self.filters
+                .axis()
+                .map(|b| Value::from(to_char_s(b)).to_string()),
+        )?;
+        // q_scoped 'tenant': every queue, filters ignored; '{}' without queues.
+        out(",\"tenant\":")?;
+        let queues = &self.queues.queues;
+        if queues.is_empty() {
+            out("{}")?;
+        } else {
+            out(&Value::Object(self.group_base(0..queues.len())).to_string())?;
         }
+        // q_scoped 'row': the filtered queues under their group key.
+        let mut members: Vec<(&str, usize)> = Vec::with_capacity(queues.len());
+        for (q, n) in queues.iter().enumerate() {
+            if self.filters.selects(&n.meta) {
+                members.push((self.filters.group_by.key(&n.meta), q));
+            }
+        }
+        members.sort_unstable();
+        write_list(
+            out,
+            "rows",
+            members
+                .chunk_by(|a, b| a.0 == b.0)
+                .map(|group| self.row(group[0].0, group).to_string()),
+        )?;
+        out("}")
     }
-
-    let mut o = Map::new();
-    o.insert("queues".into(), int(members.len() as i128));
-    o.insert(
-        "window".into(),
-        json!({
-            "pushMessages": int(w.push_msg),
-            "pushRequests": int(w.push_req),
-            "popMessages": int(w.pop),
-            "fetchMessages": int(w.fetch),
-            "popEmpty": int(w.pop_empty),
-            "ackRequests": int(w.ack_req),
-            "ackSuccess": int(w.ack_ok),
-            "ackFailed": int(w.ack_fail),
-            "transactions": int(w.trx),
-            "conflated": int(w.conflated),
-            "partitionsCreated": int(w.created),
-            "partitionsDeleted": int(w.deleted),
-            "parkedAvg": parked_avg.round(2).to_json(),
-            "avgLagMs": rounded_quotient(w.lag_weight, w.pop),
-            "maxLagMs": opt_int(w.max_lag_popped),
-        }),
-    );
-    o.insert(
-        "series".into(),
-        json!({
-            "push": s_push,
-            "pop": s_pop,
-            "fetch": s_fetch,
-            "popEmpty": s_empty,
-            "ackFailed": s_fail,
-            "parked": s_parked,
-            "avgLagMs": s_avg,
-            "maxLagMs": s_max,
-        }),
-    );
-    o.insert(
-        "now".into(),
-        json!({
-            "pending": int(pending),
-            "processing": int(processing),
-            "deadLetter": int(dead),
-            "retainedBytes": int(bytes),
-            "partitions": int(parts),
-            "groups": int(cgs),
-            "queuesWithoutGroup": int(without_group),
-            "pendingWithoutGroup": int(pending_without_group),
-            "queuesTouched": int(touched),
-            "queuesActive": int(active),
-        }),
-    );
-    o
 }
 
 // ---------------------------------------------------------------------------
@@ -641,7 +893,7 @@ pub fn retention_json(
     filters: &Map<String, Value>,
     now_us: i64,
     rows: &[RetentionRow],
-    queues: &[QueueMeta],
+    queues: &Catalog,
 ) -> Result<Value, String> {
     let group_by = group_by_filter(filters)?;
     let win = match Window::from_filters(filters, now_us) {
@@ -649,7 +901,6 @@ pub fn retention_json(
         Err(e) => return Ok(sp_error(e)),
     };
     let queue = filter_set(filters, "queue");
-    let ix = QueueIndex::new(queues);
 
     let mut series: BTreeMap<i64, Retained> = BTreeMap::new();
     let mut per_group: HashMap<&str, (Retained, BTreeSet<usize>)> = HashMap::new();
@@ -657,21 +908,19 @@ pub fn retention_json(
         if !win.contains(r.at_us) {
             continue;
         }
-        let q = ix.resolve_at(&r.queue, r.at_us);
+        let q = queues.resolve_at(&r.queue, r.at_us);
         // (v_queue IS NULL OR q.name = v_queue): an unresolvable row only
         // passes without a queue filter.
         if let Some(f) = queue.as_deref() {
-            if q.is_none_or(|i| ix.name(i) != f) {
+            if q.is_none_or(|i| queues.name(i) != f) {
                 continue;
             }
         }
         series.entry(win.floor(r.at_us)).or_default().add(r);
         if let (Some(g), Some(i)) = (group_by, q) {
-            if let Some(m) = ix.meta(i) {
-                let e = per_group.entry(g.key(m)).or_default();
-                e.0.add(r);
-                e.1.insert(i);
-            }
+            let e = per_group.entry(g.key(&queues.queues[i].meta)).or_default();
+            e.0.add(r);
+            e.1.insert(i);
         }
     }
 
@@ -760,68 +1009,75 @@ impl Retained {
 
 /// `GET /api/v1/analytics/queue-lag`, behind `handle_queue_lag`
 /// (handlers/analytics.rs:112), which passes `from`, `to`, `queue`
-/// positionally, an empty value as absent.
+/// positionally, an empty value as absent ([`QueueFilters::of_lag`]).
 ///
 /// A BARE array of `{queueName, popCount, avgLagMs, maxLagMs, bucketMinutes,
-/// bucketTime}`, ordered by bucket DESC then queue. The width rule is the
-/// status rule on the UNROUNDED span (`EXTRACT(EPOCH ...) / 60 <= 60`), so a
-/// 60 min 20 s range is 5-minute here and 1-minute on the other views (which
-/// round it to 60 minutes first).
-pub fn queue_lag_json(
-    from: Option<&str>,
-    to: Option<&str>,
-    queue: Option<&str>,
-    now_us: i64,
-    rows: &[QueueRow],
-    churn: &[ChurnRow],
-    queues: &[QueueMeta],
-) -> Value {
-    let bound = |v: Option<&str>, default: i64| match v.filter(|s| !s.is_empty()) {
-        Some(s) => parse_timestamptz(s),
-        None => Ok(default),
-    };
-    let (from_us, to_us) = match (
-        bound(from, now_us.saturating_sub(US_PER_HOUR)),
-        bound(to, now_us),
-    ) {
-        (Ok(f), Ok(t)) => (f, t),
-        (Err(e), _) | (_, Err(e)) => return sp_error(e),
-    };
-    let win = Window {
-        from_us,
-        to_us,
-        bucket_min: lag_bucket_minutes(from_us, to_us),
-    };
-    let queue = queue.filter(|s| !s.is_empty());
-    let ix = QueueIndex::new(queues);
+/// bucketTime}`, ordered by bucket DESC then queue. It has nowhere to say
+/// which nodes are missing.
+pub struct QueueLagFold {
+    filters: QueueFilters,
+    queues: Catalog,
+    /// By bucket and queue (its place in `queues`).
+    cells: BTreeMap<(i64, usize), Rolled>,
+}
 
-    let mut rolled: BTreeMap<(i64, &str), Rolled> = BTreeMap::new();
-    for_each_lag_row(rows, churn, &win, &ix, |minute, q, r| {
-        let name = ix.name(q);
-        if queue.is_some_and(|f| f != name) {
-            return;
+impl QueueLagFold {
+    pub fn new(filters: QueueFilters, queues: Catalog) -> QueueLagFold {
+        QueueLagFold {
+            filters,
+            queues,
+            cells: BTreeMap::new(),
         }
-        rolled.entry((win.floor(minute), name)).or_default().add(r);
-    });
+    }
 
-    let mut points: Vec<(&(i64, &str), &Rolled)> = rolled.iter().collect();
-    points.sort_by(|a, b| b.0 .0.cmp(&a.0 .0).then_with(|| a.0 .1.cmp(b.0 .1)));
-    Value::Array(
-        points
-            .into_iter()
-            .map(|(&(bucket, name), r)| {
+    /// The buckets that have rows, newest first.
+    fn buckets(&self) -> impl Iterator<Item = i64> + '_ {
+        let newest = self.cells.keys().next_back().map(|&(b, _)| b);
+        std::iter::successors(newest, |&b| {
+            let older = self.cells.range(..(b, 0)).next_back();
+            older.map(|(&(b, _), _)| b)
+        })
+    }
+}
+
+impl Fold for QueueLagFold {
+    fn add(&mut self, mut slice: Slice) {
+        let filters = &self.filters;
+        let (queues, cells) = (&self.queues, &mut self.cells);
+        for_each_lag_row(&mut slice, &filters.win, queues, |minute, q, r| {
+            if filters.takes(queues.name(q)) {
+                cells
+                    .entry((filters.win.floor(minute), q))
+                    .or_default()
+                    .add(r);
+            }
+        });
+    }
+
+    fn held(&self) -> u64 {
+        self.queues.bytes() + tree_bytes::<(i64, usize), Rolled>(self.cells.len())
+    }
+
+    fn write(&self, _missing: &[u64], out: &mut Out) -> Result<(), Stop> {
+        let points = self
+            .buckets()
+            .flat_map(|b| self.cells.range((b, 0)..=(b, usize::MAX)));
+        write_array(
+            out,
+            points.map(|(&(bucket, q), r)| {
                 let popped = r.pop > 0;
                 json!({
-                    "queueName": name,
+                    "queueName": self.queues.name(q),
                     "popCount": int(r.pop),
                     "avgLagMs": if popped { quotient(r.lag_weight, r.pop) } else { Value::Null },
                     "maxLagMs": if popped { opt_int(r.max_lag_all) } else { Value::Null },
-                    "bucketMinutes": win.bucket_min,
+                    "bucketMinutes": self.filters.win.bucket_min,
                     "bucketTime": to_char_s(bucket),
                 })
-            })
-            .collect(),
-    )
+                .to_string()
+            }),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -873,37 +1129,40 @@ impl LagRow {
 
 /// Visit the `queen.queue_lag_metrics` rows a procedure's
 /// `WHERE bucket_time >= from AND bucket_time <= to` and `JOIN queen.queues`
-/// keep: every [`QueueRow`] of the window whose queue resolves, with the churn
-/// of its minute folded in (the partition triggers upsert into the same
-/// `(bucket_time, queue_id)` row), then every churn-only minute as a row of
-/// its own (counters and `parked_count` 0, as the trigger inserts it).
-/// `f(minute_us, queue_index, row)`.
+/// keep of a slice: the [`QueueRow`]s of every node, merged, whose queue
+/// resolves, with the churn of their minute folded in (the partition triggers
+/// upsert into the same `(bucket_time, queue_id)` row), then every churn-only
+/// minute as a row of its own (counters and `parked_count` 0, as the trigger
+/// inserts it). `f(minute_us, queue, row)`.
 fn for_each_lag_row(
-    rows: &[QueueRow],
-    churn: &[ChurnRow],
+    slice: &mut Slice,
     win: &Window,
-    ix: &QueueIndex,
+    queues: &Catalog,
     mut f: impl FnMut(i64, usize, &LagRow),
 ) {
     let mut lifecycle: HashMap<(i64, usize), (i64, i64)> = HashMap::new();
-    for c in churn {
+    for c in &slice.churn {
         if !win.contains(c.bucket_us) {
             continue;
         }
-        if let Some(q) = ix.resolve_bucket(&c.queue, c.bucket_us) {
+        if let Some(q) = queues.resolve_bucket(&c.queue, c.bucket_us) {
             let e = lifecycle.entry((c.bucket_us, q)).or_default();
             e.0 = e.0.saturating_add(c.created);
             e.1 = e.1.saturating_add(c.deleted);
         }
     }
-    for r in rows {
+    let rows = slice
+        .nodes
+        .iter_mut()
+        .flat_map(|n| std::mem::take(&mut n.queue));
+    for r in merge_queue_rows(rows) {
         if !win.contains(r.bucket_us) {
             continue;
         }
-        let Some(q) = ix.resolve_bucket(&r.queue, r.bucket_us) else {
+        let Some(q) = queues.resolve_bucket(&r.queue, r.bucket_us) else {
             continue;
         };
-        let mut row = LagRow::of(r);
+        let mut row = LagRow::of(&r);
         if let Some((created, deleted)) = lifecycle.remove(&(r.bucket_us, q)) {
             row.created = created;
             row.deleted = deleted;
@@ -1002,61 +1261,6 @@ fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
         (Some(x), Some(y)) => Some(x.max(y)),
         (x, None) => x,
         (None, y) => y,
-    }
-}
-
-/// The tenant's queues by name. A second queue of the same name is ignored
-/// (`queen.queues` is unique on (tenant, name)).
-struct QueueIndex<'a> {
-    metas: Vec<&'a QueueMeta>,
-    /// Position of each kept queue in the caller's slice.
-    pos: Vec<usize>,
-    by_name: HashMap<&'a str, usize>,
-}
-
-impl<'a> QueueIndex<'a> {
-    fn new(metas: impl IntoIterator<Item = &'a QueueMeta>) -> QueueIndex<'a> {
-        let mut ix = QueueIndex {
-            metas: Vec::new(),
-            pos: Vec::new(),
-            by_name: HashMap::new(),
-        };
-        for (p, m) in metas.into_iter().enumerate() {
-            if let std::collections::hash_map::Entry::Vacant(v) = ix.by_name.entry(m.name.as_str())
-            {
-                v.insert(ix.metas.len());
-                ix.metas.push(m);
-                ix.pos.push(p);
-            }
-        }
-        ix
-    }
-
-    fn len(&self) -> usize {
-        self.metas.len()
-    }
-
-    fn meta(&self, q: usize) -> Option<&'a QueueMeta> {
-        self.metas.get(q).copied()
-    }
-
-    fn name(&self, q: usize) -> &'a str {
-        self.meta(q).map_or("", |m| m.name.as_str())
-    }
-
-    /// The queue a minute row of `name` belongs to: the current queue of that
-    /// name, unless the minute precedes its creation minute.
-    fn resolve_bucket(&self, name: &str, bucket_us: i64) -> Option<usize> {
-        let &q = self.by_name.get(name)?;
-        let m = self.meta(q)?;
-        (bucket_us >= trunc_us(m.created_us, US_PER_MIN)).then_some(q)
-    }
-
-    /// The queue an event of `name` at `at_us` belongs to.
-    fn resolve_at(&self, name: &str, at_us: i64) -> Option<usize> {
-        let &q = self.by_name.get(name)?;
-        let m = self.meta(q)?;
-        (at_us >= m.created_us).then_some(q)
     }
 }
 
@@ -1173,6 +1377,21 @@ impl Window {
 
     fn floor(&self, t_us: i64) -> i64 {
         floor_bucket(t_us, self.bucket_min)
+    }
+
+    /// The nominal bucket width.
+    fn step(&self) -> i64 {
+        self.bucket_min * US_PER_MIN
+    }
+
+    /// The window [`Window::contains`] is about; empty when `to` is before
+    /// `from`.
+    fn span(&self) -> Span {
+        Span {
+            from_us: self.from_us,
+            to_us: self.to_us.saturating_add(1),
+            bucket_minutes: self.bucket_min,
+        }
     }
 
     /// `{from, to}` as `to_char(... 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`.
@@ -1494,8 +1713,136 @@ fn round_half_away(n: i128, d: i128) -> i128 {
     }
 }
 
+/// The answers over rows handed in as they are, without the node ids that only
+/// a gathered answer has. A filter that does not parse is the
+/// `{"error": ...}` body.
+#[cfg(test)]
+pub(crate) mod whole {
+    use super::super::gather::{in_one_slice, Rows};
+    use super::*;
+
+    fn idle(queues: &[QueueMeta]) -> Catalog {
+        let now = |m: &QueueMeta| QueueNow {
+            meta: m.clone(),
+            ..Default::default()
+        };
+        Catalog::new(queues.iter().map(now).collect())
+    }
+
+    fn of_queue_rows(rows: &[QueueRow]) -> Rows {
+        Rows {
+            queue: rows.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// Without its `backlog`: that is [`backlog_json`].
+    pub(crate) fn queue_ops_json(
+        filters: &Map<String, Value>,
+        now_us: i64,
+        rows: &[QueueRow],
+        churn: &[ChurnRow],
+        queues: &[QueueMeta],
+    ) -> Value {
+        match QueueFilters::of(filters, now_us) {
+            Ok(f) => {
+                let fold = QueueOpsFold::new(f, idle(queues));
+                let mut v = in_one_slice(fold, of_queue_rows(rows), churn.to_vec());
+                assert_eq!(v["backlog"], json!([]));
+                v.as_object_mut().expect("an object").remove("backlog");
+                v
+            }
+            Err(e) => sp_error(e),
+        }
+    }
+
+    pub(crate) fn backlog_json(
+        filters: &Map<String, Value>,
+        now_us: i64,
+        rows: &[BacklogRow],
+    ) -> Value {
+        let rows = Rows {
+            backlog: rows.to_vec(),
+            ..Default::default()
+        };
+        match QueueFilters::of(filters, now_us) {
+            Ok(f) => {
+                let fold = QueueOpsFold::new(f, Catalog::default());
+                in_one_slice(fold, rows, Vec::new())["backlog"].take()
+            }
+            Err(_) => Value::Null,
+        }
+    }
+
+    pub(crate) fn parked_replicas_json(
+        filters: &Map<String, Value>,
+        now_us: i64,
+        rows: &[ParkedRow],
+    ) -> Value {
+        let rows = Rows {
+            parked: rows.to_vec(),
+            ..Default::default()
+        };
+        match QueueFilters::of(filters, now_us) {
+            Ok(f) => in_one_slice(ParkedFold::new(f), rows, Vec::new()),
+            Err(e) => sp_error(e),
+        }
+    }
+
+    pub(crate) fn workload_json(
+        filters: &Map<String, Value>,
+        now_us: i64,
+        rows: &[QueueRow],
+        churn: &[ChurnRow],
+        queues: &[QueueNow],
+    ) -> Result<Value, String> {
+        match WorkloadFilters::of(filters, now_us) {
+            Ok(f) => {
+                let fold = WorkloadFold::new(f, Catalog::new(queues.to_vec()));
+                Ok(in_one_slice(fold, of_queue_rows(rows), churn.to_vec()))
+            }
+            Err(e) if e == BAD_GROUP_BY => Err(e),
+            Err(e) => Ok(sp_error(e)),
+        }
+    }
+
+    pub(crate) fn queue_lag_json(
+        from: Option<&str>,
+        to: Option<&str>,
+        queue: Option<&str>,
+        now_us: i64,
+        rows: &[QueueRow],
+        churn: &[ChurnRow],
+        queues: &[QueueMeta],
+    ) -> Value {
+        let filters: Map<String, Value> = [("from", from), ("to", to), ("queue", queue)]
+            .into_iter()
+            .filter_map(|(k, v)| Some((k.to_string(), Value::from(v?))))
+            .collect();
+        match QueueFilters::of_lag(&filters, now_us) {
+            Ok(f) => {
+                let fold = QueueLagFold::new(f, idle(queues));
+                in_one_slice(fold, of_queue_rows(rows), churn.to_vec())
+            }
+            Err(e) => sp_error(e),
+        }
+    }
+
+    pub(crate) fn retention_json(
+        filters: &Map<String, Value>,
+        now_us: i64,
+        rows: &[RetentionRow],
+        queues: &[QueueMeta],
+    ) -> Result<Value, String> {
+        super::retention_json(filters, now_us, rows, &idle(queues))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // Named, because the view itself has this name too.
+    use super::whole::retention_json;
+    use super::whole::*;
     use super::*;
 
     fn ts(s: &str) -> i64 {
@@ -1770,7 +2117,7 @@ mod tests {
             .map(|i| to_char_s(ts("2026-09-24T09:30:00Z") + i * US_PER_MIN))
             .collect();
         assert_eq!(
-            workload_json(&none, now(), &[], &[], &[], &[]),
+            workload_json(&none, now(), &[], &[], &[]),
             Ok(json!({
                 "timeRange": last_hour(), "bucketMinutes": 1, "groupBy": "namespace",
                 "buckets": axis, "rows": [], "tenant": {},
@@ -1785,10 +2132,7 @@ mod tests {
             json!({ "error": "invalid input syntax for type timestamp with time zone: \"nope\"" });
         assert_eq!(queue_ops_json(&bad, now(), &[], &[], &[]), err);
         assert_eq!(parked_replicas_json(&bad, now(), &[]), err);
-        assert_eq!(
-            workload_json(&bad, now(), &[], &[], &[], &[]),
-            Ok(err.clone())
-        );
+        assert_eq!(workload_json(&bad, now(), &[], &[], &[]), Ok(err.clone()));
         assert_eq!(retention_json(&bad, now(), &[], &[]), Ok(err.clone()));
         assert_eq!(
             queue_lag_json(Some("nope"), None, None, now(), &[], &[], &[]),
@@ -1797,7 +2141,7 @@ mod tests {
         // The handlers' 400 comes before the procedure runs.
         let both = filters(&[("from", "nope"), ("groupBy", "Queue")]);
         assert_eq!(
-            workload_json(&both, now(), &[], &[], &[], &[]),
+            workload_json(&both, now(), &[], &[], &[]),
             Err("bad groupBy".into())
         );
         assert_eq!(
@@ -1979,7 +2323,7 @@ mod tests {
             meta: meta("a", None, None),
             ..Default::default()
         }];
-        let w = workload_json(&f, now(), &rows, &[], &[], &q).expect("200");
+        let w = workload_json(&f, now(), &rows, &[], &q).expect("200");
         let axis = w["buckets"].as_array().cloned().unwrap_or_default();
         assert_eq!(axis.len(), 33);
         assert_eq!(axis.first(), Some(&json!("2026-09-16T10:00:00Z")));
@@ -2135,7 +2479,7 @@ mod tests {
     #[test]
     fn workload_matches_the_rollup_contract() {
         let (queues, rows, lifecycle) = ops_tenant();
-        let v = workload_json(&ops_window(), now(), &rows, &lifecycle, &[], &queues).expect("200");
+        let v = workload_json(&ops_window(), now(), &rows, &lifecycle, &queues).expect("200");
         assert_eq!(v["groupBy"], json!("namespace"));
         assert_eq!(v["bucketMinutes"], json!(1));
         assert_eq!(v["buckets"].as_array().map(Vec::len), Some(46));
@@ -2238,7 +2582,6 @@ mod tests {
                 now(),
                 &rows,
                 &lifecycle,
-                &[],
                 &queues,
             )
         };
@@ -2473,7 +2816,7 @@ mod tests {
                 ..qrow("2026-09-09T08:05:00Z", "kafka.topic")
             },
         ]));
-        let v = workload_json(&ops_window(), now(), &rows, &lifecycle, &[], &queues).expect("200");
+        let v = workload_json(&ops_window(), now(), &rows, &lifecycle, &queues).expect("200");
         let t = &v["tenant"];
         assert_eq!(t["window"]["fetchMessages"], json!(1500));
         // The deliveries and their lag are the pops' alone.
@@ -2557,7 +2900,6 @@ mod tests {
                 now(),
                 &rows,
                 &lifecycle,
-                &[],
                 &queues,
             )
             .expect("200")

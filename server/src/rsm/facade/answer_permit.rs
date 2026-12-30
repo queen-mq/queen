@@ -38,6 +38,68 @@ pub async fn reserve(ctx: &super::ReqCtx, bytes: usize) -> Result<Option<Permit>
         })
 }
 
+/// How often a read that waits for spare room asks for it again.
+const SPARE_EVERY: Duration = Duration::from_millis(20);
+
+/// Room for a read that can wait: only what is free now, and only while a
+/// quarter of the budget stays free for the others. The dashboard's reads take
+/// theirs here. They hold much more than a pop does, and in the budget's queue
+/// one of them at the head would hold up every pop behind it.
+pub fn spare(budget: &ByteBudget, bytes: u64) -> Option<Permit> {
+    let p = budget.try_acquire(usize::try_from(bytes).ok()?)?;
+    // Looked at after the taking, so two reads at once cannot both pass.
+    let s = budget.stats();
+    // Fewer bytes than asked: memory is short, and the budget hands out less
+    // than this now.
+    (p.bytes() >= bytes && s.held_bytes <= s.room_bytes / 4 * 3).then_some(p)
+}
+
+/// [`spare`] room, asked for again until `wait` is over, then `429`. The
+/// caller holds no room of this budget while it waits.
+pub async fn spare_within(
+    budget: &ByteBudget,
+    bytes: u64,
+    wait: Duration,
+) -> Result<Permit, super::RsmError> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if let Some(p) = spare(budget, bytes) {
+            return Ok(p);
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(no_spare(budget));
+        }
+        tokio::time::sleep(SPARE_EVERY.min(left)).await;
+    }
+}
+
+/// [`spare_within`] for a thread that may block.
+pub fn spare_within_blocking(
+    budget: &ByteBudget,
+    bytes: u64,
+    wait: Duration,
+) -> Result<Permit, super::RsmError> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if let Some(p) = spare(budget, bytes) {
+            return Ok(p);
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(no_spare(budget));
+        }
+        std::thread::sleep(SPARE_EVERY.min(left));
+    }
+}
+
+fn no_spare(budget: &ByteBudget) -> super::RsmError {
+    budget.note_refused();
+    super::RsmError::Overloaded {
+        retry_after_s: crate::memguard::retry_after_s(),
+    }
+}
+
 /// What a read on a blocking thread holds of the answers budget, grown in
 /// steps as it reads (2.12): a read whose limit is far above what it finds
 /// (a 16 MiB page of small rows, a fetch allowed 50 MiB that finds 2 KB)
@@ -158,5 +220,74 @@ pub fn body_bytes(body: String, permit: Option<Arc<Permit>>) -> bytes::Bytes {
     match permit {
         Some(p) => bytes::Bytes::from_owner(Held(body, p)),
         None => bytes::Bytes::from(body),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KIB: u64 = 1 << 10;
+
+    /// A dashboard read that waits for room is not in the budget's queue: a pop
+    /// behind it that needs less gets what is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_dashboard_read_does_not_hold_up_a_pop() {
+        let budget = ByteBudget::new("t", KIB * KIB);
+        let other = budget.try_acquire(600 << 10).expect("room");
+        let read = tokio::spawn({
+            let budget = budget.clone();
+            async move { spare_within(&budget, 400 * KIB, Duration::from_secs(20)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !read.is_finished(),
+            "with it the others would have too little"
+        );
+        let pop = budget.acquire(200 << 10, Duration::from_millis(100)).await;
+        drop(pop.expect("a pop takes the free room at once"));
+        drop(other);
+        let got = read.await.expect("no panic").expect("its room is free now");
+        assert_eq!(got.bytes(), 400 * KIB);
+        assert_eq!(budget.stats().refused_total, 0);
+    }
+
+    #[test]
+    fn spare_room_leaves_a_quarter_for_the_others() {
+        let budget = ByteBudget::new("t", KIB * KIB);
+        let first = spare(&budget, 500 * KIB).expect("half is free");
+        assert!(spare(&budget, 269 * KIB).is_none());
+        assert_eq!(budget.stats().held_bytes, 500 * KIB, "it took nothing");
+        let second = spare(&budget, 268 * KIB).expect("up to three quarters");
+        assert!(spare(&budget, 1).is_none());
+        let pop = budget.try_acquire(256 << 10);
+        assert!(pop.is_some_and(|p| p.bytes() == 256 * KIB), "a pop's");
+        drop((first, second));
+
+        // While memory is short the budget hands out less, and so does this.
+        budget.set_room(512 * KIB);
+        assert!(
+            spare(&budget, 600 * KIB).is_none(),
+            "no part of what it needs"
+        );
+        assert!(spare(&budget, 385 * KIB).is_none());
+        assert!(spare(&budget, 384 * KIB).is_some());
+    }
+
+    #[test]
+    fn a_read_that_gets_no_spare_room_is_told_to_come_back() {
+        let budget = ByteBudget::new("t", KIB * KIB);
+        let other = budget.try_acquire(900 << 10).expect("room");
+        let wait = Duration::from_millis(50);
+        let began = std::time::Instant::now();
+        let got = spare_within_blocking(&budget, 100 * KIB, wait);
+        assert!(matches!(
+            got,
+            Err(super::super::RsmError::Overloaded { .. })
+        ));
+        assert!(began.elapsed() >= wait);
+        assert_eq!(budget.stats().refused_total, 1);
+        drop(other);
+        assert!(spare_within_blocking(&budget, 100 * KIB, Duration::ZERO).is_ok());
     }
 }
