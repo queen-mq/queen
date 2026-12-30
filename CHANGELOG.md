@@ -3,6 +3,23 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
+## Unreleased
+
+**queenctl: `apply` shows what it changes, and refuses the file that breaks a queue by silence.** An
+option that a manifest leaves out goes back to its default, and nothing said so: a file without
+`encryptionEnabled` turned off the encryption of an encrypted queue and answered `applied`. Now
+`apply` reads every document and the broker's queues before the first write, and prints each option
+that changes. `--dry-run` stops there. It refuses, with nothing written, a manifest that weakens
+`encryptionEnabled`, the S3 sink's hold or a reading queue's `from` only by not mentioning it, a
+retention window without `retentionEnabled`, and the mistakes that the file or the queue list shows.
+A file is still not one transaction: on a failure in the middle `apply` lists what is applied and
+what is not.
+
+What a script may notice: `apply --dry-run` needs the broker, prints another text and exits 4 when
+nothing changes; a document without a `name` and a queue described twice are errors. A manifest may
+also set `ttl`, `minPopWaitTime`, `retentionSinkHold` and `retentionSinkHoldMaxSeconds`. The help was
+wrong: turning dead-lettering off takes `dlqAfterMaxRetries: false` too.
+
 ## 2.12.3 - 2026-12-11
 
 **Upgrading from 2.12.2: the broker needs nothing.** Its code is 2.12.2's with the version moved

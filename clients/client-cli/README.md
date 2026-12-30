@@ -136,6 +136,75 @@ All of them work normally when the context points straight at a broker.
 
 Run `queenctl <command> --help` for full flag descriptions.
 
+### Queues from a file: `apply`
+
+`queenctl apply -f queues.yaml` makes each queue what its document says. A
+document is the queue's whole configuration, so an option it leaves out goes back
+to its default:
+
+```yaml
+kind: Queue
+name: orders
+namespace: billing
+config:
+  leaseTime: 60
+  retryLimit: 5
+  encryptionEnabled: true
+  retentionEnabled: true
+  retentionSeconds: 604800
+---
+# a reading queue: it takes from orders the messages that match;
+# retention and encryption are set on orders, not here
+kind: Queue
+name: orders-paid
+namespace: billing
+config:
+  from: orders
+  where: data.status = 'paid'
+  partitionBy: data.customerId
+```
+
+Before the first write `apply` prints what changes, and `--dry-run` stops there:
+
+```text
+$ queenctl apply -f queues.yaml --dry-run
+Queue "orders": changes
+  retryLimit: 3 -> 5
+  dedupWindowSeconds: 86400 -> 3600 (not in the manifest: the default)
+Queue "orders-paid": new
+  namespace: "billing"
+  from: "orders where data.status = 'paid'"
+  partitionBy: "data.customerId"
+[dry-run] nothing was sent
+```
+
+In a CI job, branch on the exit code of the dry run. A real apply exits 0 whether
+or not something changed.
+
+```bash
+code=0
+queenctl apply -f queues.yaml --dry-run || code=$?   # a job with `set -e` stops at a bare 4
+case $code in
+  0) echo "applying this file changes something" ;;
+  4) echo "the broker already matches it" ;;
+  *) exit 1 ;;   # 1: a bad or refused manifest, 2: the broker
+esac
+```
+
+- A manifest that weakens a queue only by not mentioning an option, such as
+  `encryptionEnabled` or `retentionSinkHold`, is refused: exit 1, nothing written.
+  The message says what to write to keep the option, or to turn it off on purpose.
+- A file is not a transaction. If the broker refuses a document in the middle,
+  `apply` stops, exits 2 and lists what is applied and what is not.
+- `seek-to` and `start: all` act at every run. `start: all` and `seek-to: beginning`
+  deliver old messages again, `seek-to: end` skips what the group has not read. Take
+  them out of a file that a job applies at every merge.
+- Nothing locks the queues between the read and the writes: run one apply at a
+  time.
+
+Everything it refuses, the `-o json` document and the history of a reading queue
+are in the [reference](https://queenmq.com/reference/queenctl/#apply-a-manifest).
+
 ### Not in queenctl: key/value and timers
 
 Said here rather than left out, because an omission reads as an oversight. The broker's key/value
@@ -166,17 +235,18 @@ Auto-detects: table for TTY, JSON for pipes. Override with `-o`:
 - `-o yaml`
 - `-o jsonpath=.queues[0].name` (kubectl-style)
 
-`tail` always emits NDJSON regardless of `-o` so pipelines compose.
+`tail` always emits NDJSON regardless of `-o` so pipelines compose. `apply` prints
+text unless `-o` is given, in a pipe too.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | User error (bad flag, bad input, missing arg) |
+| 1 | User error (bad flag, bad input, missing arg, a manifest `apply` refuses) |
 | 2 | Server error / unreachable |
 | 3 | Auth error |
-| 4 | Successful no-op (empty pop, no DLQ messages, etc.) |
+| 4 | Successful no-op (empty pop, no DLQ messages, `apply --dry-run` with nothing to change, etc.) |
 
 ## Shell completion
 

@@ -45,8 +45,8 @@ func runQueenctl(t *testing.T, server string, args ...string) error {
 	return rootCmd.ExecuteContext(context.Background())
 }
 
-// captureConfigure answers every POST /api/v1/configure with a plausible echo
-// and records the bodies it was sent.
+// captureConfigure is a broker with no queues: it answers every POST
+// /api/v1/configure with a plausible echo and records the bodies it was sent.
 func captureConfigure(t *testing.T) (*httptest.Server, *[]map[string]any) {
 	t.Helper()
 	var bodies []map[string]any
@@ -59,6 +59,10 @@ func captureConfigure(t *testing.T) (*httptest.Server, *[]map[string]any) {
 			bodies = append(bodies, body)
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == queuesPath {
+			_, _ = w.Write([]byte(`{"queues":[]}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"configured":true,"queue":"orders","options":{}}`))
 	}))
 	t.Cleanup(srv.Close)

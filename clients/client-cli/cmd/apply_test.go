@@ -38,9 +38,10 @@ config:
   retryLimit: 5
   maxSize: 100000
   deadLetterQueue: false
+  dlqAfterMaxRetries: false
 `
 
-func decodeManifest(t *testing.T, src string) applyDoc {
+func decodeDoc(t *testing.T, src string) applyDoc {
 	t.Helper()
 	dec := yaml.NewDecoder(bytes.NewReader([]byte(src)))
 	dec.KnownFields(true)
@@ -55,7 +56,7 @@ func decodeManifest(t *testing.T, src string) applyDoc {
 // fails if the block bound nothing at all.
 func configOf(t *testing.T, src string) map[string]interface{} {
 	t.Helper()
-	doc := decodeManifest(t, src)
+	doc := decodeDoc(t, src)
 	if doc.Config == nil {
 		t.Fatal("the config block bound nothing at all")
 	}
@@ -91,7 +92,7 @@ func assertOptions(t *testing.T, got map[string]interface{}, want map[string]int
 }
 
 func TestApplyBindsTheManifestItsHelpPrints(t *testing.T) {
-	doc := decodeManifest(t, helpManifest)
+	doc := decodeDoc(t, helpManifest)
 
 	if doc.Kind != "Queue" || doc.Name != "orders" ||
 		doc.Namespace != "billing" || doc.Task != "ingest" {
@@ -102,7 +103,7 @@ func TestApplyBindsTheManifestItsHelpPrints(t *testing.T) {
 	}
 	assertOptions(t, doc.Config.opts, map[string]interface{}{
 		"leaseTime": 60, "retryLimit": 5, "maxSize": 100000,
-		"deadLetterQueue": false,
+		"deadLetterQueue": false, "dlqAfterMaxRetries": false,
 	})
 
 	// And it is genuinely the help's manifest: the example is indented two
@@ -115,7 +116,8 @@ func TestApplyBindsTheManifestItsHelpPrints(t *testing.T) {
 	}
 }
 
-// Every field of QueueConfig, in the camelCase the API and the help both use.
+// Every field of QueueConfig, and the four options it leaves to Option(), in the
+// camelCase the API and the help both use.
 // A field added to the SDK without a yaml tag must not be able to slip past
 // this: the vocabulary apply accepts IS QueueConfig's tagged field set, read
 // off the struct at run time, so a missing tag turns the key an operator writes
@@ -135,6 +137,10 @@ config:
   completedRetentionSeconds: 3600
   maxWaitTimeSeconds: 604800
   dedupWindowSeconds: 600
+  minPopWaitTime: 50
+  ttl: 7200
+  retentionSinkHold: default
+  retentionSinkHoldMaxSeconds: 86400
   retentionEnabled: true
   deadLetterQueue: true
   dlqAfterMaxRetries: true
@@ -149,6 +155,7 @@ config:
 		"delayedProcessing": 30, "windowBuffer": 15, "maxSize": 100000,
 		"retentionSeconds": 86400, "completedRetentionSeconds": 3600,
 		"maxWaitTimeSeconds": 604800, "dedupWindowSeconds": 600, "retentionEnabled": true,
+		"minPopWaitTime": 50, "ttl": 7200, "retentionSinkHold": "default", "retentionSinkHoldMaxSeconds": 86400,
 		"deadLetterQueue": true, "dlqAfterMaxRetries": true, "encryptionEnabled": true,
 		"from": queen.ReadFrom("orders-raw"), "where": "data.kind = 'paid'",
 		"partitionBy": "data.customerId", "start": "all",
@@ -206,7 +213,7 @@ func TestApplyBindsAnExplicitNullAsNull(t *testing.T) {
 
 // An empty block is a manifest that asks for the defaults, and says so.
 func TestApplyAcceptsAnEmptyConfigBlock(t *testing.T) {
-	doc := decodeManifest(t, "kind: Queue\nname: orders\nconfig: {}\n")
+	doc := decodeDoc(t, "kind: Queue\nname: orders\nconfig: {}\n")
 	if doc.Config == nil {
 		t.Fatal("an empty config block should still bind a block")
 	}
@@ -266,7 +273,7 @@ func TestApplyRefusesAMalformedConfigBlock(t *testing.T) {
 // The ConsumerGroup half of the same stream still decodes with KnownFields on —
 // its hyphenated key has a tag of its own and must not become a parse error.
 func TestApplyStillBindsAConsumerGroupDocument(t *testing.T) {
-	doc := decodeManifest(t, "kind: ConsumerGroup\nname: analyzer\nqueue: orders\nseek-to: beginning\n")
+	doc := decodeDoc(t, "kind: ConsumerGroup\nname: analyzer\nqueue: orders\nseek-to: beginning\n")
 	if doc.Kind != "ConsumerGroup" || doc.Queue != "orders" || doc.SeekTo != "beginning" {
 		t.Fatalf("consumer group document bound to %+v", doc)
 	}
