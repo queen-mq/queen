@@ -6,8 +6,8 @@
 //! answered 20 points for every minute.
 //!
 //! An answer to a dashboard read can be megabytes long, and most of it is a
-//! list that is only put after the other groups'. That stays text
-//! ([`join_texts`]).
+//! list that is only put after those of the other sub-clusters. That stays
+//! text ([`join_texts`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,7 +60,7 @@ pub(super) fn merge_answers(mut answers: Vec<Value>) -> Option<Value> {
     Some(merged)
 }
 
-/// The answers of several groups to one read, joined.
+/// The answers of several sub-clusters to one read, joined.
 pub(super) struct Joined<'a> {
     /// All of it but [`Joined::lists`]: an empty list when each answer is a
     /// list itself.
@@ -131,9 +131,9 @@ fn write_items(items: &[&str], out: &mut dyn FnMut(&str)) {
 const VALUES: u64 = 12;
 
 /// What [`merge_answers`] says of these answers to a dashboard read. A list
-/// that it only puts after the one of the group before stays text: as values it
-/// would take many times as much. The rest becomes values, paid from `budget`
-/// on top of what the answers hold of it.
+/// that it only puts after the one of the sub-cluster before stays text: as
+/// values it would take many times as much. The rest becomes values, paid from
+/// `budget` on top of what the answers hold of it.
 pub(super) fn join_texts<'a>(
     answers: &'a [ApiOut],
     budget: &ByteBudget,
@@ -458,9 +458,9 @@ mod tests {
         assert!(b[0]["bucket"].as_str() < b[3]["bucket"].as_str());
     }
 
-    /// What each group answers about `minutes` minutes, for every dashboard
-    /// read of all groups. Each has one queue, whose name is full of what JSON
-    /// is made of.
+    /// What each sub-cluster answers about `minutes` minutes, for every
+    /// dashboard read. Each has one queue, whose name is full of what JSON is
+    /// made of.
     fn answers(minutes: i64) -> Vec<(&'static str, Vec<Value>)> {
         let (f, now) = (Map::new(), T0 + minutes * MIN);
         let name = |g: usize| format!("q{g}],\"[{{\\ }},");
@@ -634,7 +634,7 @@ mod tests {
                     }
                     let mut bodies = bodies.clone();
                     bodies[g] = other.into();
-                    check(&format!("{view}, group {g} says {other}"), &bodies);
+                    check(&format!("{view}, sub-cluster {g} says {other}"), &bodies);
                 }
                 let Some(all) = answers[g].as_object() else {
                     continue;
@@ -647,7 +647,10 @@ mod tests {
                     };
                     let mut bodies = bodies.clone();
                     bodies[g] = Value::Object(o).to_string();
-                    check(&format!("{view}, group {g}: {key} is {value:?}"), &bodies);
+                    check(
+                        &format!("{view}, sub-cluster {g}: {key} is {value:?}"),
+                        &bodies,
+                    );
                 }
             }
         }

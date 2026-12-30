@@ -2186,8 +2186,8 @@ pub(super) type Parts = Vec<(usize, Result<ApiOut, RsmError>)>;
 /// of it did not find. Then twice as long each time.
 const ROOM_WAIT: Duration = Duration::from_millis(50);
 
-/// What `ctx` asks each group for its part of a list with. The last tenth of the
-/// time is for what comes after the parts.
+/// What `ctx` asks each sub-cluster for its part of a list with. The last tenth
+/// of the time is for what comes after the parts.
 pub(super) fn for_parts(ctx: &ReqCtx) -> ReqCtx {
     let time = ctx.deadline.remaining();
     ReqCtx {
@@ -2996,8 +2996,8 @@ impl GroupRouter {
         read_with_room(&req, parts.deadline, ask, join).await
     }
 
-    /// Every group's part of a list. One whose part does not fit the others is
-    /// asked again.
+    /// Every sub-cluster's part of a list. One whose part does not fit the
+    /// others is asked again.
     async fn ask_everywhere(&self, parts: &ReqCtx, req: &ApiReq) -> Parts {
         let order = self.group_order(&parts.tenant);
         use futures_util::future::join_all;
@@ -3029,7 +3029,7 @@ impl GroupRouter {
         answers
     }
 
-    /// One answer made of every group's part of a list.
+    /// One answer made of every sub-cluster's part of a list.
     async fn join_everywhere(
         &self,
         ctx: &ReqCtx,
