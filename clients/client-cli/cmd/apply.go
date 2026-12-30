@@ -286,8 +286,9 @@ Before it writes, apply reads every document and every queue, and prints what
 changes: each option with its current and its new value, and which ones change
 only because the manifest leaves them out. --dry-run stops there. It exits 0 when
 applying would change something and 4 when it would not. A ConsumerGroup document
-always counts as a change, because a seek moves the group every time, and so does
-'start: all', because every apply reads the history of the sources again.
+always counts as a change, because a seek moves the group every time. 'start: all'
+counts when the file names a source that the queue does not read yet: its history
+is read once, and the line can stay in the file.
 
 It refuses a manifest, exit 1 and nothing written, that turns off a protection
 only by not mentioning it: encryptionEnabled, retentionSinkHold, a
@@ -415,7 +416,7 @@ message, so on a new broker the ConsumerGroup document above stops the apply.`,
 				// Cancelled between two documents: this one was never sent.
 				return done(stoppedAt(plan, err))
 			}
-			catchingUp, err := applyOne(ctx, c, doc.applyDoc)
+			catchingUp, err := applyOne(ctx, c, doc)
 			if err != nil {
 				doc.status = statusFailed
 				return done(stoppedAt(plan, err))
@@ -441,7 +442,7 @@ message, so on a new broker the ConsumerGroup document above stops the apply.`,
 
 // applyOne writes one document. catchingUp: it is a reading queue, and the broker
 // answered before it had read all the history of its sources.
-func applyOne(ctx context.Context, c *sdk.Client, doc applyDoc) (catchingUp bool, err error) {
+func applyOne(ctx context.Context, c *sdk.Client, doc *plannedDoc) (catchingUp bool, err error) {
 	if doc.Kind == kindConsumerGroup {
 		if _, err := c.A.SeekConsumerGroup(ctx, doc.Name, doc.Queue, doc.seek); err != nil {
 			return false, fmt.Errorf("seek %s/%s: %w", doc.Name, doc.Queue, err)
@@ -472,6 +473,9 @@ func applyOne(ctx context.Context, c *sdk.Client, doc applyDoc) (catchingUp bool
 	// their defaults.
 	if doc.Config != nil {
 		for _, k := range doc.Config.keys {
+			if k == "start" && doc.Config.opts[k] == "all" && !doc.readsHistory {
+				continue // no source to read the history of (compareRoute)
+			}
 			op = op.Option(k, doc.Config.opts[k])
 		}
 	}

@@ -196,9 +196,10 @@ esac
   The message says what to write to keep the option, or to turn it off on purpose.
 - A file is not a transaction. If the broker refuses a document in the middle,
   `apply` stops, exits 2 and lists what is applied and what is not.
-- `seek-to` and `start: all` act at every run. `start: all` and `seek-to: beginning`
-  deliver old messages again, `seek-to: end` skips what the group has not read. Take
-  them out of a file that a job applies at every merge.
+- `seek-to` acts at every run: `seek-to: beginning` delivers old messages again,
+  `seek-to: end` skips what the group has not read. Take it out of a file that a job
+  applies at every merge. `start: all` can stay: the history of a source is read once,
+  when the file adds it.
 - Nothing locks the queues between the read and the writes: run one apply at a
   time.
 

@@ -106,9 +106,12 @@ type plannedDoc struct {
 	problems []string
 	// holds: the queue waits for the S3 sink, and the manifest does not write
 	// that it stops.
-	holds  bool
-	note   string
-	status string
+	holds bool
+	// readsHistory: the manifest says `start: all` and names a source that the
+	// queue does not read yet.
+	readsHistory bool
+	note         string
+	status       string
 }
 
 // optionChange is one option that ends up with another value. A nil current is
@@ -287,9 +290,10 @@ func (p *plannedDoc) compare(row map[string]any) {
 	switch {
 	case written["from"] == nil:
 	case route["catchingUp"] == true:
-		// The broker goes on from where it got to at a merge only. It refuses a
-		// replacement without `start: all`, and starts over at one with it.
-		p.problems = append(p.problems, p.stillReading()+". Then apply again, without start: all unless the manifest adds a source")
+		// Brokers up to 2.12.3 lose the place the reading got to at a replacement:
+		// they refuse one without `start: all`, and start over at one with it.
+		// Nothing they answer tells them from the later ones.
+		p.problems = append(p.problems, p.stillReading()+". Then apply again")
 	case !alreadyReads && held > 0:
 		p.problems = append(p.problems, "it holds messages, and a reading queue starts empty: use another name")
 	}
@@ -340,8 +344,10 @@ func (p *plannedDoc) compare(row map[string]any) {
 
 // compareRoute adds what makes a reading queue: `from`, with the conditions of
 // each source, and `partitionBy`. `start: all` is not a state the queue keeps
-// but an order, like a seek: after a replacement the broker takes any source for
-// a new one, and reads its history again at every apply. So it always shows.
+// but an order: read the history of the sources this call adds. It shows when
+// there is one, and is left out of the request when there is none, because
+// brokers up to 2.12.3 read the history of every source again at each
+// replacement that has it.
 func (p *plannedDoc) compareRoute(row, written map[string]any) {
 	var current, next, currentBy any
 	route := output.AsMap(row["route"])
@@ -349,8 +355,15 @@ func (p *plannedDoc) compareRoute(row, written map[string]any) {
 	if len(currentSources) > 0 {
 		current, currentBy = sourcesText(currentSources), route["partitionBy"]
 	}
+	reads := map[any]bool{}
+	for _, s := range currentSources {
+		reads[output.AsMap(s)["queue"]] = true
+	}
 	var nextSources []any
 	for _, s := range p.sources() {
+		if written["start"] == "all" && !reads[s.Queue] {
+			p.readsHistory = true
+		}
 		if s.Where == nil {
 			s.Where = written["where"]
 		}
@@ -374,7 +387,7 @@ func (p *plannedDoc) compareRoute(row, written map[string]any) {
 	if currentBy != nextBy && (inManifest || currentBy != nil) {
 		p.changes = append(p.changes, optionChange{key: "partitionBy", current: currentBy, next: nextBy, omitted: !inManifest})
 	}
-	if written["start"] == "all" {
+	if p.readsHistory {
 		p.changes = append(p.changes, optionChange{key: "start", next: "all"})
 	}
 }

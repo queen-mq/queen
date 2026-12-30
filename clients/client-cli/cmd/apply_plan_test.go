@@ -41,6 +41,8 @@ type applyBroker struct {
 
 	requests int
 	writes   []string
+	// options are those of each configure, in order.
+	options []map[string]any
 }
 
 func newApplyBroker(t *testing.T, queues ...string) *applyBroker {
@@ -58,6 +60,8 @@ func newApplyBroker(t *testing.T, queues ...string) *applyBroker {
 				t.Errorf("configure body is not JSON: %v", err)
 			}
 			b.writes = append(b.writes, fmt.Sprintf("configure %v", body["queue"]))
+			options, _ := body["options"].(map[string]any)
+			b.options = append(b.options, options)
 			if b.onWrite != nil {
 				b.onWrite()
 			}
@@ -812,7 +816,6 @@ func TestApplyComparesAReadingQueue(t *testing.T) {
 	want := `Queue "paid": changes
   from: "orders where data.kind in ('paid', 'it''s') and data.total > 100, refunds where headers.type exists" -> "orders"
   partitionBy: "data.customerId" -> "same" (not in the manifest: the default)
-  start: "all"
 [dry-run] nothing was sent
 `
 	if stdout != want {
@@ -828,21 +831,49 @@ func readingQueue(t *testing.T, name, where string) string {
 		"from": []any{map[string]any{"queue": "orders", "where": where}}, "partitionBy": "same"}})
 }
 
-// `start: all` is a seek, not a state: under `mode: replace` the broker takes
-// the sources for new ones and reads their history again at every apply. The
-// messages outside the dedup window are delivered twice, so a dry run that says
-// "no changes" would hide it.
-func TestApplyAlwaysCountsAReadOfTheHistoryAsAChange(t *testing.T) {
-	b := newApplyBroker(t, listedQueue(t, "orders", nil, nil), readingQueue(t, "paid", ""))
-	const src = "name: paid\nconfig:\n  from: orders\n"
-	stdout, err := runApply(t, b, src+"  start: all\n", "--dry-run")
-	wantCode(t, err, clierr.CodeOK)
-	if !strings.Contains(stdout, "Queue \"paid\": changes\n  start: \"all\"\n") {
-		t.Errorf("printed\n%s", stdout)
-	}
-	for _, line := range []string{"", "  start: now\n"} {
-		_, err = runApply(t, b, src+line, "--dry-run")
-		wantCode(t, err, clierr.CodeEmpty)
+// `start: all` reads the history of the sources a file adds. For one the queue
+// reads already it is left out of the diff, so that the line can stay in the
+// file, and out of the request: brokers up to 2.12.3 read the history of every
+// source again at each replacement that has it, and the messages outside the
+// dedup window were delivered twice.
+func TestApplyOrdersTheHistoryOfASourceOnce(t *testing.T) {
+	refunds := listedQueue(t, "refunds", nil, nil)
+	for name, c := range map[string]struct {
+		paid, from, line string
+		sent             bool
+	}{
+		"a new queue":                 {"", "orders", "all", true},
+		"a queue that read nothing":   {listedQueue(t, "paid", nil, nil), "orders", "all", true},
+		"a source that is added":      {readingQueue(t, "paid", ""), "[refunds, orders]", "all", true},
+		"the sources it has":          {readingQueue(t, "paid", ""), "orders", "all", false},
+		"another condition":           {readingQueue(t, "paid", ""), "[{queue: orders, where: data.total > 1}]", "all", false},
+		"a source added without all":  {readingQueue(t, "paid", ""), "[orders, refunds]", "now", false},
+		"the sources it has, and now": {readingQueue(t, "paid", ""), "orders", "now", false},
+	} {
+		queues := []string{listedQueue(t, "orders", nil, nil), refunds}
+		if c.paid != "" {
+			queues = append(queues, c.paid)
+		}
+		src := "name: paid\nconfig:\n  from: " + c.from + "\n  start: " + c.line + "\n"
+		b := newApplyBroker(t, queues...)
+		stdout, err := runApply(t, b, src, "--dry-run")
+		if c.from == "orders" && !c.sent {
+			wantCode(t, err, clierr.CodeEmpty)
+		} else {
+			wantCode(t, err, clierr.CodeOK)
+		}
+		if strings.Contains(stdout, "\n  start: \"all\"\n") != c.sent {
+			t.Errorf("%s: printed\n%s", name, stdout)
+		}
+		_, err = runApply(t, b, src)
+		wantCode(t, err, clierr.CodeOK)
+		wantWrites(t, b, "configure paid")
+		if start := b.options[0]["start"]; (start == "all") != c.sent || (c.line == "now") != (start == "now") {
+			t.Errorf("%s: start is sent as %v", name, start)
+		}
+		if b.options[0]["from"] == nil {
+			t.Errorf("%s: from is not sent", name)
+		}
 	}
 }
 
@@ -957,9 +988,10 @@ func TestApplyShowsTheSinkHoldAReadingQueueStillHas(t *testing.T) {
 }
 
 // The broker reads the history for ten seconds, answers, and goes on at the next
-// configure that MERGES. A replacement loses the place it got to: without
-// `start: all` the broker refuses it, with it the reading starts over. Both are
-// known from the listing, so neither may cost a half applied file.
+// configure. At a replacement brokers up to 2.12.3 lose the place it got to:
+// without `start: all` they refuse it, with it the reading starts over. The
+// listing shows the reading and not the broker's version, so it is refused for
+// every broker, before it can cost a half applied file.
 func TestApplyRefusesAQueueStillReadingItsHistory(t *testing.T) {
 	row := listedQueue(t, "paid", nil, map[string]any{"route": map[string]any{
 		"from": []any{map[string]any{"queue": "orders", "where": ""}}, "partitionBy": "same", "catchingUp": true}})
@@ -969,11 +1001,13 @@ func TestApplyRefusesAQueueStillReadingItsHistory(t *testing.T) {
 			_, err := runApply(t, b, "name: first\n---\nname: paid\nconfig:\n  "+config+"\n", extra...)
 			wantCode(t, err, clierr.CodeUser)
 			wantWrites(t, b)
-			// Without `start: all` a source that is new gives nothing of its history.
-			for _, want := range []string{"queenctl queue configure paid -o json", "unless the manifest adds a source"} {
+			for _, want := range []string{"queenctl queue configure paid -o json", ". Then apply again"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("%q: the refusal does not say %q: %v", config, want, err)
 				}
+			}
+			if strings.Contains(err.Error(), "start: all") {
+				t.Errorf("%q: the refusal asks for another file: %v", config, err)
 			}
 		}
 	}

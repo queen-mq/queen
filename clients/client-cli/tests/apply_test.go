@@ -205,3 +205,22 @@ func TestApply_QueueStartsReading(t *testing.T) {
 		t.Errorf("the reading queue does not converge (exit %d):\n%s", code, stdout)
 	}
 }
+
+// `start: all` can stay in a file that is applied again: the history of a source
+// is read once, and only a source that is added is one to read.
+func TestApply_TheHistoryOfASourceIsReadOnce(t *testing.T) {
+	src, more, rd := uniqueQueue(t, "apply-src"), uniqueQueue(t, "apply-more"), uniqueQueue(t, "apply-reader")
+	applyOK(t, fmt.Sprintf("name: %s\n---\nname: %s\n", src, more))
+	pushOne(t, src, "", map[string]any{"n": 1})
+	manifest := fmt.Sprintf("name: %s\nconfig:\n  start: all\n  from: ", rd)
+	for _, from := range []string{src, "[" + src + ", " + more + "]"} {
+		plan, stderr, code := apply(t, manifest+from+"\n", "--dry-run")
+		if code != 0 || !strings.Contains(plan, "  start: \"all\"\n") {
+			t.Errorf("a source to read is no change (exit %d):\n%s%s", code, plan, stderr)
+		}
+		applyOK(t, manifest+from+"\n")
+		if plan, stderr, code := apply(t, manifest+from+"\n", "--dry-run"); code != 4 {
+			t.Errorf("the reading queue does not converge (exit %d):\n%s%s", code, plan, stderr)
+		}
+	}
+}
