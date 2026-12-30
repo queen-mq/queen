@@ -83,7 +83,7 @@ mod network;
 /// The Raft RPC client, for a call to a raft group this node does not run:
 /// the group router's remote groups (`facade/groups/remote.rs`).
 pub(crate) mod rpc_client {
-    pub(crate) use super::network::{http_client, post, Fail, HttpClient};
+    pub(crate) use super::network::{http_client, post, post_with_room, Fail, HttpClient, Read};
     pub(crate) use super::shared_port::{answers, refresh, url};
 }
 mod repair;

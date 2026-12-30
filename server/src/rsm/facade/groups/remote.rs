@@ -26,6 +26,12 @@
 //! (`outcome_unknown`), as it is for a node's own forward to its leader.
 //!
 //! The calls after it ask the member that gave no answer last (`asking.rs`).
+//!
+//! # A long answer
+//!
+//! A sub-cluster's part of a dashboard read can be megabytes long. Both nodes
+//! pay for it from their answers budget: the member until its frame is sent
+//! ([`serve`]), the node that asks before it reads any of it ([`part_room`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,9 +39,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::membudget::{ByteBudget, Permit};
+use crate::rsm::dashboard::gather;
 use crate::rsm::facade::*;
 use crate::rsm::lives::Lives;
-use crate::rsm::replicator::raft::rpc_client::{self, Fail, HttpClient};
+use crate::rsm::replicator::raft::rpc_client::{self, Fail, HttpClient, Read};
 
 use super::asking::Asking;
 
@@ -592,6 +600,9 @@ enum Answer {
         /// ([`frame_of_answer`]).
         #[serde(skip)]
         lives: Option<Vec<Lives>>,
+        /// [`ApiOut::permit`], on the node that answers.
+        #[serde(skip)]
+        permit: Option<Arc<Permit>>,
     },
     Done,
     /// A namespace move's answer (`crate::rsm::moving::MoveOut`, postcard).
@@ -622,11 +633,24 @@ fn decode<T: for<'de> Deserialize<'de>>(b: &[u8]) -> Result<T, String> {
 // ---------------------------------------------------------------------------
 
 /// Answer one call of `group` (this node's facade of it): what
-/// `/raft/v1/call` runs. `Err`: a frame this build cannot read.
-pub(crate) async fn serve(group: &dyn Rsm, frame: &[u8]) -> Result<Vec<u8>, String> {
+/// `/raft/v1/call` runs. `Err`: a frame this build cannot read. What pays for a
+/// long answer pays for its frame too, until that is sent.
+pub(crate) async fn serve(group: &dyn Rsm, frame: &[u8]) -> Result<bytes::Bytes, String> {
     let (ctx, call) = read_frame(frame)?;
-    let answer = run(group, ctx, call).await;
-    frame_of_answer(&answer)
+    let mut answer = run(group, ctx, call).await;
+    let permit = match &mut answer {
+        Answer::Api { permit, .. } => permit.take().and_then(Arc::into_inner),
+        _ => None,
+    };
+    let frame = frame_of_answer(&answer)?;
+    drop(answer);
+    Ok(match permit {
+        Some(mut permit) => {
+            permit.shrink_to(frame.capacity());
+            crate::membudget::charged(frame, permit)
+        }
+        None => frame.into(),
+    })
 }
 
 /// The frame of `answer`. What is newer than the answer itself follows it: a
@@ -988,6 +1012,7 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
                     status: o.status,
                     body: o.body,
                     lives: o.lives,
+                    permit: o.permit,
                 },
                 Err(e) => err(e),
             }
@@ -1039,6 +1064,7 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
                     status: o.status,
                     body: o.body,
                     lives: o.lives,
+                    permit: o.permit,
                 },
                 Err(e) => err(e),
             }
@@ -1048,6 +1074,7 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
                 status: o.status,
                 body: o.body,
                 lives: o.lives,
+                permit: o.permit,
             },
             Err(e) => err(e),
         },
@@ -1132,32 +1159,36 @@ impl RemoteGroup {
         let Ok(frame) = frame_of(&ctx, Call::RaftMembership) else {
             return;
         };
-        let call = self.ask(i, frame.into(), ctx.deadline);
+        let call = self.ask(i, frame.into(), ctx.deadline, None);
         let _ = tokio::time::timeout(ASK_AGAIN, call).await;
     }
 
     /// Send a call's frame to member `i`: its answer, and what came of it noted
-    /// for the calls after it.
+    /// for the calls after it. `budget`: what pays for the answer
+    /// ([`part_room`]).
     async fn ask(
         &self,
         i: usize,
         frame: bytes::Bytes,
         deadline: Deadline,
-    ) -> Result<bytes::Bytes, Fail> {
+        budget: Option<&ByteBudget>,
+    ) -> Result<Read<Option<Permit>, RsmError>, Fail> {
         // Before the first wait: a caller that gives up ends the call there.
         let asked = self.asking.begin(i);
         let (addr, token) = (&self.members[i], self.token.as_deref());
         let url = rpc_client::url(addr, self.group, CALL_ROUTE, token).await;
         let ttl = deadline.remaining() + SLACK;
-        let answer = rpc_client::post(
-            &self.client,
-            &url,
-            token,
-            "application/octet-stream",
-            axum::body::Body::from(frame),
-            ttl,
-        )
-        .await;
+        const FRAME: &str = "application/octet-stream";
+        let (client, body) = (&self.client, axum::body::Body::from(frame));
+        let answer = match budget {
+            None => rpc_client::post(client, &url, token, FRAME, body, ttl)
+                .await
+                .map(|answer| Read::Whole(answer, None)),
+            Some(budget) => {
+                let room = |declared| part_room(budget, declared);
+                rpc_client::post_with_room(client, &url, token, FRAME, body, ttl, room).await
+            }
+        };
         match &answer {
             Ok(_) => asked.answered(),
             Err(_) => rpc_client::refresh(addr, self.group, token),
@@ -1169,6 +1200,18 @@ impl RemoteGroup {
     /// gave no answer or says that it does not lead: each once at most, in the
     /// order of [`Asking`].
     async fn send(&self, ctx: &ReqCtx, call: Call) -> Result<Answer, RsmError> {
+        let (answer, _) = self.send_paid(ctx, call, None).await?;
+        Ok(answer)
+    }
+
+    /// [`RemoteGroup::send`] for an answer that `budget` pays for, and what it
+    /// took of it.
+    async fn send_paid(
+        &self,
+        ctx: &ReqCtx,
+        call: Call,
+        budget: Option<&ByteBudget>,
+    ) -> Result<(Answer, Option<Permit>), RsmError> {
         let runs_once = call.runs_once();
         let frame = frame_of(ctx, call).map_err(RsmError::Internal)?;
         let frame = bytes::Bytes::from(frame);
@@ -1182,8 +1225,16 @@ impl RemoteGroup {
             if ctx.deadline.expired() {
                 return Err(RsmError::Timeout);
             }
-            match self.ask(i, frame.clone(), ctx.deadline).await {
-                Ok(answer) => {
+            match self.ask(i, frame.clone(), ctx.deadline, budget).await {
+                // The member did its part, and another one's would be as long.
+                Ok(Read::NoRoom(e)) => return Err(e),
+                Ok(Read::Longer) => {
+                    return Err(RsmError::Internal(format!(
+                        "member {} did not say how long its answer is, and it is too long",
+                        self.members[i]
+                    )))
+                }
+                Ok(Read::Whole(answer, permit)) => {
                     let answer = read_answer(&answer).map_err(RsmError::Internal)?;
                     // A member that does not lead says so before anything
                     // runs: the next member is asked.
@@ -1196,7 +1247,7 @@ impl RemoteGroup {
                     if passed_over {
                         self.asking.start_with(i);
                     }
-                    return Ok(answer);
+                    return Ok((answer, permit));
                 }
                 // Not reached: nothing ran there.
                 Err(Fail::Unreachable(m)) => last = m,
@@ -1254,6 +1305,19 @@ impl RemoteGroup {
             Err(e) => Err(KvFailure::Rsm(e)),
         }
     }
+}
+
+/// Room at this node for a member's part of a dashboard read, before any of it
+/// is read, and the most bytes to read. It is in memory twice: as its frame and
+/// its text, then as its text and in the whole answer. A member that does not
+/// say how long its answer is (each one does) may send an eighth of the budget.
+fn part_room(
+    budget: &ByteBudget,
+    declared: Option<u64>,
+) -> Result<(Option<Permit>, usize), RsmError> {
+    let len = declared.unwrap_or(budget.cap_bytes() / 8);
+    let permit = gather::more_room(budget, 0, len.saturating_mul(2))?;
+    Ok((permit, usize::try_from(len).unwrap_or(usize::MAX)))
 }
 
 fn unexpected(a: &Answer) -> RsmError {
@@ -1707,19 +1771,24 @@ impl Rsm for RemoteGroup {
         Ok(TimerReadOut { body })
     }
     async fn api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        let budget =
+            super::nsroute::is_dashboard_read(&req).then(|| answer_permit::budget_of(&ctx));
         let call = Call::Api {
             method: req.method,
             path: req.path,
             query: req.query,
             body: req.body,
         };
-        match self.send(&ctx, call).await? {
+        let (answer, permit) = self.send_paid(&ctx, call, budget.as_ref()).await?;
+        match answer {
             Answer::Api {
                 status,
                 body,
                 lives,
+                ..
             } => Ok(ApiOut {
                 lives,
+                permit: permit.map(Arc::new),
                 ..ApiOut::json(status, body)
             }),
             Answer::Err(e) => Err(e.error()),
@@ -1799,6 +1868,10 @@ impl Rsm for RemoteGroup {
 /// A member that takes a call and never answers.
 #[cfg(all(test, feature = "server"))]
 mod silent;
+
+/// A member whose answer is long.
+#[cfg(all(test, feature = "server"))]
+mod long;
 
 #[cfg(test)]
 mod tests {

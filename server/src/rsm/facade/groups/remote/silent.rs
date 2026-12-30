@@ -24,14 +24,14 @@ use crate::rsm::tests::ports::free_port_runs;
 
 /// A member of a group. It gives every call the same answer, or none while it
 /// hangs.
-struct Member {
-    addr: String,
+pub(super) struct Member {
+    pub(super) addr: String,
     hangs: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
 }
 
 impl Member {
-    async fn start(answer: Answer, hangs: bool) -> Member {
+    pub(super) async fn start(answer: Answer, hangs: bool) -> Member {
         Member::at("127.0.0.1:0", answer, hangs).await
     }
 
@@ -58,7 +58,7 @@ impl Member {
         member
     }
 
-    fn calls(&self) -> usize {
+    pub(super) fn calls(&self) -> usize {
         self.calls.load(Relaxed)
     }
 }
@@ -282,6 +282,7 @@ fn not_here() -> Answer {
         status: 404,
         body: "{}".into(),
         lives: None,
+        permit: None,
     }
 }
 

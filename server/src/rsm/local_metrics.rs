@@ -609,6 +609,10 @@ mod tests {
         if let Some(peak) = peak {
             assert!(peak < 20 << 10, "{peak} bytes for ten rows");
         }
+        // Of a single minute it says twice as much as there was room for: the
+        // reader then makes room in large steps.
+        let minute = store.churn_slice("t", at(0), at(1), few);
+        assert!(minute.expect_err("forty queues") >= 2 * few);
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }

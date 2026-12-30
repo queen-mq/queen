@@ -14,16 +14,19 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
+use crate::membudget::ByteBudget;
 use crate::rsm::catalog::{
     self as cat, CatalogCopy, ClusterOut, ClusterReq, NodeReport, NodeRow, PairLoad, ReportIn,
     SubState,
 };
-use crate::rsm::facade::{Deadline, ReqCtx, Rsm, RsmError};
+use crate::rsm::facade::{answer_permit, Deadline, ReqCtx, Rsm, RsmError};
 
 use crate::rsm::replicator::raft::before_catalog::BeforeCatalog;
 
 use super::asking::Asking;
+use super::nsroute::{for_parts, list_read_timeout, read_with_room, Parts};
 use super::remote::RemoteGroup;
+use super::series::{join_texts, Joined};
 use super::GroupRouter;
 
 mod take_back;
@@ -441,59 +444,62 @@ impl ClusterView {
 /// The answer of `GET /api/v1/analytics/system-metrics` in a cluster made of
 /// sub-clusters ([`GroupRouter::cluster_system_metrics`]) from each
 /// sub-cluster's own: its `replicas` put together, `nodesMissing` by name.
-fn merge_samples(answers: Vec<(usize, Option<ApiOut>)>, copy: &CatalogCopy) -> ApiOut {
+/// Where none has an answer, one that says why (the read is too large, or there
+/// is no room for it now) is passed on: it says what to do.
+fn merge_samples(
+    answers: Parts,
+    copy: &CatalogCopy,
+    budget: &ByteBudget,
+) -> Result<ApiOut, RsmError> {
+    /// What an answer says beside its samples.
+    #[derive(serde::Deserialize)]
+    struct Said {
+        error: Option<serde::de::IgnoredAny>,
+        #[serde(default, rename = "nodesMissing")]
+        nodes_missing: Vec<u64>,
+    }
     let name = |n: usize, id: u64| {
         copy.nodes
             .get(&cat::gid(n, id))
             .map_or_else(|| json!(format!("sc{n}-node-{id}")), |r| json!(r.name))
     };
-    let mut merged: Option<Value> = None;
+    let mut parts: Vec<ApiOut> = Vec::new();
     let mut missing: Vec<Value> = Vec::new();
-    for (n, out) in answers {
-        let v: Value = out
-            .as_ref()
-            .and_then(|o| serde_json::from_str(&o.body).ok())
-            .unwrap_or(Value::Null);
-        match out {
-            // A query every group refuses alike (a window it cannot read).
-            Some(out) if v.get("error").is_some() => return out,
-            Some(out) if out.status == 200 => {}
-            _ => {
-                missing.extend(
-                    copy.nodes
-                        .values()
-                        .filter(|r| r.sub_cluster == n)
-                        .map(|r| json!(r.name)),
-                );
-                continue;
-            }
-        }
-        if let Some(ids) = v.get("nodesMissing").and_then(Value::as_array) {
-            missing.extend(ids.iter().filter_map(Value::as_u64).map(|id| name(n, id)));
-        }
-        match merged.as_mut() {
-            None => merged = Some(v),
-            Some(m) => {
-                let more = v
-                    .get("replicas")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(r) = m.get_mut("replicas").and_then(Value::as_array_mut) {
-                    r.extend(more);
+    let (mut too_large, mut no_room) = (None, None);
+    for (n, answer) in answers {
+        match answer {
+            Ok(out) => match serde_json::from_str::<Said>(&out.body) {
+                // A query every group refuses alike (a window it cannot read).
+                Ok(said) if said.error.is_some() => return Ok(out),
+                Ok(said) if out.status == 200 => {
+                    missing.extend(said.nodes_missing.into_iter().map(|id| name(n, id)));
+                    parts.push(out);
+                    continue;
                 }
-                for k in ["replicaCount", "pointCount"] {
-                    let sum = m.get(k).and_then(Value::as_u64).unwrap_or(0)
-                        + v.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    m[k] = json!(sum);
-                }
-            }
+                _ => {}
+            },
+            Err(e @ RsmError::Rejected { .. }) => too_large = too_large.or(Some(e)),
+            Err(e @ RsmError::Overloaded { .. }) => no_room = no_room.or(Some(e)),
+            Err(_) => {}
         }
+        let nodes = copy.nodes.values().filter(|r| r.sub_cluster == n);
+        missing.extend(nodes.map(|r| json!(r.name)));
     }
-    let mut m =
-        merged.unwrap_or_else(|| json!({"replicas": [], "replicaCount": 0, "pointCount": 0}));
-    m["nodesMissing"] = Value::Array(missing);
-    ApiOut::json(200, m.to_string())
+    let mut whole = if parts.is_empty() {
+        if let Some(e) = too_large.or(no_room) {
+            return Err(e);
+        }
+        Joined::from(json!({"replicas": [], "replicaCount": 0, "pointCount": 0}))
+    } else {
+        join_texts(&parts, budget)?
+    };
+    // Its numbers, which repeat across sub-clusters.
+    whole.lists.remove("nodesMissing");
+    whole.rest["nodesMissing"] = Value::Array(missing);
+    let mut out = ApiOut::json(200, whole.text());
+    drop(whole);
+    answer_permit::attach(&mut out, answer_permit::of_all(parts));
+    Ok(out)
 }
 
 fn ctx() -> ReqCtx {
@@ -1357,28 +1363,31 @@ impl GroupRouter {
     /// `replicas` are put together (node names are unique in the cluster).
     /// `nodesMissing` names the nodes that did not answer, every node of a
     /// sub-cluster none of whose nodes did: node ids repeat across
-    /// sub-clusters.
+    /// sub-clusters. All of it ends within [`list_read_timeout`].
     pub(super) async fn cluster_system_metrics(
         &self,
-        ctx: ReqCtx,
+        mut ctx: ReqCtx,
         req: ApiReq,
     ) -> Result<ApiOut, RsmError> {
         let view = self.cluster.clone().expect("checked");
         let copy = view.copy();
         let subs = self.sub_clusters_to_ask(&copy);
-        let asks = subs.iter().map(|&n| {
-            let group = self.group_opt(n);
-            let (ctx, req) = (ctx.clone(), req.clone());
+        ctx.deadline = Deadline::after(ctx.deadline.remaining().min(list_read_timeout()));
+        let (parts, budget) = (for_parts(&ctx), answer_permit::budget_of(&ctx));
+        let part = |n: usize| {
+            let (group, ctx, req) = (self.group_opt(n), parts.clone(), req.clone());
             async move {
-                let out = match group {
-                    Some(g) => g.api(ctx, req).await.ok(),
-                    None => None,
+                let Some(group) = group else {
+                    return (n, Err(RsmError::Retry { leader_hint: None }));
                 };
-                (n, out)
+                let end = ctx.deadline.instant().into();
+                let answer = tokio::time::timeout_at(end, group.api(ctx, req)).await;
+                (n, answer.unwrap_or(Err(RsmError::Timeout)))
             }
-        });
-        let answers = futures_util::future::join_all(asks).await;
-        Ok(merge_samples(answers, &copy))
+        };
+        let ask = || futures_util::future::join_all(subs.iter().copied().map(part));
+        let join = |parts| std::future::ready(merge_samples(parts, &copy, &budget));
+        read_with_room(&req, parts.deadline, ask, join).await
     }
 
     /// `/api/v1/cluster` and below; `None` for any other path.
@@ -3370,8 +3379,8 @@ mod whole_cluster_tests {
         c
     }
 
-    fn samples(hosts: &[&str], missing: &[u64]) -> Option<ApiOut> {
-        Some(ApiOut::json(
+    fn samples(hosts: &[&str], missing: &[u64]) -> Result<ApiOut, RsmError> {
+        Ok(ApiOut::json(
             200,
             json!({
                 "timeRange": {"from": "a", "to": "b"}, "bucketMinutes": 1,
@@ -3382,21 +3391,22 @@ mod whole_cluster_tests {
         ))
     }
 
+    fn merged(parts: Parts) -> Result<ApiOut, RsmError> {
+        merge_samples(parts, &two_sub_clusters(), &ByteBudget::new("t", 32 << 20))
+    }
+
     /// Every sub-cluster's nodes' samples in one answer: the replicas put
     /// together; a node that did not answer, and every node of a
     /// sub-cluster that did not, by name (ids repeat across sub-clusters);
     /// a query refused is refused.
     #[test]
     fn every_sub_clusters_samples_are_one_answer() {
-        let copy = two_sub_clusters();
         let v = |out: ApiOut| serde_json::from_str::<Value>(&out.body).unwrap();
-        let o = v(merge_samples(
-            vec![
-                (0, samples(&["sc0-node-1"], &[2])),
-                (1, samples(&["sc1-node-1", "sc1-node-2"], &[])),
-            ],
-            &copy,
-        ));
+        let o = v(merged(vec![
+            (0, samples(&["sc0-node-1"], &[2])),
+            (1, samples(&["sc1-node-1", "sc1-node-2"], &[])),
+        ])
+        .unwrap());
         let hosts: Vec<&str> = o["replicas"]
             .as_array()
             .unwrap()
@@ -3407,15 +3417,56 @@ mod whole_cluster_tests {
         assert_eq!(o["replicaCount"], 3);
         assert_eq!(o["pointCount"], 30);
         assert_eq!(o["nodesMissing"], json!(["sc0-node-2"]));
-        let o = v(merge_samples(
-            vec![(0, samples(&["sc0-node-1", "sc0-node-2"], &[])), (1, None)],
-            &copy,
-        ));
+        let none = Err(RsmError::NoLeader);
+        let o = v(merged(vec![
+            (0, samples(&["sc0-node-1", "sc0-node-2"], &[])),
+            (1, none),
+        ])
+        .unwrap());
         assert_eq!(o["replicaCount"], 2);
         assert_eq!(o["nodesMissing"], json!(["sc1-node-1", "sc1-node-2"]));
         let refused = ApiOut::json(500, json!({"error": "from is after to"}).to_string());
-        let out = merge_samples(vec![(0, Some(refused)), (1, samples(&[], &[]))], &copy);
-        assert_eq!(out.status, 500);
+        let out = merged(vec![(0, Ok(refused)), (1, samples(&[], &[]))]);
+        assert_eq!(out.unwrap().status, 500);
+    }
+
+    /// A read that no sub-cluster can make says why, and what to do. Until
+    /// 2026-12-30 it answered 200, with every node missing.
+    #[test]
+    fn a_refusal_of_every_sub_cluster_is_the_answer() {
+        let large = || {
+            Err(RsmError::Rejected {
+                code: "read_too_large".into(),
+                message: "ask for a shorter time".into(),
+            })
+        };
+        let full = || Err(RsmError::Overloaded { retry_after_s: 1 });
+        let down = || Err(RsmError::NoLeader);
+        for parts in [
+            vec![(0, large()), (1, full())],
+            vec![(0, full()), (1, large())],
+            vec![(0, down()), (1, large())],
+        ] {
+            let said = merged(parts);
+            let is_that =
+                matches!(&said, Err(RsmError::Rejected { code, .. }) if code == "read_too_large");
+            assert!(is_that, "{said:?}");
+        }
+        let said = merged(vec![(0, down()), (1, full())]);
+        assert!(matches!(said, Err(RsmError::Overloaded { .. })), "{said:?}");
+        // One that has an answer: the nodes of the others are missing.
+        for part in [large(), full(), down(), Ok(ApiOut::json(200, "[1"))] {
+            let out = merged(vec![(0, part), (1, samples(&["sc1-node-1"], &[2]))]);
+            let out: Value = serde_json::from_str(&out.unwrap().body).unwrap();
+            assert_eq!(out["replicaCount"], 1, "{out}");
+            let missing = json!(["sc0-node-1", "sc0-node-2", "sc1-node-2"]);
+            assert_eq!(out["nodesMissing"], missing, "{out}");
+        }
+        // None has one, and none says why.
+        let out = merged(vec![(0, down()), (1, down())]).unwrap();
+        let out: Value = serde_json::from_str(&out.body).unwrap();
+        assert_eq!(out["replicas"], json!([]));
+        assert_eq!(out["nodesMissing"].as_array().map(Vec::len), Some(4));
     }
 
     /// A sub-cluster none of whose nodes answered is scored as down: its

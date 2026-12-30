@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::future::{ready, Future};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -170,6 +171,17 @@ fn ends(ctx: &ReqCtx) -> Instant {
         .unwrap_or_else(|| Instant::now() + list_read_timeout())
 }
 
+/// How long a read waits for room, and how often its text is in memory until it
+/// is sent. One sub-cluster's part of a list does not wait: the node that asks
+/// for it holds the others, and asks again. Its text is copied once more.
+fn terms(ctx: &ReqCtx) -> (Duration, u64) {
+    if ctx.part_of_list {
+        (Duration::ZERO, 2)
+    } else {
+        (RESERVE_WAIT, 1)
+    }
+}
+
 /// What a route reads of the nodes.
 struct View {
     ask: Ask,
@@ -217,20 +229,23 @@ impl RaftFacade {
         };
         let budget = answer_permit::budget_of(ctx);
         let room = budget.stats().room_bytes;
+        let (wait, copies) = terms(ctx);
         let plan = gather::Plan {
             ask: view.ask,
             bucket_minutes: view.bucket_minutes,
             at_first: view.at_first,
-            wait: RESERVE_WAIT,
+            wait,
             end: view.end,
             first_us: gather::FIRST_SLICE_US,
             most: gather::most_per_node(room, gather::Nodes::members(&nodes).len()),
+            copies,
             budget,
         };
         let read = gather::read_in_slices(&nodes, &plan, make).await?;
-        let mut out = ApiOut::json(200, read.text);
-        answer_permit::attach(&mut out, Some(read.permit));
-        Ok(out)
+        Ok(ApiOut {
+            permit: Some(Arc::new(read.permit)),
+            ..ApiOut::json(200, read.text)
+        })
     }
 }
 
@@ -610,16 +625,20 @@ impl RaftFacade {
         let end = ends(&ctx);
         let bytes = self.queue_list_bytes(&ctx.tenant, end).await?;
         let budget = answer_permit::budget_of(&ctx);
-        let permit = gather::room(&budget, bytes, RESERVE_WAIT).await?;
+        let (wait, copies) = terms(&ctx);
+        let mut permit = gather::room(&budget, bytes, wait).await?;
         let queues = self.queue_catalog(&ctx.tenant, end).await?;
         let rows = self.local_metrics.retention_rows(&ctx.tenant, from, to);
-        let mut out = match retention_json(&f, now, &rows, &queues) {
+        let out = match retention_json(&f, now, &rows, &queues) {
             Ok(v) if v.get("error").is_some() => ApiOut::json(400, v.to_string()),
             Ok(v) => ApiOut::json(200, v.to_string()),
             Err(e) => bad_filter(&e),
         };
-        answer_permit::attach(&mut out, Some(permit));
-        Ok(out)
+        answer_permit::fit(&mut permit, out.body.len() * copies as usize);
+        Ok(ApiOut {
+            permit: Some(Arc::new(permit)),
+            ..out
+        })
     }
 
     /// `GET /api/v1/analytics/queue-lag` — `get_queue_lag_v1`: a bare array,
@@ -701,6 +720,20 @@ mod tests {
         // A bare array has nowhere to carry it.
         let lag = QueueLagFold::new(f, Catalog::default());
         assert_eq!(written(&lag, &[2]), json!([]));
+    }
+
+    /// A read ends after `QUEEN_LIST_READ_TIMEOUT_MS`, and one sub-cluster's
+    /// part of a list when the node that asked for it stops waiting.
+    #[test]
+    fn every_dashboard_read_has_an_end() {
+        let soon = Duration::from_secs(2);
+        let mut ctx = ReqCtx::new("t", crate::rsm::facade::Deadline::after(soon));
+        let began = Instant::now();
+        let end = ends(&ctx);
+        assert!(end >= began + list_read_timeout());
+        assert!(end <= Instant::now() + list_read_timeout());
+        ctx.part_of_list = true;
+        assert!(ends(&ctx) <= Instant::now() + soon);
     }
 
     /// A view's list of the queues says what their listing says

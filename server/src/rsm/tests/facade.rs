@@ -2738,6 +2738,11 @@ async fn the_walk_of_a_list_ends_at_its_time() {
 /// A week of one node's rows, a flush a minute, in the process's dashboard
 /// store, once: the hostname that no other row has, and how many hours have
 /// one. Call it after a facade was opened.
+///
+/// Other tests of the process read the last hour of that store, and the sums of
+/// all its counters. So the rows end [`WEEK_END_S`] ago, and count only what is
+/// in no such sum. A read of the week ends there too: the process has rows of
+/// its own after that.
 pub(super) fn a_week_of_node_rows() -> (&'static str, usize) {
     use crate::rsm::dashboard::model::{trunc_us, SystemRow, WorkerRow, US_PER_MIN};
     use crate::rsm::dashboard::store::{global, Flush};
@@ -2747,7 +2752,8 @@ pub(super) fn a_week_of_node_rows() -> (&'static str, usize) {
         let store = global().expect("the facade opened it");
         let now = crate::util::now_epoch_ms() * 1_000;
         // The store keeps 168 hours, by the clock.
-        let stamps: Vec<i64> = (0..167 * 60).rev().map(|m| now - m * US_PER_MIN).collect();
+        let minutes = (WEEK_END_S / 60..167 * 60).rev();
+        let stamps: Vec<i64> = minutes.map(|m| now - m * US_PER_MIN).collect();
         let gauge = |v: f64| serde_json::json!({"avg": v, "min": v, "max": v, "last": v});
         for (i, some) in stamps.chunks(1_000).enumerate() {
             let mut f = Flush::default();
@@ -2779,7 +2785,7 @@ pub(super) fn a_week_of_node_rows() -> (&'static str, usize) {
                 f.worker.push(WorkerRow {
                     at_us: *at,
                     hostname: HOST.into(),
-                    push_messages: 7,
+                    lag_count: 7,
                     ..Default::default()
                 });
             }
@@ -2861,6 +2867,9 @@ pub(super) fn window(from_s: i64, to_s: i64) -> String {
 
 const WEEK_S: i64 = 7 * 24 * 3_600;
 
+/// How long ago the rows of [`a_week_of_node_rows`] end.
+pub(super) const WEEK_END_S: i64 = 2 * 3_600;
+
 /// What a dashboard read holds is paid from the answers budget until its answer
 /// is sent. Until 2026-12-30 nothing was: seven days of three nodes took 1.3 GB
 /// (a broker of 1 GiB was killed).
@@ -2877,11 +2886,11 @@ async fn a_dashboard_read_pays_for_what_it_holds() {
     for (path, query, points) in [
         (
             "/api/v1/analytics/system-metrics",
-            format!("{}&hostname={host}", window(-WEEK_S, 0)),
+            format!("{}&hostname={host}", window(-WEEK_S, -WEEK_END_S)),
             hours,
         ),
         ("/api/v1/analytics/queue-ops", window(0, 3_600), 30 * 40),
-        ("/api/v1/status", window(-WEEK_S, 0), hours),
+        ("/api/v1/status", window(-WEEK_S, -WEEK_END_S), hours),
     ] {
         let budget = crate::membudget::ByteBudget::new("t", 32 << 20);
         let paid = ReqCtx {
@@ -2914,28 +2923,142 @@ async fn a_dashboard_read_pays_for_what_it_holds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A view asks for the rows it shows and for no others: a minute in which
+/// another tenant was busy, or in which there is much of another kind, costs it
+/// nothing. Until 2026-12-30 every view got every row there was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn a_dashboard_read_that_needs_too_much_says_what_to_do() {
-    let dir = scratch("dashlarge");
+async fn a_view_pays_for_no_row_that_it_does_not_show() {
+    use crate::rsm::dashboard::model::{trunc_us, ParkedRow, QueueRow, US_PER_MIN};
+    use crate::rsm::dashboard::store::{global, Flush};
+    let dir = scratch("dashasks");
     let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
-    let (host, _) = a_week_of_node_rows();
-    let call = |budget: &crate::membudget::ByteBudget, from_s: i64| {
+    const TENANT: &str = "dash-asks";
+    const OTHER: &str = "dash-asks-other";
+    make_queues(&facade, TENANT, &["one".to_string()]).await;
+    // Two minutes hours ahead, which no other test looks at. The rows of one
+    // of them need more room than a read of a small budget may have.
+    const LONG_POLLS_S: i64 = 5 * 3_600;
+    const PUSHES_S: i64 = 7 * 3_600;
+    let now = trunc_us(crate::util::now_epoch_ms() * 1_000, US_PER_MIN);
+    let name = |i: usize| match i {
+        0 => "one".to_string(),
+        _ => format!("q{i}"),
+    };
+    let pushes = |tenant: &str, at_s: i64| -> Vec<QueueRow> {
+        let row = |i| QueueRow {
+            bucket_us: now + at_s * 1_000_000,
+            tenant: tenant.into(),
+            queue: name(i),
+            push_messages: 1,
+            ..Default::default()
+        };
+        (0..4_000).map(row).collect()
+    };
+    let long_polls = |tenant: &str, at_s: i64| -> Vec<ParkedRow> {
+        let row = |i| ParkedRow {
+            bucket_us: now + at_s * 1_000_000,
+            tenant: tenant.into(),
+            queue: name(i),
+            hostname: "a-node".into(),
+            parked_count: 1,
+            ..Default::default()
+        };
+        (0..4_000).map(row).collect()
+    };
+    let store = global().expect("the facade opened it");
+    store.append(Flush {
+        queue: pushes(OTHER, LONG_POLLS_S),
+        parked: long_polls(TENANT, LONG_POLLS_S),
+        ..Default::default()
+    });
+    store.append(Flush {
+        queue: pushes(TENANT, PUSHES_S),
+        parked: long_polls(OTHER, PUSHES_S),
+        ..Default::default()
+    });
+    let ask = |view: &str, at_s: i64, filter: &str| {
+        let budget = crate::membudget::ByteBudget::new("t", 4 << 20);
         let paid = ReqCtx {
-            answers: Some(crate::rsm::facade::pop_stream::Budget(budget.clone())),
-            ..ReqCtx::new("dash-large", Deadline::after(Duration::from_secs(30)))
+            answers: Some(crate::rsm::facade::pop_stream::Budget(budget)),
+            ..ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(30)))
         };
         let req = ApiReq {
             method: "GET".into(),
-            path: "/api/v1/analytics/system-metrics".into(),
-            query: Some(format!("{}&hostname={host}", window(from_s, 0))),
+            path: format!("/api/v1/{view}"),
+            query: Some(format!("{}{filter}", window(at_s - 1_800, at_s + 1_800))),
             body: Vec::new(),
         };
         facade.api(paid, req)
     };
+    for (view, at_s, filter) in [
+        ("status", LONG_POLLS_S, ""),
+        ("status", PUSHES_S, ""),
+        ("status", PUSHES_S, "&queue=one"),
+        ("analytics/system-metrics", LONG_POLLS_S, ""),
+        ("analytics/system-metrics", PUSHES_S, ""),
+        ("analytics/queue-ops", LONG_POLLS_S, ""),
+        ("analytics/queue-ops", PUSHES_S, "&queue=one"),
+        ("analytics/queue-lag", LONG_POLLS_S, ""),
+        ("analytics/queue-lag", PUSHES_S, "&queue=one"),
+        ("analytics/workload", LONG_POLLS_S, ""),
+        ("analytics/queue-parked-replicas", PUSHES_S, ""),
+        (
+            "analytics/queue-parked-replicas",
+            LONG_POLLS_S,
+            "&queue=one",
+        ),
+    ] {
+        let what = format!("{view}, {at_s} s ahead{filter}");
+        let out = ask(view, at_s, filter).await;
+        let out = out.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(out.status, 200, "{what}: {}", out.body);
+    }
+    // What a view shows it has to read: the status of a namespace its tenant's
+    // queues, the workers' view the queues of every tenant.
+    for (view, at_s, filter) in [
+        ("status", PUSHES_S, "&namespace=orders"),
+        ("analytics/queue-ops", PUSHES_S, ""),
+        ("analytics/queue-lag", PUSHES_S, ""),
+        ("analytics/workload", PUSHES_S, ""),
+        ("analytics/queue-parked-replicas", LONG_POLLS_S, ""),
+        ("analytics/worker-metrics", LONG_POLLS_S, ""),
+    ] {
+        match ask(view, at_s, filter).await {
+            Err(RsmError::Rejected { code, .. }) => assert_eq!(code, "read_too_large", "{view}"),
+            other => panic!("{view}, {at_s} s ahead{filter}: {other:?}"),
+        }
+    }
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_dashboard_read_that_needs_too_much_says_what_to_do() {
+    use crate::membudget::ByteBudget;
+    let dir = scratch("dashlarge");
+    let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    let (host, _) = a_week_of_node_rows();
+    const WEEK: (i64, i64) = (-WEEK_S, -WEEK_END_S);
+    const QUARTER: (i64, i64) = (-WEEK_S / 2 - 900, -WEEK_S / 2);
+    let ask = |view: &str, budget: &ByteBudget, of: (i64, i64), part_of_list: bool| {
+        let paid = ReqCtx {
+            answers: Some(crate::rsm::facade::pop_stream::Budget(budget.clone())),
+            part_of_list,
+            ..ReqCtx::new("dash-large", Deadline::after(Duration::from_secs(30)))
+        };
+        let req = ApiReq {
+            method: "GET".into(),
+            path: format!("/api/v1/analytics/{view}"),
+            query: Some(format!("{}&hostname={host}", window(of.0, of.1))),
+            body: Vec::new(),
+        };
+        facade.api(paid, req)
+    };
+    let call = |budget: &ByteBudget, of: (i64, i64)| ask("system-metrics", budget, of, false);
     // One read may hold half of this: less than the text of a week's points,
     // and enough for a quarter of an hour's.
-    let small = crate::membudget::ByteBudget::new("t", 1 << 20);
-    match call(&small, -WEEK_S).await {
+    let small = ByteBudget::new("t", 1 << 20);
+    match call(&small, WEEK).await {
         Err(RsmError::Rejected { code, message }) => {
             assert_eq!(code, "read_too_large");
             for part in [
@@ -2949,19 +3072,42 @@ async fn a_dashboard_read_that_needs_too_much_says_what_to_do() {
         other => panic!("{other:?}"),
     }
     assert_eq!(small.stats().held_bytes, 0);
-    let short = call(&small, -900).await.expect("a quarter of an hour");
+    let short = call(&small, QUARTER).await.expect("a quarter of an hour");
     assert_eq!(short.status, 200, "{}", short.body);
     assert!(parse(&short.body)["pointCount"].as_u64() >= Some(14));
 
     // The others hold too much for it to begin: it waits, and then says so.
-    let full = crate::membudget::ByteBudget::new("t", 32 << 20);
+    let full = ByteBudget::new("t", 32 << 20);
     let others = full.try_acquire(29 << 20).expect("room");
     let began = std::time::Instant::now();
-    let got = call(&full, -900).await;
+    let got = call(&full, QUARTER).await;
     assert!(matches!(got, Err(RsmError::Overloaded { .. })), "{got:?}");
     let waited = began.elapsed();
     assert!(waited >= Duration::from_millis(1_900), "{waited:?}");
     assert_eq!(full.stats().held_bytes, others.bytes());
+    // The part of a sub-cluster says so at once: the node that asked for it
+    // holds room for the other parts.
+    let views = ["system-metrics", "retention"];
+    for view in views {
+        let began = std::time::Instant::now();
+        let got = ask(view, &full, QUARTER, true).await;
+        assert!(matches!(got, Err(RsmError::Overloaded { .. })), "{got:?}");
+        assert!(
+            began.elapsed() < waited / 2,
+            "{view}: {:?}",
+            began.elapsed()
+        );
+    }
+    drop(others);
+    // It is copied into the frame that carries it, and has room for both.
+    for view in views {
+        let part = ask(view, &full, QUARTER, true).await.expect("a part");
+        let (held, len) = (full.stats().held_bytes, part.body.len() as u64);
+        let twice = 2 * len..2 * len + 2_048;
+        assert!(twice.contains(&held), "{view}: {held}, {len}");
+        drop(part);
+        assert_eq!(full.stats().held_bytes, 0, "{view}");
+    }
     facade.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

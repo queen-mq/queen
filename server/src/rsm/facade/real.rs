@@ -882,7 +882,7 @@ impl RaftFacade {
                         super::groups::remote::serve(&*f, &body).await
                     });
                     match task.await {
-                        Ok(answer) => answer.map(bytes::Bytes::from),
+                        Ok(answer) => answer,
                         Err(e) => Err(format!("call task: {e}")),
                     }
                 })

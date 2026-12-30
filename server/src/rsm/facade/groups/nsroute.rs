@@ -42,6 +42,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -51,6 +52,7 @@ use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 
 use crate::namespaces::{self, PlacementRow, QueueRow, WrongGroup, CATALOG_KV_NS, CROSS_NAMESPACE};
+use crate::rsm::facade::answer_permit::{self, RESERVE_WAIT};
 use crate::rsm::facade::{
     ApiOut, ApiReq, ChangedAsk, Deadline, KvCaps, KvFailure, KvListReq, KvOut, KvReq, KvUsage,
     PartitionsChanged, PushOut, PushReq, RecordFetch, RecordPush, RecordPushed, RecordsFetched,
@@ -62,6 +64,7 @@ use super::super::real::{
     PUSH_BINARY_FRAMES, PUSH_BINARY_MAGIC, PUSH_BINARY_SHORT, PUSH_BINARY_TXN, PUSH_BINARY_ZSTD,
 };
 use super::super::txn_body::{self, FrameGroup, TxnBody};
+use super::series::{self, Joined};
 use super::{GroupRouter, UNKNOWN};
 
 mod acks;
@@ -2159,6 +2162,78 @@ pub(crate) fn is_list_read(req: &ApiReq) -> bool {
     streams || matches!(target_of(req), Target::Read)
 }
 
+/// Whether `req` is one of the dashboard's reads, which pay for what they hold
+/// (`real/phase2/dash.rs`). A sub-cluster's part of one can be megabytes long:
+/// it is paid for from the answers budget of each node that holds it.
+pub(crate) fn is_dashboard_read(req: &ApiReq) -> bool {
+    const READS: [&str; 8] = [
+        "api/v1/status",
+        "api/v1/analytics/system-metrics",
+        "api/v1/analytics/worker-metrics",
+        "api/v1/analytics/queue-ops",
+        "api/v1/analytics/workload",
+        "api/v1/analytics/queue-lag",
+        "api/v1/analytics/queue-parked-replicas",
+        "api/v1/analytics/retention",
+    ];
+    req.method == "GET" && READS.contains(&req.path.trim_matches('/'))
+}
+
+/// Each sub-cluster's answer to a read of all of them, by its number.
+pub(super) type Parts = Vec<(usize, Result<ApiOut, RsmError>)>;
+
+/// How long a dashboard read waits, the first time, for the room that a part
+/// of it did not find. Then twice as long each time.
+const ROOM_WAIT: Duration = Duration::from_millis(50);
+
+/// What `ctx` asks each group for its part of a list with. The last tenth of the
+/// time is for what comes after the parts.
+pub(super) fn for_parts(ctx: &ReqCtx) -> ReqCtx {
+    let time = ctx.deadline.remaining();
+    ReqCtx {
+        deadline: Deadline::after(time - time / 10),
+        part_of_list: true,
+        ..ctx.clone()
+    }
+}
+
+/// The answer that `join` makes of the parts that `ask` brings.
+///
+/// The part of a dashboard read that finds no room on a node does not wait for
+/// it: this node holds room for the parts it has. It gives them all back, and
+/// asks again a little later. So a read that waits holds no room, and no two of
+/// them wait for each other. After [`RESERVE_WAIT`] it answers what it has.
+pub(super) async fn read_with_room<A, J>(
+    req: &ApiReq,
+    end: Deadline,
+    ask: impl Fn() -> A,
+    join: impl Fn(Parts) -> J,
+) -> Result<ApiOut, RsmError>
+where
+    A: Future<Output = Parts>,
+    J: Future<Output = Result<ApiOut, RsmError>>,
+{
+    let no_room = |a: &Result<ApiOut, RsmError>| matches!(a, Err(RsmError::Overloaded { .. }));
+    let mut until: Option<Instant> = None;
+    let mut wait = ROOM_WAIT;
+    loop {
+        let began = Instant::now();
+        let parts = ask().await;
+        let short = parts.iter().any(|(_, a)| no_room(a));
+        let out = join(parts).await;
+        let now = Instant::now();
+        let until = *until.get_or_insert(now + RESERVE_WAIT);
+        // A read that takes as long as this one would not end in time.
+        let late = now + wait > until || now + wait + (now - began) > end.instant();
+        if !is_dashboard_read(req) || late || !(short || no_room(&out)) {
+            return out;
+        }
+        drop(out);
+        tokio::time::sleep(wait).await;
+        wait *= 2;
+    }
+}
+
 /// A sub-cluster's word that it does not have what was asked for, which is an
 /// answer as good as any. Not that of a node of a release without the route.
 fn has_not(out: &ApiOut) -> bool {
@@ -2895,7 +2970,8 @@ impl GroupRouter {
 
     /// A read asked of every group, the answers joined: `200` when one group
     /// answered with success, its body merged with every other successful one
-    /// ([`merge_answers`](super::series::merge_answers)). It says which
+    /// ([`merge_answers`](super::series::merge_answers)): of a dashboard read as
+    /// text ([`join_texts`](super::series::join_texts)). It says which
     /// sub-clusters it lacks ([`ApiOut::missing`]): those that failed, were
     /// refused, did not end in time, or are not known to this node yet. Until
     /// 2026-12-28 it did not, and what lives there read as gone.
@@ -2913,14 +2989,17 @@ impl GroupRouter {
         mut ctx: ReqCtx,
         req: ApiReq,
     ) -> Result<ApiOut, RsmError> {
-        let time = ctx.deadline.remaining().min(list_read_timeout());
-        ctx.deadline = Deadline::after(time);
-        let parts = ReqCtx {
-            deadline: Deadline::after(time - time / 10),
-            part_of_list: true,
-            ..ctx.clone()
-        };
-        let order = self.group_order(&ctx.tenant);
+        ctx.deadline = Deadline::after(ctx.deadline.remaining().min(list_read_timeout()));
+        let parts = for_parts(&ctx);
+        let ask = || self.ask_everywhere(&parts, &req);
+        let join = |parts| self.join_everywhere(&ctx, &req, parts);
+        read_with_room(&req, parts.deadline, ask, join).await
+    }
+
+    /// Every group's part of a list. One whose part does not fit the others is
+    /// asked again.
+    async fn ask_everywhere(&self, parts: &ReqCtx, req: &ApiReq) -> Parts {
+        let order = self.group_order(&parts.tenant);
         use futures_util::future::join_all;
         let ask = |g: usize| {
             let (h, c, r) = (self.group(g), parts.clone(), req.clone());
@@ -2947,7 +3026,20 @@ impl GroupRouter {
             }
             unsettled = unsettled_in(&answers);
         }
+        answers
+    }
+
+    /// One answer made of every group's part of a list.
+    async fn join_everywhere(
+        &self,
+        ctx: &ReqCtx,
+        req: &ApiReq,
+        answers: Parts,
+    ) -> Result<ApiOut, RsmError> {
+        let unsettled = unsettled_in(&answers);
         let mut status: Option<u16> = None;
+        // Of a dashboard read, whose long lists stay text.
+        let mut texts: Vec<ApiOut> = Vec::new();
         let mut bodies: Vec<Value> = Vec::new();
         let mut missing: Vec<usize> = Vec::new();
         let mut refused: Option<ApiOut> = None;
@@ -2959,7 +3051,11 @@ impl GroupRouter {
                 Ok(_) if unsettled.behind.contains(&g) => continue,
                 Ok(out) if is_ok(out.status) => {
                     status.get_or_insert(out.status);
-                    bodies.push(json_of(&out));
+                    if is_dashboard_read(req) {
+                        texts.push(out);
+                    } else {
+                        bodies.push(json_of(&out));
+                    }
                     continue;
                 }
                 Ok(out) if has_not(&out) => {
@@ -2983,7 +3079,13 @@ impl GroupRouter {
                 "code": "list_incomplete",
             })
         };
-        let (Some(status), Some(mut v)) = (status, super::series::merge_answers(bodies)) else {
+        let whole = if is_dashboard_read(req) {
+            let budget = answer_permit::budget_of(ctx);
+            Some(series::join_texts(&texts, &budget)?)
+        } else {
+            series::merge_answers(bodies).map(Joined::from)
+        };
+        let (Some(status), Some(mut whole)) = (status, whole) else {
             // Nobody has it. "Not found" only when everybody said so: a group
             // that did not answer may have it.
             return match (refused, first_error, not_found) {
@@ -2995,7 +3097,8 @@ impl GroupRouter {
                 (None, None, None) => Ok(ApiOut::json(200, "{}")),
             };
         };
-        if !self.enrich_kafka_groups(&ctx, &req, &mut v).await {
+        let v = &mut whole.rest;
+        if !self.enrich_kafka_groups(ctx, req, v).await {
             // The home did not say which of these groups are Kafka's.
             missing.push(self.default_group(&ctx.tenant));
         }
@@ -3003,17 +3106,19 @@ impl GroupRouter {
         missing.retain(|g| *g != UNKNOWN && ctx.sees_sub_clusters);
         missing.sort_unstable();
         missing.dedup();
-        let refuse = incomplete && is_whole_or_nothing(&req);
+        let refuse = incomplete && is_whole_or_nothing(req);
         if refuse {
-            v = not_whole();
+            *v = not_whole();
         }
-        if let Some(o) = v.as_object_mut().filter(|_| !is_keyed_by_name(&req)) {
+        if let Some(o) = v.as_object_mut().filter(|_| !is_keyed_by_name(req)) {
             o.insert("incomplete".into(), json!(incomplete));
             if ctx.sees_sub_clusters {
                 o.insert("subClustersMissing".into(), json!(missing));
             }
         }
-        let mut out = joined(if refuse { 503 } else { status }, v);
+        let mut out = ApiOut::json(if refuse { 503 } else { status }, whole.text());
+        drop(whole);
+        answer_permit::attach(&mut out, answer_permit::of_all(texts));
         out.missing = incomplete.then_some(missing);
         Ok(out)
     }

@@ -522,6 +522,19 @@ pub async fn room(budget: &ByteBudget, bytes: u64, wait: Duration) -> Result<Per
     answer_permit::spare_within(budget, bytes, wait).await
 }
 
+/// Room for `bytes` more of a read that holds `held`, here or on the node that
+/// asks for it: at once, or not at all. A small answer needs none.
+pub fn more_room(budget: &ByteBudget, held: u64, bytes: u64) -> Result<Option<Permit>, RsmError> {
+    let need = held.saturating_add(bytes);
+    if need > Room::most(budget) {
+        return Err(too_large(budget, need));
+    }
+    if bytes < pop_stream::FREE_BYTES as u64 {
+        return Ok(None);
+    }
+    answer_permit::spare_within_blocking(budget, bytes, Duration::ZERO).map(Some)
+}
+
 fn megabytes_up(bytes: u64) -> String {
     tenths(bytes.saturating_mul(10).div_ceil(1 << 20))
 }
@@ -602,6 +615,10 @@ pub struct Plan {
     /// The most bytes one node may send of one slice. It grows when a single
     /// minute has more.
     pub most: u64,
+    /// How often the text is in memory until it is sent, and paid for: a part
+    /// of a list is copied once more, into the answer to the node that asked
+    /// for it or into the whole list.
+    pub copies: u64,
 }
 
 /// An hour: what the default window of every view asked of a node in one go
@@ -805,14 +822,15 @@ where
         .map(|m| m.id)
         .filter(|id| lost.contains(id))
         .collect();
+    let copies = plan.copies;
     let (text, mut permit, sums) = blocking({
         let missing = missing.clone();
-        move || finish(fold, room, &missing)
+        move || finish(fold, room, &missing, copies)
     })
     .await??;
     stats.sums = sums;
     stats.most_paid = stats.most_paid.max(permit.bytes());
-    permit.shrink_to(text.capacity());
+    permit.shrink_to(text.capacity().saturating_mul(copies as usize));
     Ok((text, permit, missing))
 }
 
@@ -902,11 +920,12 @@ fn add<F: Fold>(
 
 /// Write the answer: counted first, so that its text is paid for before it is
 /// made and is one string of its own size. With the text go all the room the
-/// read had, and what the sums took.
+/// read had, and what the sums took: they are gone before the text is copied.
 fn finish<F: Fold>(
     mut fold: F,
     mut room: Room,
     missing: &[u64],
+    copies: u64,
 ) -> Result<(String, Permit, u64), Stop> {
     fold.end();
     let held = fold.held();
@@ -920,7 +939,7 @@ fn finish<F: Fold>(
         }
         Ok(())
     })?;
-    room.cover(held + len)?;
+    room.cover((held + len).max(copies * len))?;
     let mut text = String::with_capacity(usize::try_from(len).unwrap_or(0));
     fold.write(missing, &mut |piece| {
         text.push_str(piece);
@@ -1058,6 +1077,8 @@ mod tests {
         older: Vec<u64>,
         /// This node answers so many times, then never again.
         stops: Option<(u64, usize)>,
+        /// It does answer then, but no rows.
+        garbles: bool,
         /// Every ask, and the length of what was sent back.
         said: Mutex<Vec<(u64, Ask, u64)>>,
         missed: Mutex<Vec<u64>>,
@@ -1072,6 +1093,7 @@ mod tests {
                 churn,
                 older: Vec::new(),
                 stops: None,
+                garbles: false,
                 said: Mutex::new(Vec::new()),
                 missed: Mutex::new(Vec::new()),
                 before: Box::new(|_| {}),
@@ -1105,7 +1127,10 @@ mod tests {
                 all.push((node.id, ask.clone(), len));
             };
             if self.stops == Some((node.id, asked)) {
-                return Err("no answer".into());
+                return match self.garbles {
+                    true => Ok(NodeAnswer::Text(Bytes::from_static(b"{\"worker\":7}"))),
+                    false => Err("no answer".into()),
+                };
             }
             if node.addr.is_none() {
                 (self.before)(asked);
@@ -1184,6 +1209,7 @@ mod tests {
                 at_first: 0,
                 wait: self.wait,
                 end: Instant::now() + self.time,
+                copies: 1,
                 first_us: self.first_us,
                 most: self.most,
             }
@@ -1592,6 +1618,82 @@ mod tests {
         }
     }
 
+    /// A mean of floats depends on the order they are added in. The status
+    /// adds the samples of a bucket node by node, as it did when it had them
+    /// all at once, however the slices bring them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mean_has_the_same_last_digit_whatever_the_slices() {
+        let dir = Dir::new();
+        let begin = trunc_us(now(), HOUR) - DAY;
+        let node = |name: &str, users: [f64; 2]| {
+            let store = dir.store(name);
+            let row = |minute: usize| SystemRow {
+                hostname: name.into(),
+                ..sample(begin + minute as i64 * US_PER_MIN, users[minute])
+            };
+            store.append(Flush {
+                worker: vec![WorkerRow {
+                    at_us: begin,
+                    hostname: name.into(),
+                    ..Default::default()
+                }],
+                system: vec![row(0), row(1)],
+                ..Default::default()
+            });
+            store
+        };
+        // Their mean is 0.095. It comes out as 0.09 when they are added in this
+        // order, and as 0.1 when they are added minute by minute.
+        let stores = vec![node("n1", [1.0, 2.0]), node("n2", [30.0, 5.0])];
+        let nodes = Fake::new(stores, None);
+        let window = window(begin, begin + DAY);
+        for terms in [Terms::whole(), Terms::slices(US_PER_MIN, 16 << 10)] {
+            let got = read("status", &nodes, &window, &terms).await;
+            let got = got.expect("a read");
+            let v: Value = serde_json::from_str(&got.text).expect("json");
+            let user = &v["throughput"][0]["queenCpuUserPct"];
+            assert_eq!(*user, 0.09, "{:?}", got.stats);
+        }
+    }
+
+    /// This node's rows and its churn share what one node may give of a slice.
+    #[test]
+    fn the_rows_and_the_churn_of_this_node_share_one_limit() {
+        let dir = Dir::new();
+        let store = dir.store("n1");
+        let churn = crate::rsm::local_metrics::open(dir.0.join("local.db")).expect("local.db");
+        let bucket_us = trunc_us(now() - HOUR, US_PER_MIN);
+        let names: Vec<String> = (0..20).map(|i| format!("q{i}")).collect();
+        for q in &names {
+            churn.record_churn(bucket_us, "t1", q, 1, 0);
+        }
+        let row = |q: &String| QueueRow {
+            bucket_us,
+            tenant: "t1".into(),
+            queue: q.clone(),
+            ..Default::default()
+        };
+        store.append(Flush {
+            queue: names.iter().map(row).collect(),
+            ..Default::default()
+        });
+        let of = |most: u64| {
+            let ask = Ask {
+                tenant: Some("t1".into()),
+                max_bytes: Some(most),
+                ..Ask::of(&["queue"], now() - DAY, now())
+            };
+            own_rows(Some(&store), Some(&churn), &ask)
+        };
+        let NodeAnswer::Own { rows, churn: came } = of(1 << 20) else {
+            panic!("forty rows are too large");
+        };
+        assert_eq!((rows.queue.len(), came.len()), (20, 20));
+        let all = rows.text_cost() + came.iter().map(ChurnRow::text_cost).sum::<u64>();
+        assert!(matches!(of(all), NodeAnswer::Own { .. }));
+        assert!(matches!(of(all - 1), NodeAnswer::TooLarge(n) if n == all));
+    }
+
     #[test]
     fn a_slice_ends_at_a_bucket_or_at_a_minute() {
         let mut rng = Rng::new(3);
@@ -1675,11 +1777,12 @@ mod tests {
         for view in VIEWS {
             let two = Fake::new(stores[..2].to_vec(), Some(churn.clone()));
             let two = read(view, &two, &window, &terms).await.expect("two nodes");
-            for after in [0, 3] {
+            for (after, garbles) in [(0, false), (3, false), (0, true), (3, true)] {
                 let mut nodes = Fake::new(stores.clone(), Some(churn.clone()));
                 nodes.stops = Some((3, after));
+                nodes.garbles = garbles;
                 let got = read(view, &nodes, &window, &terms).await.expect("a read");
-                let what = format!("{view}, silent after {after}: {:?}", got.stats);
+                let what = format!("{view}, {after} answers, {garbles}: {:?}", got.stats);
                 assert_eq!(got.missing, [3], "{what}");
                 assert_eq!(*nodes.missed.lock().expect("missed"), [3], "{what}");
                 assert_eq!(got.stats.restarts, u32::from(after > 0), "{what}");
@@ -1691,6 +1794,13 @@ mod tests {
                     .text
                     .replace("\"nodesMissing\":[3]", "\"nodesMissing\":[]");
                 same(&got, &two.text, &what);
+            }
+            // This node's own rows are never missing: that is an error.
+            for after in [0, 3] {
+                let mut nodes = Fake::new(stores.clone(), Some(churn.clone()));
+                nodes.stops = Some((1, after));
+                let got = read(view, &nodes, &window, &terms).await;
+                assert!(matches!(got, Err(RsmError::Internal(_))), "{view}");
             }
         }
     }
@@ -1799,6 +1909,27 @@ mod tests {
         same(&got.text, &alone.text, "after a new start");
         drop(got);
         assert_eq!(budget.stats().held_bytes, 0);
+
+        // The other one keeps it now. The read waits for all that it was short
+        // of before it begins again, and not for less, again and again.
+        let kept: Arc<Mutex<Option<Permit>>> = Arc::default();
+        nodes.before = Box::new({
+            let (budget, kept) = (budget.clone(), kept.clone());
+            move |asked| {
+                if asked == 2 {
+                    let s = budget.stats();
+                    let rest = s.room_bytes / 4 * 3 - s.held_bytes;
+                    *kept.lock().expect("kept") = budget.try_acquire(rest as usize);
+                }
+            }
+        });
+        nodes.said.lock().expect("said").clear();
+        terms.wait = Duration::from_millis(200);
+        terms.time = Duration::from_secs(10);
+        let got = read("queue-ops", &nodes, &window, &terms).await;
+        assert!(matches!(got, Err(RsmError::Overloaded { .. })));
+        let kept = kept.lock().expect("kept").take().expect("its room");
+        assert_eq!(budget.stats().held_bytes, kept.bytes());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1822,7 +1953,10 @@ mod tests {
             })
             .collect();
         let year = |y: i64| parse_ts_us(&format!("{y}-01-01T00:00:00Z")).expect("a year");
-        let terms = Terms::slices(FIRST_SLICE_US, 1 << 20);
+        let terms = Terms {
+            time: Duration::from_secs(20),
+            ..Terms::slices(FIRST_SLICE_US, 1 << 20)
+        };
         for (view, list) in [
             ("system-metrics", "replicas"),
             ("queue-ops", "series"),
@@ -1854,6 +1988,40 @@ mod tests {
             let v: Value = serde_json::from_str(&none.text).expect("json");
             assert_eq!(v[list], json!([]), "{view}");
             assert_eq!(v["nodesMissing"], json!([]), "{view}");
+        }
+    }
+
+    /// The next slice stays as long as this one when the nodes took their time
+    /// for it, or when one sent more than half of what it may: it would refuse
+    /// twice as much, and be asked again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_longer_slice_follows_one_that_was_slow_or_large() {
+        let dir = Dir::new();
+        let store = dir.store("n1");
+        let end = trunc_us(now(), HOUR);
+        let row = |m: i64| ParkedRow {
+            bucket_us: end - m * US_PER_MIN,
+            tenant: "t1".into(),
+            queue: "q1".into(),
+            hostname: "n1".into(),
+            worker_id: 0,
+            parked_count: 1,
+        };
+        store.append(Flush {
+            parked: (1..=4 * 60).rev().map(row).collect(),
+            ..Default::default()
+        });
+        let hour = 60 * row(1).text_cost();
+        let window = window(end - 4 * HOUR, end);
+        for (what, slow, most) in [("slow", true, 16 * hour), ("large", false, hour * 3 / 2)] {
+            let mut nodes = Fake::new(vec![store.clone()], None);
+            if slow {
+                nodes.before = Box::new(|_| std::thread::sleep(QUICK));
+            }
+            let got = read("parked", &nodes, &window, &Terms::slices(HOUR, most)).await;
+            // Four hours, and the last instant of the window.
+            assert_eq!(got.expect("a read").stats.slices, 5, "{what}");
+            assert_eq!(nodes.asks_of(1).len(), 5, "{what}: asked again");
         }
     }
 
@@ -1896,6 +2064,60 @@ mod tests {
         }
     }
 
+    /// The text is paid for before it is made, as often as it will be in
+    /// memory, whatever the slices and the sums took.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_text_is_paid_for_before_it_is_made() {
+        const LEN: u64 = 1 << 20;
+        /// A view that keeps nothing and says a lot.
+        #[derive(Clone)]
+        struct Long {
+            budget: ByteBudget,
+            /// What the read held when each writing began.
+            held: Arc<Mutex<Vec<u64>>>,
+        }
+        impl Fold for Long {
+            fn add(&mut self, _: Slice) {}
+            fn held(&self) -> u64 {
+                0
+            }
+            fn write(&self, _: &[u64], out: &mut Out) -> Result<(), Stop> {
+                let held = self.budget.stats().held_bytes;
+                self.held.lock().expect("held").push(held);
+                (0..1_024).try_for_each(|_| out(&" ".repeat(1_024)))
+            }
+        }
+        let dir = Dir::new();
+        let nodes = Fake::new(vec![dir.store("n1")], None);
+        let span = Span {
+            from_us: now() - HOUR,
+            to_us: now(),
+            bucket_minutes: 1,
+        };
+        for (size, copies, fits) in [(8 * LEN, 1, true), (8 * LEN, 2, true), (LEN, 1, false)] {
+            let view = Long {
+                budget: ByteBudget::new("t", size),
+                held: Arc::default(),
+            };
+            let terms = Terms {
+                budget: view.budget.clone(),
+                ..Terms::slices(HOUR, 16 << 10)
+            };
+            let mut plan = terms.plan(Ask::of(&["parked"], span.from_us, span.to_us), span);
+            plan.copies = copies;
+            let got = read_in_slices(&nodes, &plan, || ready(Ok(view.clone()))).await;
+            let held = view.held.lock().expect("held").clone();
+            if fits {
+                let got = got.expect("a read");
+                assert_eq!(got.text.len() as u64, LEN);
+                assert!(held.len() == 2 && held[1] >= copies * LEN, "{held:?}");
+                assert_eq!(got.permit.bytes(), copies * LEN);
+            } else {
+                assert!(got.is_err() && held.len() == 1, "it was made: {held:?}");
+            }
+        }
+    }
+
     /// Whatever the number of nodes, a slice of all of them is a small part of
     /// what the budget can hand out, down to the smallest budget there is.
     #[test]
@@ -1929,10 +2151,18 @@ mod tests {
         };
         let plan = terms.plan(Ask::of(&["parked"], 0, now()), span);
         let began = Instant::now();
-        let got = read_in_slices(&Stuck, &plan, || ready(Ok(fold.clone()))).await;
-        assert!(matches!(got, Err(RsmError::Timeout)));
+        let read_it = read_in_slices(&Stuck, &plan, || ready(Ok(fold.clone())));
+        let got = tokio::time::timeout(Duration::from_secs(20), read_it).await;
+        assert!(matches!(got, Ok(Err(RsmError::Timeout))));
         assert!(began.elapsed() >= Duration::from_millis(300));
         assert_eq!(terms.budget.stats().held_bytes, 0);
+
+        // Its last rows come after that time.
+        let dir = Dir::new();
+        let mut late = Fake::new(vec![dir.store("n1")], None);
+        late.before = Box::new(|_| std::thread::sleep(Duration::from_millis(400)));
+        let got = read("parked", &late, &window(now() - HOUR, now()), &terms).await;
+        assert!(matches!(got, Err(RsmError::Timeout)));
     }
 
     /// What a row of a real node looks like: every gauge of the collector.
@@ -2219,6 +2449,10 @@ mod tests {
             assert_eq!(p.bucket_us, end - 7 * DAY + hour as i64 * HOUR);
             let middle = 3.0 * hour as f64 + 1.0;
             assert_eq!(text["metrics"]["cpu"]["user_us"]["avg"], middle, "{text}");
+            // It says a little more than what it takes on the way.
+            let (len, cost) = (serde_json::to_vec(p).expect("json").len(), p.text_cost());
+            let little = len as u64..=len as u64 + 64;
+            assert!(little.contains(&cost), "{len} bytes, reckoned {cost}");
         }
         assert!(of_week(2 * MIB, Some("n2")).points.is_empty());
 
@@ -2241,6 +2475,72 @@ mod tests {
         assert!(no_rows(&got) && got.points.is_empty());
         assert!(got.too_large > Some(2 * MIB), "{:?}", got.too_large);
         assert_eq!(ask(end - DAY, end - HOUR, 2 * MIB, None).points.len(), 23);
+    }
+
+    /// A node with a sample a minute in the day before `end`, and the size of
+    /// their text.
+    fn a_day_of_samples(dir: &Dir, end: i64) -> (Arc<DashStore>, u64) {
+        let store = dir.store("n1");
+        let mut rng = Rng::new(19);
+        let row = |m: i64| SystemRow {
+            metrics_json: full_metrics(&mut rng),
+            ..sample(end - m * US_PER_MIN, 1.0)
+        };
+        let system: Vec<SystemRow> = (1..=24 * 60).rev().map(row).collect();
+        let size = system.iter().map(SystemRow::text_cost).sum();
+        store.append(Flush {
+            system,
+            ..Default::default()
+        });
+        (store, size)
+    }
+
+    /// The Cluster page over a week: the other nodes send their points, and no
+    /// row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_rows_of_the_cluster_page_stay_on_their_node() {
+        let dir = Dir::new();
+        let end = trunc_us(now(), HOUR);
+        let (store, size) = a_day_of_samples(&dir, end);
+        let nodes = Fake::new(vec![dir.store("reader"), store], None);
+        let terms = Terms::slices(FIRST_SLICE_US, 1 << 20);
+        let got = read(
+            "system-metrics",
+            &nodes,
+            &window(end - 7 * DAY, end),
+            &terms,
+        )
+        .await;
+        let v: Value = serde_json::from_str(&got.expect("a read").text).expect("json");
+        assert_eq!(v["pointCount"], 24);
+        let sent: u64 = nodes.asks_of(2).iter().map(|(_, len)| len).sum();
+        assert!(sent <= size / 40, "{sent} bytes for {size} of rows");
+    }
+
+    /// A node goes through its rows a minute at a time: a day of them is many
+    /// times as much as its points, and is never in memory as a whole.
+    #[test]
+    fn a_node_makes_points_without_a_copy_of_all_their_rows() {
+        let dir = Dir::new();
+        let end = trunc_us(now(), HOUR);
+        let (store, size) = a_day_of_samples(&dir, end);
+        let ask = Ask {
+            points: Some(PointsAsk {
+                bucket_minutes: 60,
+                hostname: None,
+                worker_id: None,
+            }),
+            max_bytes: Some(1 << 20),
+            ..Ask::of(&["system"], end - DAY, end)
+        };
+        let (got, peak) = crate::test_alloc::peak_during(|| own_rows(Some(&store), None, &ask));
+        let NodeAnswer::Own { rows, .. } = got else {
+            panic!("a day of points is too large");
+        };
+        assert_eq!(rows.points.len(), 24);
+        if let Some(peak) = peak {
+            assert!(peak as u64 <= size / 4, "{peak} bytes for {size} of rows");
+        }
     }
 
     /// A node that got the data directory of another one has samples of the

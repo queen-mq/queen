@@ -3746,9 +3746,10 @@ async fn a_lost_then_refused_forward_is_in_doubt_and_stored_once() {
 /// dashboard rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_week_of_three_nodes_is_read_in_slices() {
-    use super::facade::{a_week_of_node_rows, busy_minutes, make_queues, window};
+    use super::facade::{a_week_of_node_rows, busy_minutes, make_queues, window, WEEK_END_S};
     use crate::membudget::ByteBudget;
     use crate::rsm::facade::{pop_stream, ApiReq, Deadline, ReqCtx};
+    use crate::rsm::replicator::raft::AnswerInRoom;
     use serde_json::{json, Value};
     let _one = serial().await;
     log_init();
@@ -3767,7 +3768,8 @@ async fn a_week_of_three_nodes_is_read_in_slices() {
     busy_minutes(TENANT, &queues);
 
     // The same window for every read.
-    let week = format!("{}&hostname={host}", window(-7 * 24 * 3_600, 0));
+    let week = window(-7 * 24 * 3_600, -WEEK_END_S);
+    let week = format!("{week}&hostname={host}");
     let soon = window(0, 3_600);
     let read = |facade: Arc<RaftFacade>, path: &'static str, query: String| async move {
         // As a broker of 1 GiB has, and less.
@@ -3844,13 +3846,36 @@ async fn a_week_of_three_nodes_is_read_in_slices() {
     }
     assert_eq!(all[0]["replicaCount"], 1);
     assert_eq!(all[0]["pointCount"], hours);
-    let pushed: i64 = all[1]["timeSeries"]
+    let lags: i64 = all[1]["timeSeries"]
         .as_array()
         .expect("points")
         .iter()
-        .map(|p| p["pushMessages"].as_i64().unwrap_or(0))
+        .map(|p| p["lagCount"].as_i64().unwrap_or(0))
         .sum();
-    assert_eq!(pushed, 7 * 167 * 60);
+    assert_eq!(lags, 7 * 165 * 60);
+
+    // A node of an earlier release sends all it has of an hour, whatever it is
+    // asked for. What its asker has no room for is not read.
+    let repl = follower().repl_for_test();
+    let members = repl.cluster_view().expect("a cluster").members;
+    let peer = members.iter().find(|m| m.node_id == other as u64 + 1);
+    let peer = peer.expect("a member").raft_addr.clone();
+    let from = (crate::util::now_epoch_ms() - 100 * 3_600_000) * 1_000;
+    let hour = json!({"kind": "rows", "fromUs": from, "toUs": from + 3_600_000_000i64});
+    let call = |max: u64| {
+        let (body, ttl) = (hour.to_string().into(), Duration::from_secs(20));
+        repl.call_peer_max(&peer, "/raft/v1/local", body, ttl, max)
+    };
+    let len = match call(u64::MAX).await.expect("an answer") {
+        AnswerInRoom::Whole(text) => text.len() as u64,
+        AnswerInRoom::TooLarge(n) => panic!("{n} bytes are too many"),
+    };
+    assert!(len > 60 * 2_000, "{len}");
+    let short = call(len - 1).await.expect("an answer");
+    assert!(matches!(short, AnswerInRoom::TooLarge(n) if n == len));
+    let fits = call(len).await.expect("an answer");
+    assert!(matches!(fits, AnswerInRoom::Whole(_)));
+    drop(repl);
 
     let down = nodes[other].take().expect("the other follower");
     close_facade(down).await;

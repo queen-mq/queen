@@ -217,10 +217,11 @@ mod tests {
     #[test]
     fn the_sums_of_the_score_copy_no_row() {
         let dir = std::env::temp_dir().join(format!("queen-health-sums-{}", std::process::id()));
-        // One store per process, which other tests write too: hence a tenant
-        // of its own.
+        // One store per process, which other tests write and read too: hence a
+        // tenant of its own, and minutes nine hours ahead.
         let store = open_global(&dir.join("dash.db")).expect("a store");
-        let minute = trunc_us(super::super::super::wall_micros(), US_PER_MIN);
+        let ahead = 9 * 60 * US_PER_MIN;
+        let minute = trunc_us(super::super::super::wall_micros() + ahead, US_PER_MIN);
         let rows = |tenant: &str| -> Vec<QueueRow> {
             (0..15 * 1_000)
                 .map(|i| QueueRow {

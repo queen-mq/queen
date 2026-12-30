@@ -195,6 +195,15 @@ pub fn fit(permit: &mut Permit, len: usize) {
     }
 }
 
+/// The permits of several answers as one, for the answer made of them.
+pub fn of_all(answers: Vec<super::ApiOut>) -> Option<Permit> {
+    let permits = answers.into_iter().filter_map(|a| a.permit);
+    permits.filter_map(Arc::into_inner).reduce(|mut all, one| {
+        all.absorb(one);
+        all
+    })
+}
+
 /// Put `permit` on `out`'s body, fitted to it.
 pub fn attach(out: &mut super::ApiOut, permit: Option<Permit>) {
     if let Some(mut p) = permit {
@@ -272,6 +281,33 @@ mod tests {
         );
         assert!(spare(&budget, 385 * KIB).is_none());
         assert!(spare(&budget, 384 * KIB).is_some());
+    }
+
+    /// The memory guard changes what the budget hands out at any moment, also
+    /// between the taking and the look at it: a read never gets less than it
+    /// asked for, and pays for, without knowing.
+    #[test]
+    fn spare_room_is_never_less_than_asked_for() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let budget = ByteBudget::new("t", KIB * KIB);
+        let done = AtomicBool::new(false);
+        let least = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    budget.set_room(512 * KIB);
+                    budget.set_room(KIB * KIB);
+                }
+            });
+            let until = std::time::Instant::now() + Duration::from_millis(500);
+            let mut least = u64::MAX;
+            while std::time::Instant::now() < until {
+                let got = spare(&budget, 600 * KIB).map_or(u64::MAX, |p| p.bytes());
+                least = least.min(got);
+            }
+            done.store(true, Ordering::Relaxed);
+            least
+        });
+        assert!(least >= 600 * KIB, "{least}");
     }
 
     #[test]
