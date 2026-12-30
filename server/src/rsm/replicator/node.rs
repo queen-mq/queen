@@ -20,8 +20,8 @@ use tokio::sync::{watch, Notify as ApplyWake};
 use super::local::{LocalReplicator, OpenConfig, Waker};
 use super::raft::{ClusterConfig, RaftReplicator};
 use super::{
-    AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
-    Replicator, Role,
+    AppliedAt, Membership, MembershipChange, NodeId, PlannedAt, ProposeError, ReplError,
+    ReplMetrics, Replicator, Role,
 };
 use crate::rsm::apply::{self, ApplyStats};
 use crate::rsm::qlog::set::QLogReader;
@@ -97,12 +97,14 @@ impl<S: Store + 'static> NodeReplicator<S> {
             clock,
             exit_on_restart,
             None,
+            None,
         )
     }
 
     /// [`NodeReplicator::open_with`], with the openraft replicator's options
     /// given (`Some`, a test's cluster node) instead of read from the
-    /// environment (`None`).
+    /// environment (`None`), and what a membership change pauses the batcher
+    /// with ([`RaftReplicator::open_with`]).
     #[allow(clippy::too_many_arguments)]
     pub fn open_with_opts(
         kind: ReplicatorKind,
@@ -113,6 +115,7 @@ impl<S: Store + 'static> NodeReplicator<S> {
         clock: Arc<dyn apply::Clock>,
         exit_on_restart: bool,
         opts: Option<super::raft::RaftOpts>,
+        quiesce: Option<super::raft::QuiesceHook>,
     ) -> io::Result<NodeReplicator<S>> {
         let data_dir = &cfg.data_dir;
         match kind {
@@ -136,7 +139,7 @@ impl<S: Store + 'static> NodeReplicator<S> {
                     Some(o) => o,
                     None => super::raft::RaftOpts::from_env(exit_on_restart)?,
                 };
-                RaftReplicator::open_with(store, cfg, cluster, waker, clock, opts)
+                RaftReplicator::open_with(store, cfg, cluster, waker, clock, opts, quiesce)
                     .map(NodeReplicator::Raft)
             }
         }
@@ -401,13 +404,21 @@ impl<S: Store + 'static> Replicator for NodeReplicator<S> {
         &self,
         entry: Bytes,
         planned: Arc<crate::rsm::entry::Entry>,
+        at: Option<PlannedAt>,
         deadline: Instant,
     ) -> Result<AppliedAt, ProposeError> {
         // Both backends submit in their first poll; this `match` adds no
         // suspension point before it.
         match self {
-            NodeReplicator::Local(r) => r.propose_entry(entry, planned, deadline).await,
-            NodeReplicator::Raft(r) => r.propose_entry(entry, planned, deadline).await,
+            NodeReplicator::Local(r) => r.propose_entry(entry, planned, at, deadline).await,
+            NodeReplicator::Raft(r) => r.propose_entry(entry, planned, at, deadline).await,
+        }
+    }
+
+    fn log_end(&self) -> tokio::sync::oneshot::Receiver<AppliedAt> {
+        match self {
+            NodeReplicator::Local(r) => r.log_end(),
+            NodeReplicator::Raft(r) => r.log_end(),
         }
     }
 

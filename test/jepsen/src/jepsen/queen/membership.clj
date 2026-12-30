@@ -104,9 +104,10 @@
                          (:membership b) (assoc :membership (summary (:membership b)))))))
 
 (def transient-codes
-  "409 codes a later attempt can pass: another change still running, or the
-  view the change was checked against moved on."
-  #{"in_flight" "membership_changed" "leader_changed"})
+  "409 codes a later attempt can pass: another change still running, a leader
+  whose writes in flight did not end in time or that is stopping, or the view
+  the change was checked against moved on."
+  #{"in_flight" "busy" "membership_changed" "leader_changed"})
 
 (defn change!
   "Sends one change through the candidate nodes in turn (a node that does not

@@ -145,6 +145,15 @@ impl Replicator for SupersededLeader {
         }
     }
 
+    /// Appended in the propose itself: the end is known at once.
+    fn log_end(&self) -> oneshot::Receiver<AppliedAt> {
+        let term = match *self.role_rx.borrow() {
+            Role::Leader { term } => term,
+            _ => 2,
+        };
+        crate::rsm::replicator::known_end(self.next_index.load(Ordering::Acquire) - 1, term)
+    }
+
     fn role(&self) -> Role {
         *self.role_rx.borrow()
     }

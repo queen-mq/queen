@@ -1204,6 +1204,11 @@ impl RaftFacade {
             engine: engine.clone(),
             front: front.clone(),
         });
+        // A membership change pauses the batcher around openraft's own config
+        // entries (batcher::QuiesceReq). A change may come as soon as the
+        // replicator is open, before there is a batcher: it waits for the one
+        // below.
+        let (quiesce_tx, quiesce_rx) = tokio::sync::mpsc::unbounded_channel();
         let repl = Arc::new(
             NodeReplicator::open_with_opts(
                 kind,
@@ -1215,6 +1220,7 @@ impl RaftFacade {
                 // The binary exits to load a received snapshot; tests reopen.
                 storage_pressure_enabled,
                 raft_opts,
+                Some(crate::rsm::batcher::quiesce_hook(quiesce_tx)),
             )
             .map_err(|e| {
                 format!(
@@ -1326,9 +1332,6 @@ impl RaftFacade {
             ),
         }
 
-        // A membership change pauses the batcher around openraft's own config
-        // entries (batcher::QuiesceReq).
-        let (quiesce_tx, quiesce_rx) = tokio::sync::mpsc::unbounded_channel();
         // The engine's leader lease: how long ago a quorum last acknowledged
         // this node as leader (weak: the facade's shutdown takes the
         // replicator back by value).
@@ -1442,9 +1445,6 @@ impl RaftFacade {
             )
         });
         drop(link_tx);
-        if let NodeReplicator::Raft(r) = &*repl {
-            r.set_quiesce_hook(crate::rsm::batcher::quiesce_hook(quiesce_tx));
-        }
         let admit = crate::rsm::admit::global();
         let gate = Arc::new(super::gate::WriteGate::for_node(
             super::gate::DiskCfg {

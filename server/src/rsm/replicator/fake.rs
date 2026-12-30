@@ -8,7 +8,9 @@
 //! Each `propose` consumes one [`Step`] step from a queue (or the default
 //! when the queue is empty). The current role gates first: a `propose` while
 //! not leader is `NotLeader` before the script is even read, exactly as the
-//! planner expects.
+//! planner expects. Then the place: an entry planned anywhere but at the end
+//! of the log is refused, as openraft refuses it, and takes no step
+//! ([`Replicator::propose_entry`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,11 +19,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
 use super::{
-    AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
-    Replicator, Role,
+    AppliedAt, Membership, MembershipChange, NodeId, PlannedAt, ProposeError, ReplError,
+    ReplMetrics, Replicator, Role,
 };
 
 /// What one scripted `propose` does.
@@ -31,6 +33,10 @@ pub enum Step {
     Now,
     /// Resolve `Ok` after a delay (a slow but healthy commit).
     After(Duration),
+    /// Append only after this delay, and resolve `Ok` then: an entry the
+    /// replicator holds back. Its place is taken, and the log does not show it
+    /// yet.
+    LogAfter(Duration),
     /// Resolve with this error before appending (`NotLeader`, `Refused`, …).
     Fail(ProposeError),
     /// Resolve with this error after a delay, with nothing appended: an
@@ -56,6 +62,15 @@ struct Shared {
     /// How many times the driver dropped its pipeline
     /// ([`Replicator::drop_unlogged`]).
     dropped: AtomicU64,
+    /// The questions about the log's end that wait for their answer, while
+    /// answers are held back ([`FakeReplicator::hold_ends`]).
+    ends: Mutex<Option<Vec<oneshot::Sender<AppliedAt>>>>,
+    /// How many of the newest entries the metrics do not show yet
+    /// ([`FakeReplicator::metrics_behind`]).
+    metrics_behind: AtomicU64,
+    /// How long the refusal of an entry planned for another place takes
+    /// ([`FakeReplicator::refuse_after`]).
+    refuse_after: Mutex<Duration>,
     /// Every proposed entry's bytes, in order, for a test to inspect.
     log: Mutex<Vec<Bytes>>,
     script: Mutex<VecDeque<Step>>,
@@ -100,6 +115,9 @@ impl FakeReplicator {
                 next_index: AtomicU64::new(1),
                 proposals: AtomicU64::new(0),
                 dropped: AtomicU64::new(0),
+                ends: Mutex::new(None),
+                metrics_behind: AtomicU64::new(0),
+                refuse_after: Mutex::new(Duration::ZERO),
                 log: Mutex::new(Vec::new()),
                 script: Mutex::new(VecDeque::new()),
                 default: Mutex::new(Step::Now),
@@ -167,6 +185,64 @@ impl FakeReplicator {
         self.shared.dropped.load(Ordering::Acquire)
     }
 
+    /// From now on nobody is told where the log ends, as while an entry that
+    /// was handed over before the question is still on its way there. Until
+    /// [`Self::answer_ends`] or [`Self::drop_ends`].
+    pub fn hold_ends(&self) {
+        self.ends().get_or_insert_default();
+    }
+
+    /// Answer who asked where the log ends, and whoever asks from now on.
+    pub fn answer_ends(&self) {
+        let waiting = self.ends().take();
+        for tx in waiting.into_iter().flatten() {
+            let _ = tx.send(self.end());
+        }
+    }
+
+    /// Leave who asked where the log ends without an answer, as a replicator
+    /// that stops does.
+    pub fn drop_ends(&self) {
+        self.ends().take();
+    }
+
+    /// How many questions about the log's end wait for their answer.
+    pub fn ends_waiting(&self) -> usize {
+        self.ends().as_ref().map_or(0, Vec::len)
+    }
+
+    fn ends(&self) -> std::sync::MutexGuard<'_, Option<Vec<oneshot::Sender<AppliedAt>>>> {
+        self.shared.ends.lock().expect("ends")
+    }
+
+    fn end(&self) -> AppliedAt {
+        AppliedAt {
+            index: self.shared.next_index.load(Ordering::Acquire) - 1,
+            term: self.term(),
+        }
+    }
+
+    /// From now on the metrics leave the log's newest `n` entries out, as
+    /// openraft's do between an append and their next refresh.
+    pub fn metrics_behind(&self, n: u64) {
+        self.shared.metrics_behind.store(n, Ordering::Release);
+    }
+
+    /// From now on an entry planned for another place than the log's end is
+    /// refused after `d` only: the real one waits its turn first.
+    pub fn refuse_after(&self, d: Duration) {
+        *self.shared.refuse_after.lock().expect("refuse") = d;
+    }
+
+    /// One more entry reaches the log, and is not applied yet
+    /// ([`Self::set_applied`]): one handed over before the driver gave its
+    /// pipeline up, or one of the replicator's own. Its index.
+    pub fn log_another(&self) -> u64 {
+        let index = self.take_place();
+        self.shared.committed.fetch_max(index, Ordering::AcqRel);
+        index
+    }
+
     /// Force the applied index forward (a test committing an entry the caller
     /// left in flight after a `Timeout`).
     pub fn set_applied(&self, index: u64) {
@@ -182,10 +258,18 @@ impl FakeReplicator {
     }
 
     fn append(&self, entry: &Bytes) -> u64 {
-        let index = self.shared.next_index.fetch_add(1, Ordering::AcqRel);
+        let index = self.take_place();
+        self.show(index, entry);
+        index
+    }
+
+    fn take_place(&self) -> u64 {
+        self.shared.next_index.fetch_add(1, Ordering::AcqRel)
+    }
+
+    fn show(&self, index: u64, entry: &Bytes) {
         self.shared.committed.fetch_max(index, Ordering::AcqRel);
         self.shared.log.lock().expect("log").push(entry.clone());
-        index
     }
 
     fn commit(&self, index: u64) {
@@ -232,6 +316,16 @@ impl Replicator for FakeReplicator {
                     term: self.term(),
                 })
             }
+            Step::LogAfter(d) => {
+                let index = self.take_place();
+                sleep_until(deadline, d).await;
+                self.show(index, &entry);
+                self.commit(index);
+                Ok(AppliedAt {
+                    index,
+                    term: self.term(),
+                })
+            }
             Step::Timeout => {
                 // The entry is appended (in flight) but never committed.
                 let _index = self.append(&entry);
@@ -250,6 +344,43 @@ impl Replicator for FakeReplicator {
                 Err(ProposeError::Timeout)
             }
         }
+    }
+
+    /// An entry goes to the place it was planned for, or nowhere.
+    async fn propose_entry(
+        &self,
+        entry: Bytes,
+        _planned: Arc<crate::rsm::entry::Entry>,
+        at: Option<PlannedAt>,
+        deadline: Instant,
+    ) -> Result<AppliedAt, ProposeError> {
+        let end = self.end();
+        let here = PlannedAt {
+            index: end.index + 1,
+            term: end.term,
+        };
+        if self.role_rx.borrow().is_leader() && at.is_some_and(|at| at != here) {
+            self.shared.proposals.fetch_add(1, Ordering::AcqRel);
+            let late = *self.shared.refuse_after.lock().expect("refuse");
+            if !late.is_zero() {
+                sleep_until(deadline, late).await;
+            }
+            return Err(ProposeError::Unwritable);
+        }
+        self.propose(entry, deadline).await
+    }
+
+    /// An entry takes its place in the propose itself, so the end is known at
+    /// once.
+    fn log_end(&self) -> oneshot::Receiver<AppliedAt> {
+        let (tx, rx) = oneshot::channel();
+        match self.ends().as_mut() {
+            Some(waiting) => waiting.push(tx),
+            None => {
+                let _ = tx.send(self.end());
+            }
+        }
+        rx
     }
 
     fn role(&self) -> Role {
@@ -317,7 +448,8 @@ impl Replicator for FakeReplicator {
             term: self.term(),
             leader: Some(self.shared.node_id),
             is_leader: self.role_rx.borrow().is_leader(),
-            last_log_index: committed,
+            last_log_index: committed
+                .saturating_sub(self.shared.metrics_behind.load(Ordering::Acquire)),
             committed_index: committed,
             applied_index: applied,
             durable_index: applied,

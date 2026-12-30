@@ -30,8 +30,8 @@ use crate::rsm::apply::{
     self, state_digest, Applier, Committed as ApplyCommitted, NoNotify, SystemClock,
 };
 use crate::rsm::batcher::{
-    self, plan_cycle_blocking, Batcher, BatcherConfig, Command, CommandTx, KeepCfg, LinkBoot,
-    PlannerState, Reply, Submission,
+    self, plan_cycle_blocking, quiesce_hook, Batcher, BatcherConfig, Command, CommandTx, KeepCfg,
+    LinkBoot, PlannerState, Reply, Submission,
 };
 use crate::rsm::dedup::DedupFront;
 use crate::rsm::effect::Effect;
@@ -40,6 +40,7 @@ use crate::rsm::planner::{EffectsCommand, PlanConfig, PushCommand};
 use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::fake::{FakeReplicator, Step};
 use crate::rsm::replicator::local::{LocalReplicator, NoWaker, OpenConfig};
+use crate::rsm::replicator::raft::QuiesceHook;
 use crate::rsm::replicator::{
     AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
     Replicator, Role,
@@ -48,7 +49,7 @@ use crate::rsm::store::{HeedStore, Store, TypedReads};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::apply::{cfg, store_opts};
 use super::planner_harness::{cursor_row, item, qcfg, rid, TENANT};
@@ -165,6 +166,8 @@ fn push_created(reply: &Reply) -> (u64, u64) {
 // The fake fixture: a real (frozen) store, a scripted replicator, the batcher.
 // ---------------------------------------------------------------------------
 
+type FakeBatcher = Batcher<HeedStore, FakeReplicator>;
+
 struct FakeFixture {
     tx: CommandTx,
     handle: tokio::task::JoinHandle<()>,
@@ -180,10 +183,27 @@ impl FakeFixture {
     }
 
     fn open_on(tag: &str, cfg: BatcherConfig, fake: FakeReplicator) -> FakeFixture {
+        FakeFixture::open_with(tag, cfg, fake, |b| b)
+    }
+
+    /// A driver that a membership change can pause, and the hook it does that
+    /// with.
+    fn open_pausing(tag: &str, cfg: BatcherConfig) -> (FakeFixture, QuiesceHook) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let fx = FakeFixture::open_with(tag, cfg, FakeReplicator::new(1), |b| b.with_quiesce(rx));
+        (fx, quiesce_hook(tx))
+    }
+
+    fn open_with(
+        tag: &str,
+        cfg: BatcherConfig,
+        fake: FakeReplicator,
+        with: impl FnOnce(FakeBatcher) -> FakeBatcher,
+    ) -> FakeFixture {
         let dir = scratch(tag);
         let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("store"));
         let fake = Arc::new(fake);
-        let batcher = Batcher::new(store.clone(), fake.clone(), cfg);
+        let batcher = with(Batcher::new(store.clone(), fake.clone(), cfg));
         let (tx, handle) = batcher.spawn();
         FakeFixture {
             tx,
@@ -355,6 +375,319 @@ async fn a_refused_write_restarts_the_pipeline_after_what_was_logged() {
         "planned after the two entries the log holds: {next:?}"
     );
     assert_eq!(fx.fake.proposals().len(), 3, "two logged before, one after");
+    fx.close().await;
+}
+
+/// An entry handed over before the refusal can reach the log after it. The
+/// pipeline restarts once that one has applied too: the next plan would be made
+/// without what it wrote, and predict the index it stands at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_restarts_after_what_was_logged_since_the_refusal() {
+    let fx = FakeFixture::open("unwritable-late", small_pipeline(4, 5_000));
+    fx.fake.push_steps([
+        Step::LogAfter(Duration::from_millis(400)),
+        Step::Fail(ProposeError::Unwritable),
+    ]);
+    let started = Instant::now();
+    for reply in both(&fx.tx, "a", "b").await {
+        assert!(matches!(reply, Reply::Retry { hint: None }), "{reply:?}");
+    }
+    assert!(fx.fake.proposals().is_empty(), "the first is on its way");
+
+    let next = within(
+        "the next push",
+        Duration::from_secs(10),
+        &fx.tx,
+        push(3, "q", "p0", &["c"]),
+    )
+    .await;
+    assert_eq!(done(&next).1, Some(2), "right after the late one: {next:?}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "planned before the late one had applied: {:?}",
+        started.elapsed()
+    );
+    fx.close().await;
+}
+
+/// Two pushes to one partition, the second planned on the first.
+async fn both(tx: &CommandTx, first: &str, second: &str) -> [Reply; 2] {
+    let (a, first) = Submission::new(push(1, "q", "p0", &[first]));
+    let (b, second) = Submission::new(push(2, "q", "p0", &[second]));
+    tx.send(a).await.expect("send");
+    tx.send(b).await.expect("send");
+    [first.await.expect("reply"), second.await.expect("reply")]
+}
+
+/// The pipeline restarts at the log's end, which the metrics do not show yet:
+/// the first of the two entries is in the log, and the second was refused.
+/// Started from the metrics, the driver plans the next push at the first one's
+/// index, and the log refuses it. But the driver answers a push once its index
+/// has applied in its term, and there the first one has: the caller hears
+/// `Done` for a push that is nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_restarts_from_the_logs_end_and_not_from_the_metrics() {
+    let fx = FakeFixture::open("unwritable-lag", small_pipeline(4, 5_000));
+    fx.fake.metrics_behind(1);
+    fx.fake.refuse_after(Duration::from_millis(800));
+    fx.fake.push_steps([
+        Step::After(Duration::from_millis(400)),
+        Step::Fail(ProposeError::Unwritable),
+    ]);
+    for reply in both(&fx.tx, "a", "b").await {
+        assert!(matches!(reply, Reply::Retry { hint: None }), "{reply:?}");
+    }
+
+    let next = within(
+        "the next push",
+        Duration::from_secs(10),
+        &fx.tx,
+        push(3, "q", "p0", &["c"]),
+    )
+    .await;
+    let (_, at) = done(&next);
+    let logged: Vec<_> = fx
+        .fake
+        .proposals()
+        .iter()
+        .map(|e| decode_entry(e).expect("decode").commands[0].request_id)
+        .collect();
+    assert_eq!(logged, [rid(1), rid(3)], "answered {next:?}");
+    assert_eq!(at, Some(2), "{next:?}");
+    fx.close().await;
+}
+
+/// Nothing is planned before the replicator has said where the log ends: not
+/// by a driver that starts while this node leads, and not when it leads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_planned_before_the_logs_end_is_known() {
+    let fake = FakeReplicator::new(1);
+    fake.hold_ends();
+    let fx = FakeFixture::open_on("end-unknown", small_pipeline(4, 5_000), fake);
+    for (id, term) in [(1, 1), (2, 2)] {
+        if term > 1 {
+            fx.fake.step_down(None);
+            until("the driver to see the loss", || {
+                fx.fake.pipelines_dropped() == 1
+            })
+            .await;
+            fx.fake.hold_ends();
+            fx.fake.set_role(Role::Leader { term });
+        }
+        let (sub, reply) = Submission::new(push(id, "q", "p0", &["a"]));
+        fx.tx.send(sub).await.expect("send");
+        until("the driver to ask", || fx.fake.ends_waiting() == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fx.fake.proposal_count(), id - 1, "planned in term {term}");
+
+        // An entry that was on its way gets there first.
+        let end = fx.fake.log_another();
+        fx.fake.set_applied(end);
+        fx.fake.answer_ends();
+        let reply = tokio::time::timeout(Duration::from_secs(10), reply)
+            .await
+            .expect("the driver plans once it knows")
+            .expect("reply");
+        assert_eq!(done(&reply).1, Some(end + 1), "{reply:?}");
+    }
+    fx.close().await;
+}
+
+/// A membership change keeps the driver paused until it has ended, also when
+/// this node loses its leadership meanwhile and leads again: the change goes on
+/// on a task of its own, and openraft may take its second step in the new term.
+/// A driver that plans by then has an entry that is not its own at an index it
+/// predicted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_change_keeps_the_driver_paused_over_a_lost_leadership() {
+    let (fx, pause) = FakeFixture::open_pausing("paused-over-a-loss", small_pipeline(4, 5_000));
+    let first = submit(&fx.tx, push(1, "q", "p0", &["a"])).await;
+    assert_eq!(done(&first).1, Some(1), "{first:?}");
+
+    let change = pause().await.expect("the driver pauses for the change");
+    fx.fake.step_down(Some(2));
+    // Answered with the new leader: the driver has seen the loss.
+    let bounced = submit(&fx.tx, push(2, "q", "p0", &["b"])).await;
+    assert!(
+        matches!(bounced, Reply::Retry { hint: Some(2) }),
+        "{bounced:?}"
+    );
+    fx.fake.set_role(Role::Leader { term: 2 });
+
+    let (sub, next) = Submission::new(push(3, "q", "p0", &["c"]));
+    fx.tx.send(sub).await.expect("send");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fx.fake.proposal_count(),
+        1,
+        "nothing is planned before the change has ended"
+    );
+
+    // The change's second step, then its end.
+    assert_eq!(fx.fake.log_another(), 2);
+    fx.fake.set_applied(2);
+    drop(change);
+    let next = tokio::time::timeout(Duration::from_secs(10), next)
+        .await
+        .expect("the driver plans again once the change has ended")
+        .expect("reply");
+    assert_eq!(
+        done(&next).1,
+        Some(3),
+        "planned after the change's: {next:?}"
+    );
+    fx.close().await;
+}
+
+/// The same when the log refuses a write while the change waits for the driver
+/// to stop: the pipeline is gone, and the pause is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_change_keeps_the_driver_paused_over_a_refused_write() {
+    let (fx, pause) = FakeFixture::open_pausing("paused-over-a-refusal", small_pipeline(4, 5_000));
+    fx.fake.push_step(Step::FailAfter(
+        Duration::from_millis(300),
+        ProposeError::Unwritable,
+    ));
+    let (sub, refused) = Submission::new(push(1, "q", "p0", &["a"]));
+    fx.tx.send(sub).await.expect("send");
+    until("the entry to be proposed", || fx.fake.proposal_count() == 1).await;
+
+    let change = pause().await.expect("the driver pauses for the change");
+    let refused = refused.await.expect("reply");
+    assert!(
+        matches!(refused, Reply::Retry { hint: None }),
+        "{refused:?}"
+    );
+    let (sub, next) = Submission::new(push(1, "q", "p0", &["a"]));
+    fx.tx.send(sub).await.expect("send");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fx.fake.proposal_count(),
+        1,
+        "nothing is planned before the change has ended"
+    );
+
+    assert_eq!(fx.fake.log_another(), 1);
+    fx.fake.set_applied(1);
+    drop(change);
+    let next = tokio::time::timeout(Duration::from_secs(10), next)
+        .await
+        .expect("the driver plans again once the change has ended")
+        .expect("reply");
+    assert_eq!(done(&next).1, Some(2), "after the change's: {next:?}");
+    fx.close().await;
+}
+
+/// With nothing in flight an entry can still be on its way to the log: one of
+/// a pipeline the driver has dropped. A change that starts now could write an
+/// entry where the one before it was to be, and it would be logged behind that
+/// one. So the change waits until the replicator has said where the log ends.
+/// One that stops instead says nothing, and the change is not made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_change_waits_for_what_is_still_on_its_way_to_the_log() {
+    let (fx, pause) = FakeFixture::open_pausing("paused-behind-all", small_pipeline(4, 5_000));
+    fx.fake
+        .push_step(Step::Fail(ProposeError::NotLeader { hint: None }));
+    let lost = submit(&fx.tx, push(1, "q", "p0", &["a"])).await;
+    assert!(matches!(lost, Reply::Retry { hint: None }), "{lost:?}");
+
+    fx.fake.hold_ends();
+    let mut change = pause();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut change)
+            .await
+            .is_err(),
+        "the change starts with an entry on its way"
+    );
+    fx.fake.answer_ends();
+    let change = tokio::time::timeout(Duration::from_secs(10), change)
+        .await
+        .expect("the driver pauses once nothing is on its way");
+    drop(change.expect("a driver that pauses"));
+
+    fx.fake.hold_ends();
+    let change = pause();
+    let stops = async {
+        until("the driver to ask", || fx.fake.ends_waiting() > 0).await;
+        fx.fake.drop_ends();
+    };
+    let (change, ()) = tokio::join!(change, stops);
+    assert!(change.is_none(), "nobody said the log is quiet");
+    fx.close().await;
+}
+
+/// Two changes, the second right behind the first, and it gives up before the
+/// driver has stopped for it. The driver may hear of the second before it
+/// hears that the first is over. It plans from the log's end all the same: the
+/// first one's entries are in it.
+///
+/// On one thread: the driver runs only once both wait for it.
+#[tokio::test]
+async fn a_change_that_gives_up_right_behind_another_hides_nothing_of_it() {
+    let (fx, pause) = FakeFixture::open_pausing("back-to-back", small_pipeline(4, 5_000));
+    let first = submit(&fx.tx, push(1, "q", "p0", &["a"])).await;
+    assert_eq!(done(&first).1, Some(1), "{first:?}");
+
+    let change = pause().await.expect("the driver pauses");
+    assert_eq!(fx.fake.log_another(), 2);
+    fx.fake.set_applied(2);
+    fx.fake.hold_ends();
+    drop(change);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), pause())
+            .await
+            .is_err(),
+        "the second change gives up"
+    );
+    fx.fake.answer_ends();
+
+    let next = within(
+        "the push after both",
+        Duration::from_secs(10),
+        &fx.tx,
+        push(2, "q", "p0", &["b"]),
+    )
+    .await;
+    assert_eq!(done(&next).1, Some(3), "after the first change's: {next:?}");
+    fx.close().await;
+}
+
+/// A membership change that gives up while it waits for the pipeline to drain
+/// wrote nothing: the entries in flight stay where they were planned, and the
+/// next one is planned right after them. The log's end says less, because it
+/// does not show an entry the replicator still holds back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_gave_up_leaves_the_pipeline_where_it_was() {
+    let (fx, pause) = FakeFixture::open_pausing("gave-up", small_pipeline(4, 5_000));
+    fx.fake.push_steps([
+        Step::LogAfter(Duration::from_millis(400)),
+        Step::LogAfter(Duration::from_millis(800)),
+    ]);
+    let (sub, first) = Submission::new(push(1, "q", "p0", &["a"]));
+    fx.tx.send(sub).await.expect("send");
+    let end = Instant::now() + Duration::from_secs(10);
+    while fx.fake.proposal_count() < 1 {
+        assert!(Instant::now() < end, "the entry was never proposed");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), pause())
+            .await
+            .is_err(),
+        "the entry in flight does not drain in time"
+    );
+
+    let second = within(
+        "the push after the change gave up",
+        Duration::from_secs(10),
+        &fx.tx,
+        push(2, "q", "p1", &["b"]),
+    )
+    .await;
+    let first = first.await.expect("reply");
+    assert_eq!(done(&first).1, Some(1), "{first:?}");
+    assert_eq!(done(&second).1, Some(2), "{second:?}");
+    assert_eq!(fx.fake.pipelines_dropped(), 0, "no pipeline was dropped");
     fx.close().await;
 }
 
@@ -1513,6 +1846,10 @@ impl Replicator for TaskWitnessReplicator {
         tokio::time::sleep_until(tokio::time::Instant::from_std(until.min(deadline))).await;
         self.applied.fetch_max(index, Ordering::AcqRel);
         Ok(AppliedAt { index, term: 1 })
+    }
+
+    fn log_end(&self) -> oneshot::Receiver<AppliedAt> {
+        crate::rsm::replicator::known_end(self.next_index.load(Ordering::Acquire) - 1, 1)
     }
 
     fn role(&self) -> Role {

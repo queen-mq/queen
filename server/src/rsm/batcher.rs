@@ -60,7 +60,7 @@
 //!   The overlay goes as on `NotLeader` (every later entry was planned on this
 //!   one), but no change of role follows, so the driver starts itself again:
 //!   from the log's end, once everything logged has applied
-//!   ([`RunState::check_realign`]). The same restart, five seconds late, is what
+//!   ([`RunState::check_start`]). The same restart, five seconds late, is what
 //!   a driver gets that dropped its pipeline for any other reason and then
 //!   sees the role watch go on naming it the leader of the term it planned in
 //!   ([`RunState::check_stranded`]): waiting for a change of role that never
@@ -104,7 +104,7 @@ use crate::rsm::planner::{
     RenewCommand,
 };
 use crate::rsm::qlog::set::QLogReader;
-use crate::rsm::replicator::{AppliedAt, NodeId, ProposeError, Replicator, Role};
+use crate::rsm::replicator::{AppliedAt, NodeId, PlannedAt, ProposeError, Replicator, Role};
 use crate::rsm::state::Committed;
 use crate::rsm::store::{Reads, Store, TypedReads};
 
@@ -1949,16 +1949,17 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
 // The batcher
 // ---------------------------------------------------------------------------
 
-/// The leader-side cycle driver. Build one with [`Batcher::new`] and start it
-/// with [`Batcher::spawn`], which returns the channel the facade feeds and a
-/// join handle for the driver task.
 /// A membership change's request to the driver
 /// (`rsm::replicator::raft::admin::change_on_leader`). openraft appends the
 /// change's config entries itself while this node leads, and every entry in
 /// flight was proposed at a PREDICTED index that those entries would shift —
-/// the overlay fold, the drop gate and the applied-index wake all trust it. So
-/// the driver stops planning, answers `drained` once nothing is in flight,
-/// and plans again from the log's end once `resume` resolves (or is dropped).
+/// the overlay fold, the drop gate and the applied-index wake all trust it, and
+/// so does the check openraft makes of each entry's place: an entry of
+/// openraft's own at an index the driver predicted would pass for the driver's
+/// (`rsm::replicator::raft::Submitter`). So the driver stops planning, answers
+/// `drained` once nothing of its own can reach the log any more, and plans
+/// again from the log's end once `resume` resolves (or is dropped), not before:
+/// also when this node loses its leadership meanwhile and leads again.
 pub struct QuiesceReq {
     pub drained: oneshot::Sender<()>,
     pub resume: oneshot::Receiver<()>,
@@ -1971,7 +1972,9 @@ pub struct QuiesceGuard {
 
 /// The hook a membership change pauses the driver behind `tx` with: it
 /// resolves once nothing is in flight, to a guard that resumes the driver when
-/// dropped; `None` when the driver is gone.
+/// dropped; `None` when the driver is gone. The replicator has it from its open
+/// on, before there is a driver: a request waits in the channel for the one that
+/// will read it.
 pub fn quiesce_hook(
     tx: mpsc::UnboundedSender<QuiesceReq>,
 ) -> crate::rsm::replicator::raft::QuiesceHook {
@@ -1989,10 +1992,25 @@ pub fn quiesce_hook(
 
 /// A driver pausing for a [`QuiesceReq`].
 struct Quiescing {
+    /// Until the change is told that the driver has stopped.
     drained: Option<oneshot::Sender<()>>,
+    /// Where the log ends behind everything this driver proposed, asked once
+    /// nothing is in flight ([`RunState::check_quiesced`]).
+    behind: Option<oneshot::Receiver<AppliedAt>>,
     resume: oneshot::Receiver<()>,
 }
 
+/// A pipeline about to start ([`RunState::check_start`]).
+enum Start {
+    /// The replicator was asked where its log ends ([`Replicator::log_end`]).
+    Asked(oneshot::Receiver<AppliedAt>),
+    /// It ends here: the pipeline starts once this has applied.
+    At(AppliedAt),
+}
+
+/// The leader-side cycle driver. Build one with [`Batcher::new`] and start it
+/// with [`Batcher::spawn`], which returns the channel the facade feeds and a
+/// join handle for the driver task.
 pub struct Batcher<S: Store, R: Replicator> {
     store: Arc<S>,
     repl: Arc<R>,
@@ -2220,11 +2238,9 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
             tokio::time::interval(Duration::from_millis(self.cfg.maintenance_every_ms.max(1)));
         maintenance_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-        // Capture what the watch and metrics say BEFORE the fields move into
-        // `RunState`.
+        // Capture what the watch says BEFORE the fields move into `RunState`.
         let role_rx = self.repl.watch_role();
         let role = *role_rx.borrow();
-        let next_index = self.repl.metrics().last_log_index + 1;
         // PERF-G: the applied-index wake, when the backend offers it. `None`
         // disables its select arm and leaves the per-propose await path.
         let applied_notify = self.repl.applied_notify();
@@ -2298,7 +2314,8 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
             lane: VecDeque::new(),
             inflight: VecDeque::new(),
             next_seq: 1,
-            next_index,
+            // Set by the first start ([`RunState::check_start`]).
+            next_index: 1,
             holding_until: None,
             paused: !role.is_leader(),
             planning_term: match role {
@@ -2320,7 +2337,7 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
             engine: self.engine,
             prefetch: None,
             quiescing: None,
-            realign_at: None,
+            start: None,
             stranded_since: None,
             clock_anchor: None,
             version_raise: None,
@@ -2347,6 +2364,7 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
                     e.on_leader(term, st.repl.metrics().last_log_index);
                 }
             }
+            st.start_pipeline();
         } else if let (Some(_), Some(e)) = (told, &st.engine) {
             // Leadership went between the spawn and this first look.
             e.on_step_down();
@@ -2364,6 +2382,10 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
             while let Ok(more) = st.cmd_rx.try_recv() {
                 st.enqueue(more);
             }
+            // A hold that ends, a pipeline that starts: here, between two
+            // cycles, for both decide where the next entry goes.
+            st.check_hold();
+            st.check_start();
             // The cluster link ([`link_mode`]): a link state still to read, a
             // promotion that has applied, and what the link sent.
             st.sync_link();
@@ -2466,12 +2488,13 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
                 }
                 _ = tokio::time::sleep(Duration::from_millis(HOLD_POLL_MS)),
                     if st.holding_until.is_some()
-                        || st.realign_at.is_some()
+                        || st.start.is_some()
                         || st.quiescing.is_some()
                         || st.link_promoting() =>
                 {
+                    // The top of the loop looks ([`RunState::check_hold`],
+                    // [`RunState::check_start`]).
                     st.note_wake("hold");
-                    st.check_hold();
                 }
                 // Paused, leading by the watch, nothing set to resume it: the
                 // top of the loop decides ([`RunState::check_stranded`]).
@@ -2693,11 +2716,9 @@ struct RunState<S: Store, R: Replicator> {
     /// finished by the next `plan_cycle`.
     prefetch: Option<Launched>,
     quiescing: Option<Quiescing>,
-    /// The pipeline was dropped while this node still leads in the term it
-    /// planned in (an entry landed at another index than planned, or the log
-    /// took none): planning resumes, from the log's end, once apply reaches
-    /// this index ([`RunState::check_hold`]).
-    realign_at: Option<u64>,
+    /// A pipeline is about to start: nothing is planned until it has
+    /// ([`RunState::check_start`]).
+    start: Option<Start>,
     /// Since when this driver has been paused with nothing to resume it
     /// although the role watch names it the leader of the term it planned in
     /// ([`RunState::check_stranded`]).
@@ -2983,6 +3004,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         };
         !self.stopped
             && !self.paused
+            && self.start.is_none()
             && self.holding_until.is_none()
             && self.quiescing.is_none()
             && self.uncommitted() < depth
@@ -3043,7 +3065,10 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             .inflight
             .iter()
             .all(|e| e.resolved.is_some() || e.timed_out);
-        let plans = !self.paused && self.holding_until.is_none() && self.quiescing.is_none();
+        let plans = !self.paused
+            && self.start.is_none()
+            && self.holding_until.is_none()
+            && self.quiescing.is_none();
         answered && (self.queued() == 0 || !plans)
     }
 
@@ -3131,6 +3156,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             && !self.stopped
             && !self.paused
             && !self.closing
+            && self.start.is_none()
             && self.holding_until.is_none()
             && self.quiescing.is_none()
             && self.link_due().is_none()
@@ -3896,7 +3922,11 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         let deadline = Instant::now() + Duration::from_millis(self.cfg.propose_ms);
         // Own the replicator inside the future so it is `'static`; `propose`
         // borrows `&self` only for the length of the call.
-        let mut fut = Box::pin(async move { repl.propose_entry(bytes, planned, deadline).await });
+        // Where it was planned to land: a log that ends anywhere else refuses it
+        // ([`ProposeError::Unwritable`]).
+        let at = self.planning_term.map(|term| PlannedAt { index, term });
+        let mut fut =
+            Box::pin(async move { repl.propose_entry(bytes, planned, at, deadline).await });
 
         // Drive the future to its first suspension INLINE, so the log submission
         // happens now, in plan order, on this one task. The no-op waker never
@@ -3972,13 +4002,11 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                 if let Some(e) = self.inflight.iter_mut().find(|e| e.seq == seq) {
                     // The overlay fold, the drop gate and the applied-index
                     // wake all use the index this driver predicted for the
-                    // entry. A backend that put it anywhere else (openraft
-                    // appending an entry of its own while this node leads — a
-                    // membership change pauses the driver first, QuiesceReq) makes
-                    // them wrong: never a fix-up of the pipeline, but a restart
-                    // of it from the log's end once apply has caught up, the
-                    // reset a leadership regain does (it used to stop the driver
-                    // for good: every write answered 500 until leadership moved).
+                    // entry. openraft appends it there or refuses it
+                    // ([`PlannedAt`]). Any other backend that put it elsewhere
+                    // makes them wrong: never a fix-up of the pipeline, but a
+                    // restart of it from the log's end once apply has caught
+                    // up, the reset a leadership regain does.
                     if e.index != at.index {
                         tracing::error!(
                             target: "rsm",
@@ -3987,7 +4015,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                             "an entry landed at another index than planned; the pipeline restarts from the log's end",
                         );
                         self.lose_leadership(None);
-                        self.realign_at = Some(self.repl.metrics().last_log_index);
+                        self.restart_while_leading("an entry landed at another index than planned");
                         return;
                     }
                     // PERF-G: the applied-index wake may already have resolved
@@ -4045,8 +4073,9 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             Err(ProposeError::Unwritable) => {
                 if self.awaits(seq) {
                     self.lose_leadership(None);
-                    self.realign_while_leading(
-                        "the log took no entry: no quorum acknowledged this leader within its lease",
+                    self.restart_while_leading(
+                        "the log took no entry: it does not end where the entry was planned, or \
+                         no quorum acknowledged this leader within its lease",
                     );
                 }
             }
@@ -4057,16 +4086,6 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         }
     }
 
-    /// §7.1: drop the whole overlay, fail every waiter `Retry`, and stop
-    /// planning until this node is leader again (I13).
-    /// Drop the dedup front before planning again (a regain, a realign, a
-    /// resume): a prior leader may have committed appends it never planned.
-    /// Not under `DEDUP_INDEX=segment` (warm followers, 2026-12-18): there
-    /// apply adds every committed append's ids on every node
-    /// ([`DedupFront::apply_append`]) and this node applied every earlier
-    /// term before it plans (I13), so the front is already whole; dropping it
-    /// made a new leader read each partition's window from disk on its first
-    /// push (a ~70 s stall after a leader kill at 300k msg/s, 2026-12-18).
     /// Warm followers (2026-12-18): tell the front the term whose appends the
     /// push planner adds itself, so apply skips them. Only while this cluster
     /// takes client commands: a standby's leader proposes the entries it copies
@@ -4078,12 +4097,22 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             .set_planning_term(if plans { self.planning_term } else { None });
     }
 
+    /// Drop the dedup front before planning again ([`Self::check_start`]): a
+    /// prior leader may have committed appends it never planned.
+    /// Not under `DEDUP_INDEX=segment` (warm followers, 2026-12-18): there
+    /// apply adds every committed append's ids on every node
+    /// ([`DedupFront::apply_append`]) and this node applied every earlier
+    /// term before it plans (I13), so the front is already whole; dropping it
+    /// made a new leader read each partition's window from disk on its first
+    /// push (a ~70 s stall after a leader kill at 300k msg/s, 2026-12-18).
     fn reset_front(&self) {
         if self.cfg.plan.index_mode != crate::rsm::dedup::IndexMode::Segment {
             self.front.reset();
         }
     }
 
+    /// §7.1: drop the whole overlay, fail every waiter `Retry`, and stop
+    /// planning until this node is leader again (I13).
     fn lose_leadership(&mut self, hint: Option<NodeId>) {
         // Warm followers (2026-12-18): from here apply adds every entry's ids,
         // this node's own late ones included (added twice: harmless).
@@ -4102,9 +4131,13 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             e.fail(hint);
         }
         self.holding_until = None;
+        self.start = None;
         self.paused = true;
-        // A pausing membership change fails with this leadership anyway.
-        self.quiescing = None;
+        // A membership change this driver paused for (`self.quiescing`) keeps
+        // it paused: the change ends on a task of its own, and when this node
+        // leads again before it has, openraft may still take the change's
+        // second step, in the new term. A driver planning by then would have
+        // an entry that is not its own among the ones it predicted.
         // The pipeline is gone, and with it every entry the kept overlay holds.
         self.invalidate_kept();
         // The cluster link: its queue is answered, and its state is read
@@ -4122,23 +4155,21 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     /// The pipeline was dropped ([`Self::lose_leadership`]) and the role watch
     /// still names this node the leader of the term it planned in: no change
     /// of role will come to start it again ([`Self::on_role`]). Plan again,
-    /// from the log's end, once apply has caught up with everything logged
-    /// ([`Self::check_realign`]). Anything else on the watch is a change of
-    /// role on its way, and that restarts the driver as it always did.
-    fn realign_while_leading(&mut self, why: &'static str) {
+    /// from the log's end ([`Self::start_pipeline`]). Anything else on the
+    /// watch is a change of role on its way, and that restarts the driver as it
+    /// always did.
+    fn restart_while_leading(&mut self, why: &'static str) {
         let Role::Leader { term } = *self.role_rx.borrow() else {
             return;
         };
         if !self.paused || self.stopped || self.planning_term != Some(term) {
             return;
         }
-        let last = self.repl.metrics().last_log_index;
-        self.realign_at = Some(last);
+        self.start_pipeline();
         tracing::warn!(
             target: "rsm",
             why,
             term,
-            last_log_index = last,
             applied = self.repl.applied_index(),
             "this node still leads: the pipeline restarts from the log's end",
         );
@@ -4148,13 +4179,13 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     /// waits for the role watch to change. When the watch goes on naming this
     /// node the leader of the term it planned in for [`STRANDED_AFTER`], no
     /// change is coming, and nothing else resumes a paused driver: it starts
-    /// again by itself ([`Self::realign_while_leading`]). A write refused
+    /// again by itself ([`Self::restart_while_leading`]). A write refused
     /// while a leadership is handed over is the case that resolves by itself
     /// (the other node is elected within that time, and the watch moves).
     fn check_stranded(&mut self) {
         let stranded = self.paused
             && !self.stopped
-            && self.realign_at.is_none()
+            && self.start.is_none()
             && matches!(*self.role_rx.borrow(), Role::Leader { term } if self.planning_term == Some(term));
         if !stranded {
             self.stranded_since = None;
@@ -4163,7 +4194,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         let since = *self.stranded_since.get_or_insert_with(Instant::now);
         if since.elapsed() >= STRANDED_AFTER {
             self.stranded_since = None;
-            self.realign_while_leading("the driver waited for a change of role that did not come");
+            self.restart_while_leading("the driver waited for a change of role that did not come");
         }
     }
 
@@ -4177,37 +4208,13 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                     self.lose_leadership(None);
                 }
                 if self.paused {
-                    self.realign_at = None;
                     self.planning_term = Some(term);
                     self.sync_front_term();
                     self.begin_term_clock();
                     // I13: a new leader plans only after applying the first
-                    // entry of its own term. On a single node with the
-                    // LocalReplicator the term never changes, so this is the
-                    // reset of the planning base after a regain; the openraft
-                    // adapter (phase 3) waits on the term's first entry.
-                    self.paused = false;
-                    self.next_index = self.repl.metrics().last_log_index + 1;
-                    // Leadership regain: a prior leader may have committed
-                    // appends this front never planned, so drop it — every
-                    // partition re-seeds from the committed snapshot this leader
-                    // is guaranteed to hold complete. A single-node
-                    // LocalReplicator never regains, so this is inert in phase 1.
-                    self.reset_front();
-                    // Everything logged before this term is applied: the
-                    // cluster's place in a link is what the store says now.
-                    self.load_link();
-                    // The consumption engine serves from now on, in this term:
-                    // it starts from the committed cursor rows (their leases
-                    // live on) after its failover pause. Not a standby's: it
-                    // serves once the cluster is promoted.
-                    if let Some(e) = &self.engine {
-                        if self.link_primary() {
-                            e.on_leader(term, self.next_index - 1);
-                        }
-                    }
-                    // KEEP_OVERLAY: and plan from state rebuilt under the new term.
-                    self.invalidate_kept();
+                    // entry of its own term, which this role says it has. The
+                    // rest of the start waits for the log's end.
+                    self.start_pipeline();
                 }
             }
             Role::Stopped => {
@@ -4232,30 +4239,71 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         }
     }
 
-    /// An entry landed off its predicted index ([`RunState::on_result`]): plan
-    /// again, from the log's end, once apply has caught up with everything
-    /// logged — still leading, in the same term (a role change takes over
-    /// otherwise).
-    fn check_realign(&mut self) {
-        let Some(last) = self.realign_at else {
+    /// Plan from the log's end, once the replicator has said where that is and
+    /// everything up to there has applied ([`Self::check_start`]). Nothing is
+    /// planned until then.
+    fn start_pipeline(&mut self) {
+        self.start = Some(Start::Asked(self.repl.log_end()));
+    }
+
+    /// Start the pipeline that [`Self::start_pipeline`] asked for, when it can.
+    ///
+    /// Every index of a pipeline is counted from this one, and an entry's
+    /// callers are answered once the applied or the committed index passes it
+    /// in this driver's term ([`Self::resolve_applied`],
+    /// [`Self::on_committed`]). Counted from one entry too low, the entry that
+    /// really stands at an index answers `Done` for a write that is nowhere. So
+    /// the end is the one the replicator gives, behind everything this driver
+    /// proposed before; the metrics may not show the newest entry yet. From
+    /// then on nobody else appends in this term: a membership change pauses the
+    /// driver first ([`QuiesceReq`]).
+    ///
+    /// Only between two cycles, at the top of the driver's loop: the one being
+    /// finished counts on its index.
+    fn check_start(&mut self) {
+        let end = match &mut self.start {
+            None => return,
+            Some(Start::At(end)) => *end,
+            // Not answered yet; or never, by a replicator that has stopped, and
+            // then the role watch says so.
+            Some(Start::Asked(rx)) => match rx.try_recv() {
+                Ok(end) => end,
+                Err(_) => return,
+            },
+        };
+        self.start = Some(Start::At(end));
+        let Role::Leader { term } = *self.role_rx.borrow() else {
             return;
         };
-        if self.repl.applied_index() < last {
+        // An entry of another term: the change of role that brought it is on
+        // its way to this driver, and asks again.
+        if self.planning_term != Some(term) || end.term != term {
             return;
         }
-        self.realign_at = None;
-        let role = *self.role_rx.borrow();
-        if let Role::Leader { term } = role {
-            if self.paused && self.planning_term == Some(term) {
-                self.paused = false;
-                self.next_index = self.repl.metrics().last_log_index + 1;
-                self.reset_front();
-                self.invalidate_kept();
-                self.load_link();
-                if let Some(e) = &self.engine {
-                    if self.link_primary() {
-                        e.on_leader(term, self.next_index - 1);
-                    }
+        if self.repl.applied_index() < end.index {
+            return;
+        }
+        debug_assert!(self.inflight.is_empty(), "a pipeline starts empty");
+        self.start = None;
+        self.next_index = end.index + 1;
+        // A prior leader may have committed appends this front never planned,
+        // so drop it: every partition is seeded again from the committed
+        // snapshot, which is complete.
+        self.reset_front();
+        // KEEP_OVERLAY: and plan from state rebuilt from there.
+        self.invalidate_kept();
+        if self.paused {
+            self.paused = false;
+            // Everything logged has applied: the cluster's place in a link is
+            // what the store says now.
+            self.load_link();
+            // The consumption engine serves from now on, in this term: it
+            // starts from the committed cursor rows (their leases live on)
+            // after its failover pause. Not a standby's: it serves once the
+            // cluster is promoted.
+            if let Some(e) = &self.engine {
+                if self.link_primary() {
+                    e.on_leader(term, end.index);
                 }
             }
         }
@@ -4287,85 +4335,98 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
 
     /// A membership change asks to pause ([`QuiesceReq`]).
     fn on_quiesce(&mut self, req: QuiesceReq) {
+        // Changes come one at a time: one still noted here is over, and its
+        // resume, sent before this request, has not been read yet.
+        if self.quiescing.is_some() {
+            self.on_resume();
+        }
         self.quiescing = Some(Quiescing {
             drained: Some(req.drained),
+            behind: None,
             resume: req.resume,
         });
         self.check_quiesced();
     }
 
-    /// While pausing: tell the change once nothing is in flight.
+    /// While pausing: tell the change once nothing of this driver's can reach
+    /// the log any more. Nothing in flight is not enough: of a pipeline that
+    /// was dropped an entry may still be on its way there, and it would be
+    /// logged behind an entry of the change's that stands where the one before
+    /// it was to be. The replicator's answer about the log's end comes behind
+    /// it ([`Replicator::log_end`]).
     fn check_quiesced(&mut self) {
-        let applied = self.repl.applied_index();
+        if self.quiescing.as_ref().is_none_or(|q| q.drained.is_none()) {
+            return;
+        }
+        self.drop_landed(self.repl.applied_index());
+        if !self.inflight.is_empty() || self.holding_until.is_some() {
+            return;
+        }
         let Some(q) = self.quiescing.as_mut() else {
             return;
         };
-        if q.drained.is_none() {
-            return;
-        }
-        self.drop_landed(applied);
-        if self.inflight.is_empty() && self.holding_until.is_none() {
-            if let Some(q) = self.quiescing.as_mut() {
+        let behind = q.behind.get_or_insert_with(|| self.repl.log_end());
+        match behind.try_recv() {
+            Ok(_) => {
                 if let Some(tx) = q.drained.take() {
                     let _ = tx.send(());
                 }
             }
+            // The replicator has stopped: the change hears that nobody pauses
+            // ([`quiesce_hook`]).
+            Err(oneshot::error::TryRecvError::Closed) => q.drained = None,
+            Err(oneshot::error::TryRecvError::Empty) => {}
         }
     }
 
-    /// The change is done (or gave up): openraft's config entries sit between
-    /// the last planned entry and the next, so plan from the log's end, with
-    /// the reset a leadership regain does.
+    /// The change is done (or gave up). Its config entries sit between the last
+    /// planned entry and the next: plan from the log's end.
     fn on_resume(&mut self) {
-        self.quiescing = None;
-        if !self.paused {
-            // With nothing in flight (the change waited for that, unless it
-            // gave up), a new pipeline starts here for the replicator too: it
-            // counts this pipeline's entries from the log's end as it is now,
-            // past openraft's own.
-            if self.inflight.is_empty() {
-                self.repl.drop_unlogged();
-            }
-            self.next_index = self.repl.metrics().last_log_index + 1;
-            self.reset_front();
-            self.invalidate_kept();
+        // It gave up before it was told that the driver had stopped: it wrote
+        // nothing, and the pipeline goes on where it is.
+        let told = self.quiescing.take().is_some_and(|q| q.drained.is_none());
+        // A driver that waits for its role starts when that comes. One about to
+        // start asks again: the end it was given may lie before the change's
+        // entries.
+        if told && (!self.paused || self.start.is_some()) {
+            self.start_pipeline();
         }
     }
 
-    /// Poll the applied index while holding on a timeout (I3).
+    /// While holding on a timeout (I3): plan again once the entry has applied.
     fn check_hold(&mut self) {
-        self.check_realign();
         let Some(until) = self.holding_until else {
             return;
         };
-        if self.repl.applied_index() >= until {
-            // The held entries applied locally; they leave the pipeline. Mark
-            // every timed-out entry at or below the applied index resolved so
-            // it no longer counts, and resume planning.
-            let applied = self.repl.applied_index();
-            let mut superseded = false;
-            for e in self.inflight.iter_mut() {
-                if e.timed_out && e.resolved.is_none() && e.index <= applied {
-                    if self.repl.applied_term_at(e.index) != Some(e.term) {
-                        // Another term's entry applied at its index: it never
-                        // committed, and neither did anything planned after it.
-                        superseded = true;
-                        break;
-                    }
-                    e.resolved = Some(AppliedAt {
-                        index: e.index,
-                        term: e.term,
-                    });
-                    txns_landed(&self.engine, &e.entry);
-                }
-            }
-            if superseded {
-                let hint = self.role_rx.borrow().leader_hint();
-                self.lose_leadership(hint);
-                return;
-            }
-            self.holding_until = None;
+        let applied = self.repl.applied_index();
+        if applied < until {
+            return;
         }
+        // The held entries applied locally; they leave the pipeline. Mark
+        // every timed-out entry at or below the applied index resolved so
+        // it no longer counts, and resume planning.
+        let mut superseded = false;
+        for e in self.inflight.iter_mut() {
+            if e.timed_out && e.resolved.is_none() && e.index <= applied {
+                if self.repl.applied_term_at(e.index) != Some(e.term) {
+                    // Another term's entry applied at its index: it never
+                    // committed, and neither did anything planned after it.
+                    superseded = true;
+                    break;
+                }
+                e.resolved = Some(AppliedAt {
+                    index: e.index,
+                    term: e.term,
+                });
+                txns_landed(&self.engine, &e.entry);
+            }
+        }
+        if superseded {
+            let hint = self.role_rx.borrow().leader_hint();
+            self.lose_leadership(hint);
+            return;
+        }
+        self.holding_until = None;
     }
 
     /// D20, §12.8: raise the cluster version to what every member reads. The

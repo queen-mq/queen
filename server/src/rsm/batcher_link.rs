@@ -469,7 +469,11 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     /// A leading driver that could not read its link state tries again; one
     /// that then finds an ordinary cluster starts the engine it held back.
     pub(super) fn sync_link(&mut self) {
-        if self.paused || self.stopped || !matches!(self.link, LinkMode::Unknown) {
+        if self.paused
+            || self.stopped
+            || self.start.is_some()
+            || !matches!(self.link, LinkMode::Unknown)
+        {
             return;
         }
         self.load_link();
@@ -523,7 +527,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             paused = self.paused,
             hold = ?self.holding_until,
             quiescing = self.quiescing.is_some(),
-            realign = ?self.realign_at,
+            starting = self.start.is_some(),
             term = ?self.planning_term,
             link = %link,
             link_queue = self.link_queue.len(),

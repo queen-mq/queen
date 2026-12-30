@@ -72,8 +72,8 @@ use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{NoWaker, OpenConfig};
 use crate::rsm::replicator::raft::RaftReplicator;
 use crate::rsm::replicator::{
-    AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
-    Replicator, Role as NodeRole,
+    AppliedAt, Membership, MembershipChange, NodeId, PlannedAt, ProposeError, ReplError,
+    ReplMetrics, Replicator, Role as NodeRole,
 };
 use crate::rsm::store::{HeedStore, Keyspace, Reads, Store, TypedReads};
 
@@ -1152,9 +1152,14 @@ impl Replicator for Told {
         &self,
         entry: Bytes,
         planned: Arc<Entry>,
+        at: Option<PlannedAt>,
         deadline: Instant,
     ) -> Result<AppliedAt, ProposeError> {
-        self.node.propose_entry(entry, planned, deadline).await
+        self.node.propose_entry(entry, planned, at, deadline).await
+    }
+
+    fn log_end(&self) -> tokio::sync::oneshot::Receiver<AppliedAt> {
+        self.node.log_end()
     }
 
     fn role(&self) -> NodeRole {

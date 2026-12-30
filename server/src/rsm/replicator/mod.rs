@@ -42,7 +42,9 @@
 //!   the entry: nothing was appended, and no change of role follows. The
 //!   overlay is dropped as on `NotLeader` (every later entry was planned on
 //!   this one), and the planner plans again in the same term, from the log's
-//!   end, once everything logged has applied.
+//!   end as the replicator gives it ([`Replicator::log_end`]), once everything
+//!   logged has applied: a refused entry is never sent again at a guessed
+//!   index.
 //! - [`ProposeError::Refused`] / [`ProposeError::Fatal`] — a malformed
 //!   proposal, or a log/apply failure that stops this node (§12.1 `Fatal`).
 
@@ -195,6 +197,16 @@ pub struct AppliedAt {
     pub term: u64,
 }
 
+/// Where the driver planned an entry to land: at `index`, right after the last
+/// entry its plan counts on, in the log of the term it leads in. A backend
+/// that can (openraft) appends the entry there or nowhere
+/// ([`Replicator::propose_entry`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedAt {
+    pub index: u64,
+    pub term: u64,
+}
+
 /// Why a [`Replicator::propose`] did not return a committed-and-applied entry
 /// (§12.1 verbatim; the §7.1 meanings are in the module header).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,9 +216,10 @@ pub enum ProposeError {
     },
     OutcomeUnknown,
     Timeout,
-    /// This node leads and its log took no entry. openraft answers a write so
-    /// on a leader whose quorum lease ran out (no RPC it sent in the last
-    /// `election_timeout_max` was acknowledged by a quorum): the node goes on
+    /// This node leads and its log took no entry: the log does not end at the
+    /// entry this one was planned on ([`PlannedAt`]), or this leader's quorum
+    /// lease ran out (openraft takes no write once no RPC it sent in the last
+    /// `election_timeout_max` was acknowledged by a quorum). The node goes on
     /// leading in the same term, and its role watch never moves.
     Unwritable,
     Refused(String),
@@ -224,7 +237,7 @@ impl std::fmt::Display for ProposeError {
             ProposeError::Unwritable => {
                 write!(
                     f,
-                    "this leader's log takes no entry now; nothing was appended"
+                    "this leader's log did not take the entry; nothing was appended"
                 )
             }
             ProposeError::Refused(s) => write!(f, "propose refused: {s}"),
@@ -544,8 +557,9 @@ pub trait Replicator: Send + Sync + 'static {
     /// on `client_write` enqueueing before its first suspension, so its
     /// `propose_entry` pushes the entry onto an unbounded channel in the
     /// first-poll synchronous prefix and ONE submitter task hands the entries
-    /// to openraft in channel order. The batcher also checks every answer
-    /// against the index it predicted and stops on a mismatch.
+    /// to openraft in channel order, each naming the entry it was planned on
+    /// ([`PlannedAt`]). The batcher also checks every answer against the index
+    /// it predicted and starts over on a mismatch.
     async fn propose(&self, entry: Bytes, deadline: Instant) -> Result<AppliedAt, ProposeError>;
 
     /// Whether [`Replicator::propose_entry`] needs the encoded bytes. `false`
@@ -557,17 +571,40 @@ pub trait Replicator: Send + Sync + 'static {
     }
 
     /// [`Replicator::propose`] with the planned entry in hand, so a backend
-    /// that keeps the entry need not decode `entry` again. The default ignores
-    /// `planned`. Same submission-ordering contract as `propose`.
+    /// that keeps the entry need not decode `entry` again, and with the place
+    /// it was planned for. Same submission-ordering contract as `propose`.
+    ///
+    /// `at`: the entry belongs at that index of that term's log and nowhere
+    /// else, for what it writes was worked out on everything before it. A
+    /// backend in whose log something else can take its place
+    /// ([`raft::RaftReplicator`]) refuses it there
+    /// ([`ProposeError::Unwritable`]), and with it every entry planned on it.
+    /// `None`: a caller that predicts nothing.
+    ///
+    /// The default ignores `planned` and `at`.
     async fn propose_entry(
         &self,
         entry: Bytes,
         planned: std::sync::Arc<crate::rsm::entry::Entry>,
+        at: Option<PlannedAt>,
         deadline: Instant,
     ) -> Result<AppliedAt, ProposeError> {
-        let _ = planned;
+        let _ = (planned, at);
         self.propose(entry, deadline).await
     }
+
+    /// Where this node's log ends: the last entry's index and term, once every
+    /// entry proposed before this call is in the log or never will be. The
+    /// driver starts a pipeline there, and predicts every index of it from this
+    /// one ([`crate::rsm::batcher`]): an answer one entry short would give an
+    /// entry's callers the outcome of another. So never the [`metrics`], which
+    /// may not show the newest entry yet, and no default: each backend says
+    /// how it knows.
+    ///
+    /// The sender is dropped, unanswered, when the replicator stops.
+    ///
+    /// [`metrics`]: Replicator::metrics
+    fn log_end(&self) -> tokio::sync::oneshot::Receiver<AppliedAt>;
 
     fn role(&self) -> Role;
 
@@ -664,6 +701,13 @@ pub trait Replicator: Send + Sync + 'static {
     fn kinds_floor(&self) -> Option<u32> {
         Some(crate::rsm::effect::SUPPORTED_KINDS_VERSION)
     }
+}
+
+/// [`Replicator::log_end`] of a backend that knows it at once.
+pub(crate) fn known_end(index: u64, term: u64) -> tokio::sync::oneshot::Receiver<AppliedAt> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = tx.send(AppliedAt { index, term });
+    rx
 }
 
 /// The state machine (§12.1). Implemented by the apply side. In phase 1 the

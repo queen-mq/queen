@@ -56,8 +56,8 @@ use crate::rsm::planner::{EffectsCommand, KvCommand, PlanConfig, PushCommand};
 use crate::rsm::replicator::local::{NoWaker, OpenConfig};
 use crate::rsm::replicator::node::{NodeReplicator, ReplicatorKind};
 use crate::rsm::replicator::{
-    AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
-    Replicator, Role,
+    AppliedAt, Membership, MembershipChange, NodeId, PlannedAt, ProposeError, ReplError,
+    ReplMetrics, Replicator, Role,
 };
 use crate::rsm::store::{HeedStore, Store, TypedReads};
 
@@ -81,11 +81,16 @@ fn scratch(tag: &str) -> PathBuf {
 // The gate: proposals held in plan order, released on demand
 // ---------------------------------------------------------------------------
 
-struct Held {
-    bytes: Bytes,
-    planned: Arc<Entry>,
-    deadline: Instant,
-    reply: oneshot::Sender<Result<AppliedAt, ProposeError>>,
+enum Held {
+    Entry {
+        bytes: Bytes,
+        planned: Arc<Entry>,
+        at: Option<PlannedAt>,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<AppliedAt, ProposeError>>,
+    },
+    /// Where the log ends, behind everything held before it.
+    End(oneshot::Sender<AppliedAt>),
 }
 
 /// A [`Replicator`] in front of the node's own that holds every proposal while
@@ -149,20 +154,33 @@ async fn forward<R: Replicator>(
     mut rx: mpsc::UnboundedReceiver<Held>,
     mut open: watch::Receiver<bool>,
 ) {
-    while let Some(Held {
-        bytes,
-        planned,
-        deadline,
-        reply,
-    }) = rx.recv().await
-    {
+    while let Some(held) = rx.recv().await {
         while !*open.borrow_and_update() {
             if open.changed().await.is_err() {
                 return;
             }
         }
         let inner = inner.clone();
-        let mut fut = Box::pin(async move { inner.propose_entry(bytes, planned, deadline).await });
+        let (bytes, planned, at, deadline, reply) = match held {
+            Held::Entry {
+                bytes,
+                planned,
+                at,
+                deadline,
+                reply,
+            } => (bytes, planned, at, deadline, reply),
+            Held::End(reply) => {
+                let end = inner.log_end();
+                tokio::spawn(async move {
+                    if let Ok(end) = end.await {
+                        let _ = reply.send(end);
+                    }
+                });
+                continue;
+            }
+        };
+        let mut fut =
+            Box::pin(async move { inner.propose_entry(bytes, planned, at, deadline).await });
         let mut cx = Context::from_waker(Waker::noop());
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(res) => {
@@ -182,7 +200,8 @@ impl<R: Replicator> Replicator for Gate<R> {
     async fn propose(&self, entry: Bytes, deadline: Instant) -> Result<AppliedAt, ProposeError> {
         let planned = decode_entry(&entry)
             .map_err(|e| ProposeError::Refused(format!("proposal does not decode: {e:?}")))?;
-        self.propose_entry(entry, Arc::new(planned), deadline).await
+        self.propose_entry(entry, Arc::new(planned), None, deadline)
+            .await
     }
 
     fn wants_bytes(&self) -> bool {
@@ -193,6 +212,7 @@ impl<R: Replicator> Replicator for Gate<R> {
         &self,
         entry: Bytes,
         planned: Arc<Entry>,
+        at: Option<PlannedAt>,
         deadline: Instant,
     ) -> Result<AppliedAt, ProposeError> {
         let (reply, rx) = oneshot::channel();
@@ -200,9 +220,10 @@ impl<R: Replicator> Replicator for Gate<R> {
         self.held.fetch_add(1, Ordering::AcqRel);
         if self
             .tx
-            .send(Held {
+            .send(Held::Entry {
                 bytes: entry,
                 planned,
+                at,
                 deadline,
                 reply,
             })
@@ -212,6 +233,12 @@ impl<R: Replicator> Replicator for Gate<R> {
         }
         rx.await
             .unwrap_or_else(|_| Err(ProposeError::Fatal("gate reply dropped".into())))
+    }
+
+    fn log_end(&self) -> oneshot::Receiver<AppliedAt> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(Held::End(reply));
+        rx
     }
 
     fn role(&self) -> Role {

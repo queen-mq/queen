@@ -43,16 +43,20 @@
 //! [`Replicator::propose_entry`] puts the entry on an unbounded channel in its
 //! synchronous prefix — the batcher's first poll — and one task hands the
 //! entries to openraft in channel order. openraft assigns indexes in the order
-//! it receives writes, so the index order is the plan order.
+//! it receives writes, so the index order is the plan order. Each write names
+//! the entry it was planned on, and openraft appends it right after that one or
+//! not at all ([`Submitter`]).
 //!
 //! # Leadership (I13)
 //!
 //! The role this replicator reports is `Leader` only once the leader has
 //! APPLIED an entry of its own term (the blank entry openraft writes on
 //! election). Everything before it is then applied too, so the batcher plans
-//! over complete committed state, and its predicted index for the next entry
-//! (`last_log_index + 1`) is exact: nothing but the batcher appends while this
-//! node leads.
+//! over complete committed state. It counts the indexes of its entries from the
+//! log's end as openraft gives it ([`Replicator::log_end`]), and they are exact:
+//! nothing but the batcher appends while this node leads, and a membership
+//! change pauses it first (`admin::change_on_leader`). An entry planned for any
+//! other place is refused by the log ([`Submitter`]).
 //!
 //! # The log's life
 //!
@@ -109,7 +113,7 @@ use bytes::Bytes;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{ClientWriteError, ForwardReason, InitializeError, RaftError};
 use openraft::impls::ProgressResponder;
-use openraft::raft::ReadPolicy;
+use openraft::raft::{ReadPolicy, WriteOption};
 use openraft::{ServerState, SnapshotPolicy};
 use tokio::sync::{mpsc, oneshot, watch, Notify as ApplyWake};
 
@@ -118,11 +122,13 @@ use self::log_store::{FloorGate, LogStore, OpenCfg, Poison};
 use self::network::{HttpNetwork, NoNetwork};
 use self::snapshot::{RecvCtx, Restart, SendCtx};
 use self::state_machine::QueenSm;
-use self::types::{applied_log_id, rsm_index, term_of, AppEntry, Node, QueenNode, TypeConfig};
+use self::types::{
+    applied_log_id, rsm_index, term_of, AppEntry, LogId, Node, QueenNode, TypeConfig,
+};
 use super::local::{OpenConfig, PartitionLookup, Waker};
 use super::{
-    AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
-    Replicator, Role,
+    AppliedAt, Membership, MembershipChange, NodeId, PlannedAt, ProposeError, ReplError,
+    ReplMetrics, Replicator, Role,
 };
 use crate::config::env_positive;
 use crate::rsm::apply::{self, ApplyStats, Notify};
@@ -201,8 +207,12 @@ pub(crate) struct Shared {
     /// Which of the driver's pipelines is alive: moved every time the driver
     /// drops one ([`Replicator::drop_unlogged`]). A proposal carries the value
     /// it was made under, and the submitter hands openraft none of an older
-    /// one ([`SubmitGate`]).
+    /// one ([`Submitter`]).
     pipeline: AtomicU64,
+    /// The pipeline of the last entry refused for its place in the log. Every
+    /// entry behind a refused one is refused too: this keeps it at one warning
+    /// a pipeline.
+    refused_in: AtomicU64,
 }
 
 /// One member of the cluster as a node sees it ([`RaftReplicator::cluster_view`]).
@@ -603,12 +613,23 @@ impl Drop for RaftNotify {
     }
 }
 
+/// What the submitter takes from its queue, in the order it was put there.
+enum Submit {
+    Entry(Proposal),
+    /// Where the log ends, once everything before this in the queue is in it or
+    /// never will be ([`Replicator::log_end`]).
+    End(oneshot::Sender<AppliedAt>),
+}
+
 /// One proposal on its way to openraft.
-struct Submit {
+struct Proposal {
     app: AppEntry,
     responder: WriteResponder,
     /// The driver's pipeline it was planned in ([`Shared::pipeline`]).
     pipeline: u64,
+    /// The last entry its plan counts on: it is appended right after that one,
+    /// or not at all. `None`: its caller predicted no place for it (a test).
+    after: Option<LogId>,
 }
 
 /// How long ago a quorum last acknowledged the leader these metrics describe
@@ -624,93 +645,132 @@ fn quorum_age(m: &openraft::RaftMetrics<TypeConfig>) -> Option<Duration> {
         .map(|t| openraft::Instant::elapsed(&**t))
 }
 
-/// Entries handed over less than this long after the one before them are a
-/// pipeline in motion ([`SubmitGate`]).
-const HANDED_WITHIN: Duration = Duration::from_millis(100);
-
-/// What the submitter knows of the pipeline it is handing over.
-struct Handing {
-    pipeline: u64,
-    /// The log's next index when this pipeline's first entry was handed over,
-    /// and how many of its entries have been since: once openraft has taken
-    /// them all, the log ends at `base + sent`.
-    base: u64,
-    sent: u64,
-    last: Option<Instant>,
-}
-
-/// The submitter's gate: what stands between the driver's pipeline and
-/// openraft's log.
+/// The submitter: what stands between the driver's pipeline and openraft's
+/// log.
 ///
-/// openraft refuses a write on a leader whose quorum lease ran out
-/// (`ForwardReason::LeaseExpired`: no RPC it sent in the last
-/// `election_timeout_max` was acknowledged by a quorum). The node goes on
-/// leading, in the same term. Two things follow from a refusal, and the gate
-/// is there for both:
+/// # An entry lands right after the one it was planned on, or not at all
 ///
-/// - **The refused entry is not in the log, and the next one may be.** The
-///   driver proposes several entries before the first is answered, each
-///   planned on top of the ones before it. A quorum acknowledgement that
-///   arrives between two of them makes openraft refuse the first and take the
-///   second: an append at an offset its partition never reached, a partition
-///   id or a KV version nobody assigned. Apply refuses such an entry on every
-///   node, and each stops.
-/// - **The driver has to start over**, and until it has, nothing it proposed
-///   before may still reach the log ([`Replicator::drop_unlogged`]).
+/// The driver proposes several entries before the first is answered, each
+/// planned on top of the ones before it. With one of them missing, or an entry
+/// it knows nothing of between two, the next one writes something wrong: an
+/// append at an offset its partition never reached, a partition id or a KV
+/// version nobody assigned. Apply refuses such an entry on every node, and
+/// each stops.
 ///
-/// So an entry is handed to openraft only while the pipeline it was planned
-/// in is the driver's current one, and:
+/// So every write names the last entry its plan counts on
+/// (`WriteOption::expect_last_log_id`), and openraft compares that log id with
+/// the last of its log right before it appends. An entry refused, for whatever
+/// reason, takes with it everything planned on it: the log does not end at the
+/// refused entry, so none of those finds the end it names. The driver starts
+/// over from the log's end ([`ProposeError::Unwritable`]).
 ///
-/// - with the lease young (under a quarter of it) and the entry before it
-///   handed over a moment ago ([`HANDED_WITHIN`]), at once. openraft cannot
-///   refuse that earlier entry and take this one: every entry is handed over
-///   with at least a quarter of the lease left, so a refusal means openraft
-///   read the entry a quarter of a lease later, and by then this one is
-///   queued behind it and read in the same pass, with no acknowledgement in
-///   between;
-/// - otherwise only once every entry handed over before it is IN the log
-///   (none was refused), and the lease is under three quarters of its length.
-///   A leader cut off from its quorum, or one whose quorum answers slowly,
-///   therefore keeps its entries here, in order, and logs them when it is
-///   acknowledged again, where openraft would have refused them one by one.
+/// openraft also says where that is not enough (`WriteOption::with_last_log_id`):
+/// a log id names whichever entry the leader appended at that index. Suppose
+/// the driver starts one entry short of the log's real end, or an entry that is
+/// not the driver's gets in first. The first write is refused. The second names
+/// the id the first was to have, finds the other entry under it, and is
+/// appended without the write it depends on. And the driver, which answers an
+/// entry's callers once its index is committed in this term, answers the first
+/// one's for that other entry: a write acknowledged and nowhere. Two rules keep
+/// both out, and with them the id at an index the driver predicted belongs to
+/// the driver's entry or to none:
 ///
-/// Until this gate (2026-10-08) a refusal reached the driver as "not the
-/// leader": it stopped planning, and with no change of role to start it again
-/// it never did, while the node led on. A standby whose leader had been cut
-/// off for two seconds could not be promoted (Jepsen W12, `fo-crash-part`),
-/// and a five-node cluster whose quorum needed a slow disk answered nothing
-/// for the rest of its test (`p11-w2-slow-lz-kill`).
-struct SubmitGate<S: Store + 'static> {
+/// - **A pipeline starts at the log's real end.** The driver asks for it here
+///   ([`Replicator::log_end`]). The question waits its turn behind every entry
+///   proposed before it, and then in openraft's own queue behind every write
+///   handed over: when openraft answers, each of those is in the log or never
+///   will be. The metrics would not do. They may not show the newest entry yet.
+/// - **Nothing else is appended while it runs.** A term's blank entry comes
+///   before anything the driver plans in that term, and the log id carries the
+///   term, so what was planned under an earlier leadership of this node is
+///   refused. A membership change starts once nothing of the driver's can reach
+///   the log any more, and the driver waits until it has ended, whoever leads
+///   by then (`admin::change_on_leader`, [`crate::rsm::batcher::QuiesceReq`]).
+///
+/// Until openraft could make that comparison (0.10.2) the order was kept here,
+/// by time: an entry went at once only behind one handed over less than 100 ms
+/// before it, with three quarters of the lease left, and otherwise once the log
+/// had been seen to hold everything before it.
+///
+/// # What else it does
+///
+/// - **It holds entries back while the quorum's last acknowledgement is old**
+///   ([`Submitter::hold`]). openraft refuses a write on a leader whose lease ran
+///   out (`ForwardReason::LeaseExpired`: no RPC it sent in the last
+///   `election_timeout_max` was acknowledged by a quorum), and the node goes on
+///   leading, in the same term. Handed over then, an entry is refused, the
+///   driver starts over, and the next one is refused the same way, for as long
+///   as the quorum is slow. Held here it is logged, in its place, once the
+///   quorum answers. Before entries were held (2026-10-08) a standby whose
+///   leader had been cut off for two seconds could not be promoted (Jepsen W12,
+///   `fo-crash-part`), and a five-node cluster whose quorum needed a slow disk
+///   answered nothing for the rest of its test (`p11-w2-slow-lz-kill`).
+/// - **It drops what the driver gave up** ([`Replicator::drop_unlogged`]):
+///   nothing of a dropped pipeline is handed over, so an entry whose caller was
+///   told to retry is not logged behind the retry.
+struct Submitter<S: Store + 'static> {
     raft: RaftHandle<S>,
     shared: Arc<Shared>,
-    log: LogStore,
     /// openraft's leader lease (`election_timeout_max`).
     lease: Duration,
 }
 
-impl<S: Store + 'static> SubmitGate<S> {
-    fn log_next(&self) -> u64 {
-        self.log.last_log_id().map_or(0, |l| l.index + 1)
+impl<S: Store + 'static> Submitter<S> {
+    /// Hand everything over in the order the driver put it in the queue, until
+    /// openraft stops or nothing more can come. (Stopped, every later proposal
+    /// sees its responder dropped, and the role watch reports `Stopped`.) Each
+    /// entry's payload compression, started on the codec pool at propose, is
+    /// awaited first, in that order, so the leader's writer and every follower
+    /// get the same stored bytes.
+    async fn run(self, mut queue: mpsc::UnboundedReceiver<Submit>) {
+        while let Some(next) = queue.recv().await {
+            let p = match next {
+                Submit::Entry(p) => p,
+                Submit::End(answer) => {
+                    let asked = self.raft.external_request(move |st| {
+                        let end =
+                            st.log_ids
+                                .last()
+                                .map_or(AppliedAt { index: 0, term: 0 }, |last| AppliedAt {
+                                    index: rsm_index(last.index),
+                                    term: term_of(last),
+                                });
+                        let _ = answer.send(end);
+                    });
+                    if asked.await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            p.app.settle_codec().await;
+            if !self.hold(p.pipeline).await {
+                // Its responder is dropped with it: the propose answers
+                // `OutcomeUnknown`, to a driver that no longer holds it.
+                continue;
+            }
+            let write = self.raft.write(p.app).responder(p.responder);
+            let write = match p.after {
+                Some(last) => write.with_option(WriteOption::expect_last_log_id(last)),
+                None => write,
+            };
+            if write.await.is_err() {
+                break;
+            }
+        }
     }
 
-    /// Wait until the next entry of `pipeline` may be handed to openraft.
-    /// `false`: it must not be (the driver dropped that pipeline).
-    async fn admit(&self, run: &mut Handing, pipeline: u64) -> bool {
-        // Since when this entry waits, and what the first look found.
-        let mut since: Option<(Instant, Option<Duration>, bool)> = None;
+    /// Wait until openraft takes writes from this leader. `false`: the driver
+    /// dropped `pipeline`, and its entries must not be handed over.
+    async fn hold(&self, pipeline: u64) -> bool {
+        // Since when the entry waits, and how old the quorum's last
+        // acknowledgement was at the first look.
+        let mut since: Option<(Instant, Option<Duration>)> = None;
         let mut said = false;
         let admitted = loop {
             if self.shared.pipeline.load(Ordering::Acquire) != pipeline {
                 crate::rsm::dbgctr::inc(&crate::rsm::dbgctr::C.submit_gate_dropped, 1);
                 break false;
-            }
-            if run.pipeline != pipeline {
-                *run = Handing {
-                    pipeline,
-                    base: self.log_next(),
-                    sent: 0,
-                    last: None,
-                };
             }
             let age = {
                 let metrics = self.raft.metrics();
@@ -722,16 +782,11 @@ impl<S: Store + 'static> SubmitGate<S> {
                 }
                 quorum_age(&m)
             };
-            let young = age.is_some_and(|a| a < self.lease / 4);
-            if young && run.last.is_some_and(|t| t.elapsed() < HANDED_WITHIN) {
-                break true;
-            }
-            let logged = self.log_next() >= run.base + run.sent;
-            if logged && age.is_some_and(|a| a < self.lease * 3 / 4) {
+            if age.is_some_and(|a| a < self.lease * 3 / 4) {
                 break true;
             }
             let waited = since
-                .get_or_insert_with(|| (Instant::now(), age, logged))
+                .get_or_insert_with(|| (Instant::now(), age))
                 .0
                 .elapsed();
             if !said && waited >= Duration::from_millis(500) {
@@ -740,20 +795,16 @@ impl<S: Store + 'static> SubmitGate<S> {
                     target: "rsm",
                     quorum_ack_age_ms = age.map(|a| a.as_millis() as u64),
                     lease_ms = self.lease.as_millis() as u64,
-                    logged,
                     "raft: this leader's entries wait to be logged: no quorum has acknowledged it \
                      recently enough for openraft to take a write",
                 );
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
-        if let Some((at, age0, logged0)) = since {
+        if let Some((at, age0)) = since {
             let waited_ms = at.elapsed().as_millis() as u64;
             crate::rsm::dbgctr::inc(&crate::rsm::dbgctr::C.submit_gate_waits, 1);
             crate::rsm::dbgctr::max(&crate::rsm::dbgctr::C.submit_gate_wait_max_ms, waited_ms);
-            // What the first look found: an age near the lease is a write
-            // openraft would have refused; `logged = false`, an entry handed
-            // over before this one that openraft had not read yet.
             let age0_ms = age0.map(|a| a.as_millis() as u64);
             let lease_ms = self.lease.as_millis() as u64;
             if said {
@@ -763,7 +814,6 @@ impl<S: Store + 'static> SubmitGate<S> {
                     admitted,
                     quorum_ack_age_ms = age0_ms,
                     lease_ms,
-                    logged = logged0,
                     "raft: an entry waited to be logged",
                 );
             } else if waited_ms >= 20 {
@@ -773,7 +823,6 @@ impl<S: Store + 'static> SubmitGate<S> {
                     admitted,
                     quorum_ack_age_ms = age0_ms,
                     lease_ms,
-                    logged = logged0,
                     "raft: an entry waited to be logged",
                 );
             }
@@ -1529,7 +1578,8 @@ impl<S: Store + 'static> RaftReplicator<S> {
         waker: Arc<dyn Waker>,
         clock: Arc<dyn apply::Clock>,
     ) -> io::Result<RaftReplicator<S>> {
-        RaftReplicator::open_with(store, cfg, None, waker, clock, RaftOpts::from_env(false)?)
+        let opts = RaftOpts::from_env(false)?;
+        RaftReplicator::open_with(store, cfg, None, waker, clock, opts, None)
     }
 
     /// Open the node: recover the log from the queue logs, start the apply
@@ -1539,7 +1589,10 @@ impl<S: Store + 'static> RaftReplicator<S> {
     /// peers may still be starting). A boot call (blocking I/O); never on a
     /// runtime worker that must stay responsive.
     ///
-    /// `opts`: see [`RaftOpts`].
+    /// `opts`: see [`RaftOpts`]. `quiesce`: what a membership change pauses the
+    /// batcher with ([`admin::QuiesceHook`]); `None` where no batcher plans over
+    /// this replicator. Given here, not later: a node may lead, and take a
+    /// change a follower forwards, before this returns.
     pub fn open_with(
         store: Arc<S>,
         cfg: OpenConfig,
@@ -1547,6 +1600,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         waker: Arc<dyn Waker>,
         clock: Arc<dyn apply::Clock>,
         opts: RaftOpts,
+        quiesce: Option<admin::QuiesceHook>,
     ) -> io::Result<RaftReplicator<S>> {
         if let Some(c) = &cluster {
             if c.node_id != cfg.node_id {
@@ -1734,7 +1788,11 @@ impl<S: Store + 'static> RaftReplicator<S> {
             local: Arc::new(std::sync::OnceLock::new()),
             call: Arc::new(std::sync::OnceLock::new()),
             members: Arc::new(members::MembersState::new(opts.kinds)),
-            admin: Arc::new(admin::AdminCtx::new(opts.promote_max_lag, live_within)),
+            admin: Arc::new(admin::AdminCtx::new(
+                opts.promote_max_lag,
+                live_within,
+                quiesce,
+            )),
             apply_failure: Mutex::new(None),
             state_dir: state_dir.clone(),
             link_holds: link::Holds::open(&state_dir, opts.link_hold, opts.link_hold_disk_pct),
@@ -1745,6 +1803,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                 opts.member_hold_disk_pct,
             )),
             pipeline: AtomicU64::new(0),
+            refused_in: AtomicU64::new(u64::MAX),
         });
         // The membership checks' catalogue inputs (D20): the committed cluster
         // version, and the token a joining node's `/raft/v1/state` takes.
@@ -1829,7 +1888,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         let quorum_loss =
             Duration::from_millis(config.election_timeout_max + config.election_timeout_min);
         // openraft's leader lease: it takes a write only while a quorum has
-        // acknowledged an RPC sent within it ([`SubmitGate`]).
+        // acknowledged an RPC sent within it ([`Submitter`]).
         let lease = Duration::from_millis(config.election_timeout_max);
         // `QUEEN_RAFT_RT_THREADS` (default 4): openraft's core, the replication
         // streams to every follower and the Raft RPC server share this runtime.
@@ -2196,42 +2255,16 @@ impl<S: Store + 'static> RaftReplicator<S> {
         ));
 
         // The submitter: proposals reach openraft in the order the batcher
-        // first-polled them. Each one's payload compression (started on the
-        // codec pool at propose) is awaited first, in that order, so the
-        // leader's writer and every follower get the same stored bytes.
-        // Each is handed over only when openraft will take it, and never once
-        // the driver has dropped the pipeline it was planned in ([`SubmitGate`]).
-        let (submit_tx, mut submit_rx) = mpsc::unbounded_channel::<Submit>();
-        let r2 = raft.clone();
-        let gate = SubmitGate {
-            raft: raft.clone(),
-            shared: shared.clone(),
-            log: log.clone(),
-            lease,
-        };
-        rt.spawn(async move {
-            let mut run = Handing {
-                pipeline: u64::MAX,
-                base: 0,
-                sent: 0,
-                last: None,
-            };
-            while let Some(s) = submit_rx.recv().await {
-                s.app.settle_codec().await;
-                if !gate.admit(&mut run, s.pipeline).await {
-                    // Its responder is dropped with it: the propose answers
-                    // `OutcomeUnknown`, to a driver that no longer holds it.
-                    continue;
-                }
-                if r2.client_write_ff(s.app, Some(s.responder)).await.is_err() {
-                    // openraft stopped: every later proposal sees its responder
-                    // dropped, and the role watch reports `Stopped`.
-                    break;
-                }
-                run.sent += 1;
-                run.last = Some(Instant::now());
+        // first-polled them, each right after the entry it was planned on.
+        let (submit_tx, submit_rx) = mpsc::unbounded_channel::<Submit>();
+        rt.spawn(
+            Submitter {
+                raft: raft.clone(),
+                shared: shared.clone(),
+                lease,
             }
-        });
+            .run(submit_rx),
+        );
 
         // A single voter: wait until it leads with everything applied (I13). A
         // cluster node: until a leader is known, for a while. A node joining a
@@ -2344,12 +2377,6 @@ impl<S: Store + 'static> RaftReplicator<S> {
             let _ = self.shared.admin.clients.set(rt);
         }
         let _ = self.shared.remote.set(h);
-    }
-
-    /// Install the hook that pauses this node's planner around a membership
-    /// change ([`admin::QuiesceHook`]). Set once.
-    pub fn set_quiesce_hook(&self, h: admin::QuiesceHook) {
-        let _ = self.shared.admin.quiesce.set(h);
     }
 
     /// Install the handler that answers a peer's `/raft/v1/local` gather of
@@ -2959,6 +2986,14 @@ impl<S: Store + 'static> RaftReplicator<S> {
         &self.log
     }
 
+    /// Append an entry that is not the driver's, as nothing in the broker does
+    /// while a driver plans: its index.
+    #[cfg(test)]
+    pub(crate) async fn append_blank_for_test(&self) -> u64 {
+        let written = self.raft.as_ref().expect("raft").write_blank().await;
+        rsm_index(written.expect("a blank entry").log_id.index)
+    }
+
     /// openraft's metrics as they are now.
     #[cfg(test)]
     pub(crate) fn raft_metrics_for_test(&self) -> Option<openraft::RaftMetrics<TypeConfig>> {
@@ -3152,7 +3187,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
     /// node can be elected; past it one can, while openraft keeps this node
     /// Leader until a newer term reaches it, which never happens while a
     /// partition cuts it off. openraft refuses its writes past it too
-    /// ([`SubmitGate`]).
+    /// ([`Submitter`]).
     pub fn leader_lease_holds(&self) -> bool {
         let Some(raft) = self.raft.as_ref() else {
             return false;
@@ -3542,7 +3577,8 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
     async fn propose(&self, entry: Bytes, deadline: Instant) -> Result<AppliedAt, ProposeError> {
         let decoded = crate::rsm::entry::decode_entry(&entry)
             .map_err(|e| ProposeError::Refused(format!("proposal does not decode: {e:?}")))?;
-        self.propose_entry(entry, Arc::new(decoded), deadline).await
+        self.propose_entry(entry, Arc::new(decoded), None, deadline)
+            .await
     }
 
     fn wants_bytes(&self) -> bool {
@@ -3553,6 +3589,7 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
         &self,
         _entry: Bytes,
         planned: Arc<crate::rsm::entry::Entry>,
+        at: Option<PlannedAt>,
         deadline: Instant,
     ) -> Result<AppliedAt, ProposeError> {
         // Everything up to the channel send runs in the caller's FIRST poll:
@@ -3580,18 +3617,30 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
                 _ => None,
             })
             .collect();
+        // The entry right before its place. Of the same term: a leader plans
+        // only once the first entry of its own term has applied (I13).
+        let after = match at {
+            None => None,
+            Some(at) => match applied_log_id(at.index.saturating_sub(1), at.term) {
+                Some(last) => Some(last),
+                // The log's first place: openraft's own membership entry has it.
+                None => return Err(ProposeError::Unwritable),
+            },
+        };
         let (responder, rx) = ProgressResponder::<TypeConfig, _>::complete_only();
+        let pipeline = self.shared.pipeline.load(Ordering::Acquire);
         let sent = self
             .submit_tx
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .is_some_and(|tx| {
-                tx.send(Submit {
+                tx.send(Submit::Entry(Proposal {
                     app: AppEntry::proposed(planned, pre),
                     responder,
-                    pipeline: self.shared.pipeline.load(Ordering::Acquire),
-                })
+                    pipeline,
+                    after,
+                }))
                 .is_ok()
             });
         if !sent {
@@ -3612,9 +3661,10 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
                 index: rsm_index(resp.log_id.index),
                 term: term_of(&resp.log_id),
             }),
-            // The lease ran out between the gate and openraft's own look (a
-            // process that stood still for a quarter of it): this node still
-            // leads, and no change of role will tell the driver to plan again.
+            // The lease ran out between the submitter's look and openraft's
+            // own (a process that stood still for a quarter of it): this node
+            // still leads, and no change of role will tell the driver to plan
+            // again.
             Ok(Ok(Err(ClientWriteError::ForwardToLeader(f))))
                 if f.reason == ForwardReason::LeaseExpired =>
             {
@@ -3623,6 +3673,22 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
             Ok(Ok(Err(ClientWriteError::ForwardToLeader(f)))) => {
                 Err(ProposeError::NotLeader { hint: f.leader_id })
             }
+            // The log does not end at the entry this one was planned on:
+            // nothing was appended, and nothing planned on it will be
+            // ([`Submitter`]). The driver plans again from the end it finds.
+            Ok(Ok(Err(ClientWriteError::PreconditionFailed(why)))) => {
+                crate::rsm::dbgctr::inc(&crate::rsm::dbgctr::C.submit_refused, 1);
+                if self.shared.refused_in.swap(pipeline, Ordering::AcqRel) != pipeline {
+                    tracing::warn!(
+                        target: "rsm",
+                        planned_index = at.map(|at| at.index),
+                        planned_term = at.map(|at| at.term),
+                        why = %why,
+                        "raft: an entry was not logged: the log does not end where it was planned",
+                    );
+                }
+                Err(ProposeError::Unwritable)
+            }
             // Appended, then discarded on a leader change: it may still commit
             // under the new leader (GH#2095). The request id finds it on retry.
             Ok(Ok(Err(ClientWriteError::LogEntryDiscarded(_)))) => {
@@ -3630,6 +3696,21 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
             }
             Ok(Ok(Err(e))) => Err(ProposeError::Refused(e.to_string())),
         }
+    }
+
+    /// Asked through the submitter's queue ([`Submitter`]).
+    fn log_end(&self) -> oneshot::Receiver<AppliedAt> {
+        let (answer, end) = oneshot::channel();
+        if let Some(tx) = self
+            .submit_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            // The submitter gone, the answer is dropped with the question.
+            let _ = tx.send(Submit::End(answer));
+        }
+        end
     }
 
     fn role(&self) -> Role {
@@ -3684,7 +3765,7 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
 
     /// Every proposal still waiting for the submitter belongs to the pipeline
     /// that ends here: it is dropped there, never handed to openraft
-    /// ([`SubmitGate::admit`]).
+    /// ([`Submitter::hold`]).
     fn drop_unlogged(&self) {
         self.shared.pipeline.fetch_add(1, Ordering::AcqRel);
     }
@@ -3732,11 +3813,9 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
         let (files, bytes) = self.qlog_reader.totals();
         let role = *self.role_rx.borrow();
         let m = self.metrics_now();
-        let last_log = m
-            .as_ref()
-            .and_then(|m| m.last_log_index)
-            .map(rsm_index)
-            .unwrap_or(0);
+        // From the log itself: openraft publishes its metrics after it has
+        // appended, and the driver plans from this index.
+        let last_log = self.log.last_log_id().map_or(0, |l| rsm_index(l.index));
         ReplMetrics {
             term: m.as_ref().map(|m| m.current_term).unwrap_or(0),
             leader: m.as_ref().and_then(|m| m.current_leader),

@@ -76,8 +76,8 @@ use crate::rsm::qlog::{EntryInput, EntryStubInput, QLogOptions, RecordInput, Wri
 use crate::rsm::store::{Store, TypedReads};
 
 use super::{
-    AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
-    Replicator, Role,
+    AppliedAt, Membership, MembershipChange, NodeId, PlannedAt, ProposeError, ReplError,
+    ReplMetrics, Replicator, Role,
 };
 
 /// The term of every entry (§12.2): a single node, no elections.
@@ -1570,6 +1570,8 @@ pub struct LocalReplicator<S: Store> {
     /// Reads the SAME live logs the writer appends to: the facade's pop
     /// payloads, the planner's dedup.
     qlog_reader: QLogReader,
+    /// The log's last index when it was opened ([`Replicator::log_end`]).
+    opened_at: u64,
 }
 
 impl<S: Store + 'static> LocalReplicator<S> {
@@ -1874,6 +1876,7 @@ impl<S: Store + 'static> LocalReplicator<S> {
             }),
             store,
             qlog_reader,
+            opened_at: last_index,
         })
     }
 
@@ -2157,10 +2160,13 @@ impl<S: Store + 'static> Replicator for LocalReplicator<S> {
         false
     }
 
+    /// `at` needs no look: nothing but the driver appends to this log, in the
+    /// order it proposes.
     async fn propose_entry(
         &self,
         entry: Bytes,
         planned: Arc<crate::rsm::entry::Entry>,
+        _at: Option<PlannedAt>,
         deadline: Instant,
     ) -> Result<AppliedAt, ProposeError> {
         if let Some(why) = self.shared.is_poisoned() {
@@ -2170,6 +2176,16 @@ impl<S: Store + 'static> Replicator for LocalReplicator<S> {
         // submitted in this first poll, so the index order is the plan order.
         let encoded = (!entry.is_empty()).then_some(entry.len());
         self.submit(encoded, planned, deadline).await
+    }
+
+    /// Every proposal takes the next index, in the order of the calls, and
+    /// nothing else appends: the end follows from their number. The writer's
+    /// own count ([`Self::last_log_index`]) runs behind it.
+    fn log_end(&self) -> oneshot::Receiver<AppliedAt> {
+        super::known_end(
+            self.opened_at + self.shared.proposals.load(Ordering::Relaxed),
+            LOG_TERM,
+        )
     }
 
     fn role(&self) -> Role {

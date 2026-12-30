@@ -30,7 +30,9 @@ use crate::rsm::apply::{self, state_digest, StateDigest, SystemClock};
 use crate::rsm::entry::encode_entry;
 use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{NoWaker, OpenConfig};
-use crate::rsm::replicator::raft::{snapshot, ClusterConfig, RaftOpts, RaftReplicator};
+use crate::rsm::replicator::raft::{
+    snapshot, ClusterConfig, QuiesceHook, RaftOpts, RaftReplicator,
+};
 use crate::rsm::replicator::{Replicator, Role};
 use crate::rsm::store::{HeedStore, Store};
 
@@ -39,6 +41,7 @@ use super::ports::free_ports;
 use super::retry::{api_until_answered, until_answered};
 
 mod kv_control;
+mod planned_place;
 mod taken_port;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -138,6 +141,18 @@ fn open_node_in(
     cluster: ClusterConfig,
     opts: RaftOpts,
 ) -> RaftReplicator<HeedStore> {
+    open_node_pausing(dir, id, cluster, opts, None)
+}
+
+/// [`open_node_in`], a membership change pausing the node's driver with
+/// `quiesce`.
+fn open_node_pausing(
+    dir: &Path,
+    id: u64,
+    cluster: ClusterConfig,
+    opts: RaftOpts,
+    quiesce: Option<QuiesceHook>,
+) -> RaftReplicator<HeedStore> {
     let cfg = node_config(dir, id);
     snapshot::apply_pending(dir, cfg.qopts).expect("apply a pending snapshot");
     let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("store"));
@@ -148,6 +163,7 @@ fn open_node_in(
         Arc::new(NoWaker),
         Arc::new(SystemClock),
         opts,
+        quiesce,
     )
     .unwrap_or_else(|e| panic!("open node {id}: {e}"))
 }
@@ -1332,6 +1348,56 @@ fn push_body(n: u64) -> Vec<u8> {
     .into_bytes()
 }
 
+/// The pushes numbered `0..total` were all answered: each is in the queue
+/// [`push_body`] writes to, once.
+async fn assert_each_push_is_there_once(nodes: &[Option<Arc<RaftFacade>>], total: u64) {
+    use crate::rsm::facade::{Deadline, PopOptions, PopReq, ReqCtx};
+    let leader = nodes[facade_leader(nodes).await].clone().expect("open");
+    let ctx = || {
+        ReqCtx::new(
+            crate::config::DEFAULT_TENANT,
+            Deadline::after(Duration::from_secs(10)),
+        )
+    };
+    let read = PopReq {
+        queue: "handoff".into(),
+        group: None,
+        batch: 1000,
+        auto_ack: true,
+        wait: false,
+        timeout_ms: 1000,
+        options: PopOptions {
+            max_parts: 16,
+            ..Default::default()
+        },
+    };
+    let mut times = vec![0u32; total as usize];
+    let (mut got, mut empty) = (0, 0);
+    let end = Instant::now() + Duration::from_secs(60);
+    // To the end, and a little longer: one written twice comes last.
+    while empty < 10 && Instant::now() < end {
+        let out = until_answered(ctx(), |cx| leader.pop_wildcard(cx, read.clone()))
+            .await
+            .expect("pop");
+        if out.empty {
+            empty += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        empty = 0;
+        let v: serde_json::Value = serde_json::from_str(&out.body).expect("pop body");
+        for m in v["messages"].as_array().into_iter().flatten() {
+            times[m["data"]["n"].as_u64().expect("a push of the test") as usize] += 1;
+            got += 1;
+        }
+    }
+    let wrong: Vec<_> = times.iter().enumerate().filter(|(_, n)| **n != 1).collect();
+    assert!(
+        wrong.is_empty(),
+        "{total} pushes answered, {got} messages read; not there once (number, times): {wrong:?}"
+    );
+}
+
 /// A request in flight while leadership moves (the preferred-leader step, the
 /// quorum-loss step-down and the SIGTERM hand-off all transfer it) gets its
 /// answer — or a retry the facade takes to the new leader — within about the
@@ -1426,6 +1492,7 @@ async fn a_request_in_flight_across_a_leader_transfer_is_answered_quickly() {
         failed.is_empty(),
         "every push is answered (a retry is taken to the new leader): {failed:?}"
     );
+    assert_each_push_is_there_once(&nodes, ok).await;
     for n in nodes.into_iter().flatten() {
         close_facade(n).await;
     }
@@ -2324,6 +2391,7 @@ fn try_open_node_in(
         Arc::new(NoWaker),
         Arc::new(SystemClock),
         opts,
+        None,
     ) {
         Ok(r) => Ok(r),
         Err(e) => {
@@ -3278,7 +3346,8 @@ async fn the_membership_endpoints_answer_through_the_router() {
 /// Writes go on while the membership changes: openraft appends a change's
 /// config entries itself, between two entries the leader's batcher proposed
 /// at PREDICTED indexes. The batcher pauses around the change
-/// (`batcher::QuiesceReq`) and plans again from the log's end. Before, the
+/// (`batcher::QuiesceReq`) and plans again from the log's end. Every push that
+/// was answered is there once. Before, the
 /// next entry landed two indexes late, the batcher stopped for good, and
 /// every write answered 500 ("planner channel closed") until leadership moved
 /// (Jepsen membership nemesis, 2026-09-25).
@@ -3366,6 +3435,7 @@ async fn writes_go_on_across_membership_changes() {
         worst < Duration::from_secs(3),
         "a push waited {worst:?} across a membership change"
     );
+    assert_each_push_is_there_once(&nodes, ok).await;
     for n in nodes.into_iter().flatten() {
         close_facade(n).await;
     }

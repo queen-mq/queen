@@ -77,24 +77,26 @@ pub(crate) fn promote_max_lag_from_env() -> u64 {
     crate::config::env_u64("QUEEN_RAFT_PROMOTE_MAX_LAG").unwrap_or(1000)
 }
 
-/// What the membership checks share on one node: the lock that keeps changes
-/// one at a time, and the two thresholds.
 /// Pauses this node's planner around a membership change: resolves once
-/// nothing it proposed is still in flight, to a guard that resumes it when
-/// dropped (`crate::rsm::batcher::QuiesceReq`); `None` when there is no
-/// planner to pause. Installed by the facade.
+/// nothing it proposed can reach the log any more, to a guard that resumes it
+/// when dropped (`crate::rsm::batcher::QuiesceReq`); `None` when the planner is
+/// gone. The facade gives it when it opens the replicator
+/// ([`super::RaftReplicator::open_with`]).
 pub type QuiesceHook = std::sync::Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Box<dyn Send>>> + Send>>
         + Send
         + Sync,
 >;
 
+/// What the membership checks share on one node: the lock that keeps changes
+/// one at a time, and the two thresholds.
 pub(crate) struct AdminCtx {
     /// One change at a time on this leader: held by the change's own task
     /// until the change ends ([`change_on_leader`]).
     lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// See [`QuiesceHook`].
-    pub(crate) quiesce: std::sync::OnceLock<QuiesceHook>,
+    /// See [`QuiesceHook`]. `None`: no planner proposes to this replicator (a
+    /// test that proposes by hand).
+    quiesce: Option<QuiesceHook>,
     /// See [`promote_max_lag_from_env`].
     pub(crate) promote_max_lag: u64,
     /// A member is live when it acknowledged an RPC from the leader this
@@ -123,10 +125,14 @@ pub(crate) struct KindsCheck {
 }
 
 impl AdminCtx {
-    pub(crate) fn new(promote_max_lag: u64, live_within: Duration) -> AdminCtx {
+    pub(crate) fn new(
+        promote_max_lag: u64,
+        live_within: Duration,
+        quiesce: Option<QuiesceHook>,
+    ) -> AdminCtx {
         AdminCtx {
             lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            quiesce: std::sync::OnceLock::new(),
+            quiesce,
             promote_max_lag,
             live_within,
             clients: std::sync::OnceLock::new(),
@@ -728,10 +734,19 @@ pub(crate) async fn change_on_leader<S: Store + 'static>(
     // running, the first entry after the change landed two indexes late and
     // the planner stopped: every write answered 500 until leadership moved
     // (Jepsen membership nemesis, 2026-09-25).
-    let paused: Option<Box<dyn Send>> = match ctx.quiesce.get() {
+    let paused: Option<Box<dyn Send>> = match &ctx.quiesce {
         Some(hook) => {
             match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), hook()).await {
-                Ok(g) => g,
+                Ok(Some(guard)) => Some(guard),
+                // What the planner proposed last may still be on its way to
+                // the log, and nobody is left to say when it is not.
+                Ok(None) => {
+                    return Err(ReplError::refused(
+                        "busy",
+                        "this node is stopping and plans no more writes; retry: the next leader \
+                         makes the change",
+                    ))
+                }
                 Err(_elapsed) => {
                     return Err(ReplError::refused(
                         "busy",
@@ -1088,7 +1103,7 @@ mod tests {
     }
 
     fn ctx() -> AdminCtx {
-        AdminCtx::new(100, Duration::from_secs(2))
+        AdminCtx::new(100, Duration::from_secs(2), None)
     }
 
     fn code(r: Result<Plan, ReplError>) -> String {

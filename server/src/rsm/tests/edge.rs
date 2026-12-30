@@ -111,6 +111,7 @@ fn open_node(dir: &Path, id: u64, ports: &[u16]) -> RaftReplicator<HeedStore> {
         Arc::new(NoWaker),
         Arc::new(SystemClock),
         test_opts(),
+        None,
     )
     .unwrap_or_else(|e| panic!("open node {id}: {e}"))
 }
