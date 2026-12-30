@@ -65,6 +65,21 @@ operator runs sub-clusters from one object: `spec.subClusters` adds them, scales
 5 nodes and retires them, `spec.subCluster0: true` prepares a cluster for the first one, and
 `spec.hostNetwork: true` takes the pods off the pod network.
 
+**queenctl: `apply` shows what it changes, and refuses the file that breaks a queue by silence.** An
+option that a manifest leaves out goes back to its default, and nothing said so: a file without
+`encryptionEnabled` turned off the encryption of an encrypted queue and answered `applied`. Now
+`apply` reads every document and the broker's queues before the first write, and prints each option
+that changes. `--dry-run` stops there. It refuses, with nothing written, a manifest that weakens
+`encryptionEnabled`, the S3 sink's hold or a reading queue's `from` only by not mentioning it, a
+retention window without `retentionEnabled`, and the mistakes that the file or the queue list shows.
+A file is still not one transaction: on a failure in the middle `apply` lists what is applied and
+what is not.
+
+What a script may notice: `apply --dry-run` needs the broker, prints another text and exits 4 when
+nothing changes; a document without a `name` and a queue described twice are errors. A manifest may
+also set `ttl`, `minPopWaitTime`, `retentionSinkHold` and `retentionSinkHoldMaxSeconds`. The help was
+wrong: turning dead-lettering off takes `dlqAfterMaxRetries: false` too.
+
 **Clients: a message the broker refuses is sent again, then reported.** A push can return 201 and
 still refuse single messages in it. The buffers of the Python, PHP, Go, Rust and C++ clients took
 the 201 for all of them, and a refused message was lost without a word. Now a buffer sends it again,

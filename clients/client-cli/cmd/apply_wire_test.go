@@ -26,6 +26,7 @@ import (
 func applyManifest(t *testing.T, server, src string, extra ...string) error {
 	t.Helper()
 	t.Cleanup(func() { applyFile = ""; applyDryRun = false })
+	clearCommandContexts(rootCmd) // an earlier runCLI leaves apply a cancelled one
 	path := filepath.Join(t.TempDir(), "manifest.yaml")
 	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)

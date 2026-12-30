@@ -14,6 +14,7 @@ sourceOfTruth:
   - clients/client-cli/cmd/tail.go
   - clients/client-cli/cmd/tx.go
   - clients/client-cli/cmd/apply.go
+  - clients/client-cli/cmd/apply_plan.go
   - clients/client-cli/cmd/seek_helper.go
   - clients/client-cli/cmd/messages.go
   - clients/client-cli/cmd/status.go
@@ -31,11 +32,14 @@ verifiedBy:
   - clients/client-cli/cmd/status_test.go
   - clients/client-cli/cmd/lag_test.go
   - clients/client-cli/cmd/queue_list_test.go
+  - clients/client-cli/cmd/apply_plan_test.go
+  - clients/client-cli/tests/apply_test.go
 # sourceOfTruth re-read 2026-10-06 (commitOnDelivery): tail.go's --auto-ack help now says the client acks each message after printing it, which is what this page already said. pop and ephemeral pop gain --commit-on-delivery, described below.
 # sourceOfTruth re-read 2026-10-13 (2.3.0): clients/client-go/consumer_manager.go asks for a pop's stored records (frames=true) only when the client's FramedPop option is on; queenctl turns none of the three wire options on, so tail and pop read the JSON answers this page describes. Nothing this page states changes.
 # sourceOfTruth re-read 2026-10-13 (status): status.go joins the list; the command reads the queue listing and the consumer-group listing, described below. consumer_manager.go changed on 10-12 (it can read framed pops, off by default, and the CLI does not turn them on): nothing on this page depends on it.
 # sourceOfTruth re-read 2026-10-13 (lag, queue list): lag.go and queue.go join the list; what lag prints with and without --min-seconds and where queue list applies its flags are described below.
 # sourceOfTruth re-read 2026-10-24 (queenctl 2.6.1): .goreleaser.yaml no longer publishes; it builds the same archives, and the release workflow publishes them as the release "queenctl X.Y.Z" on the clients/client-cli/vX.Y.Z tag. Install now names that release and the go install path.
+# sourceOfTruth re-read 2026-12-30 (apply): apply_plan.go joins the list; the diff, what apply refuses, its exit codes and what a failure in the middle leaves are described below.
 # sourceOfTruth re-read 2026-11-16 (routing, e0654033f): client-go's ConsumerManager checks a `where` target and logs `where-not-applied` when the broker did not apply it. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-29 (3.0): root.go, config.go, push.go, queue.go and
 # consumer_manager.go: `cluster`, `lock`, `namespace` and `--tenant` are new on the page. They were
@@ -224,26 +228,107 @@ lease expires. With `--commit-on-delivery` the broker moves the group's cursor p
 as it hands them out, so there is no lease and nothing to ack. That is at-most-once delivery: a
 crash after the pop loses the messages. `ephemeral pop` takes the same flag.
 
+## Apply a manifest
+
 A `Queue` manifest is the whole configuration of its queue: `apply` sends `mode: "replace"`, so an
 option the manifest leaves out goes back to its default, and applying the same file twice
 converges on the file. `queue configure --flag` merges and changes only the flags you pass. A
 manifest can also carry a `ConsumerGroup` document (`queue`, `seek-to: beginning|end|<time>`);
 it seeks an existing group's cursor and registers nothing, so on a queue nobody has pushed to yet
-the seek answers 404.
+the seek answers 404. It seeks at every run, so in a file that a job applies again and again
+`seek-to: beginning` delivers the whole queue each time, and `seek-to: end` skips what the group has
+not read yet. `start: all` on a reading queue delivers again too: every apply reads the history of the sources again, and delivers twice what is older than the
+dedup window (an hour by default). Apply it once, then take the line out. Both always count as a
+change.
+
+The broker reads that history for ten seconds and answers. If there is more, `apply` says so in a
+note, and the queue takes no new message until the rest is read. `queenctl queue configure <queue>
+-o json` goes on from there, for ten seconds each time: repeat it until it answers
+`"catchingUp": false`. Until then `apply` refuses the file, because a replacement loses the place
+the reading got to. A source that you add later is read from that moment on, unless the file says
+`start: all` once more.
+
+Before the first write `apply` reads every document and the broker's queues, and prints what
+changes. A line marked `not in the manifest` is an option that changes because the file is silent
+about it:
+
+```text
+$ queenctl apply -f queues.yaml --dry-run
+Queue "orders": changes
+  namespace: "billing" -> "" (not in the manifest: the default)
+  retryLimit: 3 -> 5
+Queue "emails": new
+  leaseTime: 30
+Queue "audit": no changes
+[dry-run] nothing was sent
+```
+
+`--dry-run` stops there, and its exit code tells a job what to do: 0 when applying the file would
+change something, 4 when it would not. A real apply prints the same diff and exits 0 either way.
+In a shell with `set -e` write `queenctl apply ... || code=$?`, or the job stops at a 4.
+
+With `-o json` both print one object: `dryRun`, `changed`, `refused` and `documents`. Each document
+has its `action` (`create`, `change`, `none`, `seek` or `skip`), its `changes` (`option`, `current`,
+`new`, `inManifest`), a `note` when there is one and, once the writes have started, its `status`
+(`applied`, `failed` or `not applied`). A file that does not parse, or has a wrong document, prints
+only its error.
+
+`apply` refuses a manifest, exits 1 and writes nothing when:
+
+- it turns off a protection only by leaving it out: `encryptionEnabled`, `retentionSinkHold`, or the
+  `from` of a reading queue, which cannot read its sources again once it holds messages. Write
+  `encryptionEnabled: false`, `retentionSinkHold: ""` or `from: null` to do it on purpose;
+- it keeps `retentionSinkHold` and leaves out a `retentionSinkHoldMaxSeconds` that is over the
+  default: retention would wait 7 days for the S3 sink and no longer;
+- it writes one of these options blank or as null, `from` excepted, and that turns the protection off
+  or shortens it: an empty variable in a template leaves exactly that;
+- it sets `retentionSeconds` or `completedRetentionSeconds` and does not say `retentionEnabled`:
+  the broker would store the value and delete nothing;
+- any document is wrong: a misspelled option, no `name`, an unknown `kind`, a queue described twice,
+  a number over 32 bits, an empty `from`, one that names a source twice or the queue itself, `where`,
+  `partitionBy` or `start` without `from`, or beside `from` an option that a reading queue takes from
+  its sources;
+- a `from` or a `seek-to` needs a queue that is neither on the broker nor earlier in the file;
+- a `from` is on an ordinary queue that holds messages, or on a reading queue that has not read all
+  the history of its sources yet.
+
+The rest is checked by the broker, one document at a time: it passes the dry run and stops the apply
+when its turn comes. Examples are a `retentionSinkHoldMaxSeconds: 5`, a `where` or a `partitionBy`
+it cannot read, queues that read each other, a `from` on a queue whose messages are all deleted, and
+a `seek-to` on a queue that never had a message. With more than 10,000 partitions on the broker
+(`QUEEN_DASH_EXACT_PARTITIONS`) the message counts that `apply` reads can be some seconds old, so a
+`from` on a queue that was just filled, or deleted and created again, can be judged wrongly: apply
+the file again a little later.
+
+The documents of a file are not one transaction. The broker commits one queue at a time, so when it
+refuses a document in the middle, or stops answering, the ones before it stay applied. `apply` stops
+there, exits 2 and lists the documents that are applied, the one that failed and the ones it did not
+send. Apply the same file again once the cause is fixed.
+
+A value the broker does not keep as you wrote it shows as a change at every run: a `where` in
+another spelling (`data.total>100` for `data.total > 100`), a `minPopWaitTime` over 60000, or a
+`dedupWindowSeconds` over `QUEEN_MAX_DEDUP_WINDOW_S`. Write the value the diff shows on the left; if
+that maximum is under an hour, the default is over it, and every manifest needs the option. A broker
+older than 2.0 does not list the options of its queues: there `apply` writes as before, says that it
+cannot compare, and cannot refuse an omission. An option of a newer broker that this queenctl does
+not know is named, and counts as a change.
+
+Nothing locks the queues between the read and the writes, and in a cluster a follower can answer
+with a listing that is a moment old. Run one apply at a time.
 
 ## Output and exit codes
 
 Output is a table on a terminal and JSON in a pipe; describe-shaped commands show YAML on a
 terminal. `-o table|wide|json|ndjson|yaml|jsonpath=<expr>` overrides it. `tail`, `pop` and
-`ephemeral pop` always write NDJSON.
+`ephemeral pop` always write NDJSON, and `apply` writes text unless `-o` says otherwise.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | A user error the command itself detected: bad input, a manifest that does not parse, a route the proxy does not serve to tenants. |
+| 1 | A user error the command itself detected: bad input, a manifest that does not parse or that `apply` refuses, a route the proxy does not serve to tenants. |
 | 2 | The server answered an error (a 401 or 403 included) or could not be reached; the broker refused some of the messages of a `push` or a `bench`; a move was called off. Flag and argument errors caught by the parser also exit 2. |
 | 3 | `login --method password` was refused, or `set-context` could not write the keychain. |
-| 4 | Success with nothing to do: a lock another holder has, an empty pop, nothing pushed, `dlq drain` with nothing matched, no documents applied, no current context. |
+| 4 | Success with nothing to do: a lock another holder has, an empty pop, nothing pushed, `dlq drain` with nothing matched, no documents applied, `apply --dry-run` with nothing to change, no current context. |
 
 ## Limits
 
