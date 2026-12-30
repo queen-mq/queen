@@ -64,7 +64,7 @@ export function refusalText(err, ctx = {}) {
       return parts.length ? `${capital(parts.join(', and '))}. Move ${owns.length ? 'them' : 'those'} out first.` : 'It still owns something. Move it out first.'
     }
     case 'holds_catalog': return 'One of its nodes holds the catalog. Make another node a catalog member first.'
-    case 'is_home': return 'A tenant’s home is there: its default namespace lives in it, and a home does not move.'
+    case 'is_home': return 'A tenant’s home is there. Move the home first. Sub-cluster 0 always stays.'
     case 'alias_elsewhere': return 'That KV namespace holds data in a sub-cluster that does not own this namespace.'
     case 'no_catalog': return 'This cluster has no catalog.'
     default: return describeApiError(err)

@@ -228,8 +228,16 @@ pub fn home_key(tenant: &str) -> String {
     format!("home/{tenant}")
 }
 
-/// Catalog key for the cluster's default home sub-cluster for tenants without
-/// an explicit `home/<tenant>` row (`default-home`, defaults to sub-cluster 0).
+/// The home of a tenant without a `home/<tenant>` row: sub-cluster 0, always.
+/// Every sub-cluster's own log judges so (`GroupPlace::default_group`, with one
+/// tenant group), and no log holds a row of the catalog: a router with another
+/// rule sends the tenant to a sub-cluster that refuses it.
+pub const HOME_WITHOUT_A_ROW: usize = 0;
+
+/// Catalog key of the row that named another home for tenants without a
+/// `home/<tenant>` row (`default-home`). No router goes by it since 2026-12-30
+/// ([`HOME_WITHOUT_A_ROW`]). An older release wrote it, and its nodes still
+/// follow it.
 pub const DEFAULT_HOME_KEY: &str = "default-home";
 
 /// Catalog key written on a standby cluster once `POST /api/v1/system/link/promote`
@@ -494,8 +502,8 @@ pub struct CatalogCopy {
     /// Per-tenant home sub-cluster overrides (`home/<tenant>`).
     #[serde(default)]
     pub homes: BTreeMap<String, HomeRow>,
-    /// Default home sub-cluster for tenants without an explicit `home/<tenant>`
-    /// row (`default-home`, defaults to `0`).
+    /// The sub-cluster that row `default-home` names, `0` without one. No router
+    /// goes by it ([`DEFAULT_HOME_KEY`]).
     #[serde(default)]
     pub default_home: usize,
     /// Whether `default-home` has been explicitly written to the catalog.
@@ -627,11 +635,11 @@ impl CatalogCopy {
     }
 
     /// The home sub-cluster of `tenant`: its explicit `home/<tenant>` row if
-    /// present, otherwise `default_home` (which defaults to `0`).
+    /// present, otherwise [`HOME_WITHOUT_A_ROW`].
     pub fn home_of(&self, tenant: &str) -> usize {
         self.homes
             .get(tenant)
-            .map_or(self.default_home, |h| h.sub_cluster)
+            .map_or(HOME_WITHOUT_A_ROW, |h| h.sub_cluster)
     }
 
     /// The base Raft addresses of the nodes of sub-cluster `n`, in node order.
@@ -1381,6 +1389,7 @@ mod tests {
         c.apply(&[default_home(2, 8)]);
         c.note(default_home(1, 7));
         assert_eq!((c.version, c.default_home), (8, 2));
+        assert_eq!(c.home_of("hooli"), 0, "no home is read off that row");
     }
 
     /// A call to every sub-cluster is for those that are listed and not retired.

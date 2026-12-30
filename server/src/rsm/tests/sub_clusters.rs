@@ -42,6 +42,7 @@ use super::retry::{api_until_answered, until_answered};
 #[cfg(feature = "server")]
 mod absent;
 mod acks;
+mod default_home;
 mod limits;
 mod placed;
 mod pushes;
@@ -2726,7 +2727,8 @@ async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
 /// (`ns/*`, `q/*`, `alias/*`) from sub-cluster 0 to sub-cluster 1 — WITHOUT
 /// clobbering a namespace (`analytics`) that already lives on sub-cluster 1
 /// and WITHOUT disturbing a namespace (`pinned`) pinned to sub-cluster 0;
-/// then verifies `PUT /api/v1/cluster/homes/default` and `undo` back to 0.
+/// then verifies that sub-cluster 0 stays the home of all other tenants, and
+/// `undo` back to 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
     let root = scratch("home-move");
@@ -2946,8 +2948,8 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
         "old home sub-cluster 0 must not own fresh implicit queue"
     );
 
-    // 6. PUT /api/v1/cluster/homes/default updates defaultHome to 1 while
-    //    preserving DEFAULT_TENANT pinned on 0 so sub-cluster 0 still refuses retire with is_home.
+    // 6. PUT /api/v1/cluster/homes/default takes no other sub-cluster than 0, and
+    //    0 refuses retire with is_home, though no row of the catalog names a home there.
     let (s, def_out) = api(
         &*sub0[0].router,
         "PUT",
@@ -2955,8 +2957,8 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
         json!({"subCluster": 1}),
     )
     .await;
-    assert_eq!(s, 200, "{def_out}");
-    assert_eq!(def_out["defaultHome"], 1);
+    assert_eq!(s, 409, "{def_out}");
+    assert_eq!(def_out["code"], "default_home_fixed", "{def_out}");
     let (s, ret0) = api(
         &*sub0[0].router,
         "POST",
@@ -2966,7 +2968,7 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
     .await;
     assert!(
         s == 409 && ret0["code"] == "is_home",
-        "DEFAULT_TENANT was pinned on 0, so retire 0 must still refuse is_home: {s} {ret0}"
+        "tenants without a home row live on 0, so retire 0 must refuse is_home: {s} {ret0}"
     );
 
     // 7. Undo the home move: `acme`'s home returns cleanly to sub-cluster 0

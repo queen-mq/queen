@@ -190,17 +190,22 @@ impl ClusterView {
         copy.moves.get(id).is_some_and(|m| m.step == "calledOff")
     }
 
-    /// `tenant`'s home as this node's catalog copy records it (its `homes`
-    /// row, else `default_home` at version 0). `None` while the node has no copy
-    /// of the catalog: on its first start, or when the copy on its disk is lost,
-    /// until the catalog has answered it; but its own sub-cluster while there is
-    /// no catalog ([`ClusterView::none_yet`]). The router asks it for nearly every
+    /// `tenant`'s home as this node's catalog copy records it: its `homes` row,
+    /// else sub-cluster 0 at version 0, as every sub-cluster's own log has it
+    /// ([`cat::HOME_WITHOUT_A_ROW`]). `None` while the node has no copy of the
+    /// catalog: on its first start, or when the copy on its disk is lost, until
+    /// the catalog has answered it; but its own sub-cluster while there is no
+    /// catalog ([`ClusterView::none_yet`]). The router asks it for nearly every
     /// request: it reads the copy's home index, a snapshot swapped whole by each
     /// write that changes it, with no lock and no clone.
+    ///
+    /// Until 2026-12-30 a tenant without a row went where the catalog's row
+    /// `default-home` said. No log knows that row: once it named another
+    /// sub-cluster, that one refused all these tenants.
     pub fn home_of(&self, tenant: &str) -> Option<(usize, u64)> {
         let ix = self.copy.homes.load();
         let home = ix.homes.get(tenant).copied();
-        home.or(ix.default_home.map(|n| (n, 0)))
+        home.or(ix.listed.then_some((cat::HOME_WITHOUT_A_ROW, 0)))
             .or_else(|| self.none_yet().then_some((self.me.sub_cluster, 0)))
     }
 
@@ -1677,7 +1682,8 @@ impl GroupRouter {
 
     /// What keeps sub-cluster `n` from being retired by the catalog's rows, as
     /// the answer that says so: it is a home, a move needs it, or a node of it
-    /// is a member of the catalog.
+    /// is a member of the catalog. Sub-cluster 0 always is a home: that of the
+    /// tenants without a row ([`cat::HOME_WITHOUT_A_ROW`]).
     fn needed_by_the_catalog(copy: &CatalogCopy, n: usize) -> Option<ApiOut> {
         let home_tenants: Vec<String> = copy
             .homes
@@ -1685,14 +1691,14 @@ impl GroupRouter {
             .filter(|h| h.sub_cluster == n)
             .map(|h| h.tenant.clone())
             .collect();
-        if copy.default_home == n || !home_tenants.is_empty() {
+        if n == cat::HOME_WITHOUT_A_ROW || !home_tenants.is_empty() {
             return Some(refusal(
                 409,
                 "is_home",
-                if copy.default_home == n {
+                if n == cat::HOME_WITHOUT_A_ROW {
                     format!(
-                        "sub-cluster {n} is the cluster's default home: move tenants' homes and \
-                         change defaultHome first"
+                        "sub-cluster {n} cannot be retired: it is the home of every tenant \
+                         without one of its own"
                     )
                 } else {
                     format!(
@@ -1700,7 +1706,7 @@ impl GroupRouter {
                         home_tenants.len()
                     )
                 },
-                json!({"defaultHome": copy.default_home, "tenants": home_tenants}),
+                json!({"defaultHome": cat::HOME_WITHOUT_A_ROW, "tenants": home_tenants}),
             ));
         }
         if let Some(m) = copy
@@ -1790,15 +1796,6 @@ async fn lives_there(
     why += ": move them away first, a namespace with POST /api/v1/cluster/moves (one whose \
             placement there was refused or not answered: send that PUT again instead), a home with \
             POST /api/v1/cluster/homes/move";
-    // Such a home has no row in the catalog: it is taken for one of the default
-    // home, and a move starts from there.
-    if first.iter().any(|(_, ns)| ns.is_empty()) {
-        why += &format!(
-            ". A home that GET /api/v1/cluster/homes does not list can only be moved while \
-             sub-cluster {n} is the default home: make it that with PUT \
-             /api/v1/cluster/homes/default, move the home, then change the default home again"
-        );
-    }
     let names: std::collections::BTreeSet<&str> = first.iter().map(|(_, ns)| ns.as_str()).collect();
     let holds: Vec<Value> = first
         .iter()
@@ -1855,7 +1852,8 @@ async fn mark_retired(
 /// (its node stopped), so this one looks as well. The sub-cluster is active
 /// again when something lives there, when it answers and cannot say what does,
 /// or when the catalog (`copy`) needs it. When none of its nodes answers, they
-/// are gone, as they may be.
+/// are gone, as they may be: but not those of sub-cluster 0, which always is
+/// needed.
 async fn stays_retired(
     view: Arc<ClusterView>,
     copy: CatalogCopy,
@@ -1863,8 +1861,10 @@ async fn stays_retired(
     sub: cat::SubClusterRow,
     at: u64,
 ) -> Result<ApiOut, RsmError> {
+    let needed = || GroupRouter::needed_by_the_catalog(&copy, sub.id);
     let kept = match lives_there(&copy, sub.id, &*group).await {
-        Ok(there) => there.or_else(|| GroupRouter::needed_by_the_catalog(&copy, sub.id)),
+        Ok(there) => there.or_else(needed),
+        Err(_) if sub.id == cat::HOME_WITHOUT_A_ROW => needed(),
         Err(_) => None,
     };
     let Some(out) = kept else {
@@ -2133,8 +2133,8 @@ async fn put_home(
 }
 
 impl GroupRouter {
-    /// `GET /api/v1/cluster/homes`: the cluster's default home and every
-    /// tenant home mapping.
+    /// `GET /api/v1/cluster/homes`: the home of tenants without a row (always
+    /// sub-cluster 0) and every tenant home mapping.
     async fn list_homes(&self) -> Result<ApiOut, RsmError> {
         let rows = match self.ask_catalog(ClusterReq::Rows { since: 0 }).await? {
             ClusterOut::Rows(out) => out.rows,
@@ -2167,7 +2167,7 @@ impl GroupRouter {
                 0,
                 json!({
                     "tenant": def_tenant,
-                    "subCluster": copy.default_home,
+                    "subCluster": cat::HOME_WITHOUT_A_ROW,
                     "version": 1,
                     "updatedAt": Value::Null,
                     "move": active_move(def_tenant),
@@ -2177,73 +2177,33 @@ impl GroupRouter {
         Ok(ApiOut::json(
             200,
             &json!({
-                "defaultHome": copy.default_home,
+                "defaultHome": cat::HOME_WITHOUT_A_ROW,
                 "homes": homes,
             })
             .to_string(),
         ))
     }
 
-    /// `PUT /api/v1/cluster/homes/default`: change the cluster's default home
-    /// for new tenants. If `DEFAULT_TENANT` has no explicit `home/<tenant>`
-    /// row yet, pins it to the previous default home so its existing data is
-    /// never stranded without an explicit move.
+    /// `PUT /api/v1/cluster/homes/default`: it takes sub-cluster 0 and no other
+    /// ([`cat::HOME_WITHOUT_A_ROW`]). Until 2026-12-30 it took any, and cut off
+    /// every tenant whose home had never moved ([`ClusterView::home_of`]).
     async fn set_default_home(&self, sc: usize) -> Result<ApiOut, RsmError> {
+        if sc != cat::HOME_WITHOUT_A_ROW {
+            return Ok(refusal(
+                409,
+                "default_home_fixed",
+                format!(
+                    "a tenant without a home of its own lives in sub-cluster 0, and that cannot \
+                     change. To have a tenant live in sub-cluster {sc}, move its home there with \
+                     POST /api/v1/cluster/homes/move and {{\"tenant\": \"<tenant>\", \"to\": \
+                     {sc}}}. It can be done before the tenant's first message"
+                ),
+                json!({"defaultHome": cat::HOME_WITHOUT_A_ROW}),
+            ));
+        }
+        // Nodes of an older release go by this row: one that names another
+        // sub-cluster is put right for them too.
         let view = self.cluster.as_ref().expect("checked");
-        let rows = match self.ask_catalog(ClusterReq::Rows { since: 0 }).await? {
-            ClusterOut::Rows(out) => out.rows,
-            other => return Err(RsmError::Internal(format!("rows: {other:?}"))),
-        };
-        let mut copy = cat::CatalogCopy::default();
-        copy.apply(&rows);
-        match copy.subs.get(&sc) {
-            None => {
-                return Ok(refusal(
-                    404,
-                    "unknown_sub_cluster",
-                    format!("no sub-cluster {sc}"),
-                    Value::Null,
-                ))
-            }
-            Some(s) if s.state != SubState::Active => {
-                return Ok(refusal(
-                    409,
-                    "sub_cluster_not_active",
-                    format!("sub-cluster {sc} is not active"),
-                    Value::Null,
-                ))
-            }
-            Some(_) => {}
-        }
-        let def_tenant = crate::config::DEFAULT_TENANT;
-        if copy.default_home != sc && !copy.homes.contains_key(def_tenant) {
-            let pin = cat::HomeRow {
-                tenant: def_tenant.to_string(),
-                sub_cluster: copy.default_home,
-                version: 1,
-                updated_us: wall_us(),
-            };
-            let key = cat::home_key(def_tenant);
-            let value =
-                serde_json::to_value(&pin).map_err(|e| RsmError::Internal(e.to_string()))?;
-            let w_pin = CatalogWrite {
-                key: key.clone(),
-                value: value.clone(),
-                if_version: Some(0),
-            };
-            let pinned = match self.write_catalog(w_pin).await? {
-                Some(version) => Some(cat::CatalogRow {
-                    key,
-                    value,
-                    version,
-                }),
-                // Another node gave the tenant its home first.
-                None => view.row(&key).await?,
-            };
-            if let Some(row) = pinned {
-                view.note(row);
-            }
-        }
         let key = cat::DEFAULT_HOME_KEY.to_string();
         let value = json!({"subCluster": sc});
         let w = CatalogWrite {
@@ -3318,9 +3278,9 @@ mod whole_cluster_tests {
     use super::*;
 
     /// The router reads a tenant's home off the copy's home index, with no
-    /// lock: each write of the copy that changes a home or the default home
-    /// must swap a new index in, or the router routes by a home the catalog
-    /// no longer gives (or misses a new one).
+    /// lock: each write of the copy that changes a home must swap a new index
+    /// in, or the router routes by a home the catalog no longer gives (or misses
+    /// a new one). The row `default-home` of an older release changes nothing.
     #[test]
     fn the_home_index_follows_every_write_of_the_copy() {
         let mut copy = two_sub_clusters();
@@ -3336,11 +3296,12 @@ mod whole_cluster_tests {
         let cell = CopyCell::new(copy);
         let ix = |c: &CopyCell| {
             let i = c.homes.load();
-            (i.default_home, i.homes.get("acme").copied())
+            (i.listed, i.homes.get("acme").copied())
         };
-        assert_eq!(ix(&cell), (Some(0), None));
+        assert_eq!(ix(&cell), (true, None));
+        let before = cell.homes.load_full();
         cell.write().unwrap_or_else(|e| e.into_inner()).default_home = 1;
-        assert_eq!(ix(&cell), (Some(1), None), "a new default home is seen");
+        assert_eq!(cell.homes.load_full(), before, "no home is read off it");
         cell.write()
             .unwrap_or_else(|e| e.into_inner())
             .homes
@@ -3353,15 +3314,40 @@ mod whole_cluster_tests {
                     updated_us: 0,
                 },
             );
-        let seen = (Some(1), Some((0, 3)));
+        let seen = (true, Some((0, 3)));
         assert_eq!(ix(&cell), seen, "a new home row is seen");
         cell.write()
             .unwrap_or_else(|e| e.into_inner())
             .homes
             .clear();
-        assert_eq!(ix(&cell), (Some(1), None), "a home row gone is gone");
+        assert_eq!(ix(&cell), (true, None), "a home row gone is gone");
         let nothing = CopyCell::new(CatalogCopy::default());
-        assert_eq!(ix(&nothing), (None, None), "no copy yet: no home is known");
+        assert_eq!(ix(&nothing), (false, None), "no copy yet: no home is known");
+    }
+
+    /// The router looks for a tenant without a home row where every
+    /// sub-cluster's own log has it, also when a row `default-home` of an older
+    /// release names another sub-cluster. Until 2026-12-30 it went by that row.
+    #[test]
+    fn a_tenant_without_a_home_row_lives_where_every_log_has_it() {
+        let me = two_sub_clusters().nodes[&cat::gid(1, 1)].clone();
+        let view = ClusterView::new(me, Vec::new(), None, std::env::temp_dir(), None);
+        assert_eq!(view.home_of("acme"), None, "no copy yet: no home is known");
+        let sub = json!({"id": 0, "state": "active", "createdUs": 1});
+        let old = json!({"subCluster": 1});
+        let rows = [(cat::sub_key(0), sub), (cat::DEFAULT_HOME_KEY.into(), old)];
+        let rows = rows.map(|(key, value)| cat::CatalogRow {
+            key,
+            value,
+            version: 1,
+        });
+        view.take_in(&rows, true);
+        assert_eq!(view.copy().default_home, 1);
+        for n in [0, 1] {
+            let log = super::super::group_place(n, 1, &Arc::default());
+            let home = (log.default_group("acme"), 0);
+            assert_eq!(view.home_of("acme"), Some(home), "sub-cluster {n}'s log");
+        }
     }
 
     fn two_sub_clusters() -> CatalogCopy {
@@ -3463,8 +3449,8 @@ mod whole_cluster_tests {
 
 /// The catalog copy behind its lock, with what the router reads on nearly
 /// every request kept beside it as a snapshot swapped whole: each tenant's
-/// home row and the default home ([`HomeIndex`]). Every write goes through
-/// [`CopyCell::write`], whose guard swaps a new index in when the write
+/// home row, and which sub-clusters there are ([`HomeIndex`]). Every write goes
+/// through [`CopyCell::write`], whose guard swaps a new index in when the write
 /// changed it, before it lets the lock go.
 struct CopyCell {
     lock: RwLock<CatalogCopy>,
@@ -3472,14 +3458,15 @@ struct CopyCell {
 }
 
 /// The homes of a catalog copy: `tenant -> (sub-cluster, version)` for each
-/// `homes` row, and the default home, or `None` of a copy that has nothing: one
-/// of the catalog lists a sub-cluster at least, that of the node that holds it.
-/// And its sub-clusters, each with whether it is retired: one that is not is
-/// there only when a call can be sent to it ([`CatalogCopy::subs_to_ask`]).
+/// `homes` row, and whether the copy lists a sub-cluster. One of the catalog
+/// does, that of the node that holds it: a copy that lists none has nothing yet,
+/// and says nothing of a tenant without a row either. And its sub-clusters, each
+/// with whether it is retired: one that is not is there only when a call can be
+/// sent to it ([`CatalogCopy::subs_to_ask`]).
 #[derive(Debug, Default, PartialEq)]
 struct HomeIndex {
     homes: std::collections::HashMap<String, (usize, u64)>,
-    default_home: Option<usize>,
+    listed: bool,
     retired: std::collections::BTreeMap<usize, bool>,
 }
 
@@ -3492,7 +3479,7 @@ impl HomeIndex {
                 .iter()
                 .map(|(t, h)| (t.clone(), (h.sub_cluster, h.version)))
                 .collect(),
-            default_home: (!copy.subs.is_empty()).then_some(copy.default_home),
+            listed: !copy.subs.is_empty(),
             retired: copy
                 .subs
                 .iter()

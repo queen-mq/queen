@@ -79,7 +79,7 @@ async fn move_home(nodes: &[Node], to: usize) -> String {
 }
 
 /// Message `txn` is pushed into `queue` through node `n`.
-async fn pushed(n: &Node, queue: &str, txn: &str) {
+pub(super) async fn pushed(n: &Node, queue: &str, txn: &str) {
     let items = json!([{"queue": queue, "partition": "p0", "payload": {"txn": txn},
                         "transactionId": txn}]);
     let out = push(&*n.router, items).await;
@@ -89,7 +89,7 @@ async fn pushed(n: &Node, queue: &str, txn: &str) {
 
 /// Node `n` gives a new consumer group of `queue` each message of `txns`. A
 /// new group for each try: a pop whose answer was lost holds what it took.
-async fn popped(n: &Node, queue: &str, txns: &[&str]) {
+pub(super) async fn popped(n: &Node, queue: &str, txns: &[&str]) {
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         let group = format!("g-{}", SEQ.fetch_add(1, Ordering::Relaxed));

@@ -381,7 +381,8 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             .unwrap_or_default();
         let explicit_homes = copy.homes.values().filter(|h| h.sub_cluster == *n).count();
         let implicit_default = usize::from(
-            copy.default_home == *n && !copy.homes.contains_key(crate::config::DEFAULT_TENANT),
+            super::HOME_WITHOUT_A_ROW == *n
+                && !copy.homes.contains_key(crate::config::DEFAULT_TENANT),
         );
         subs.push(json!({
             "id": n,
@@ -419,7 +420,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
         .collect();
     json!({
         "catalogVersion": copy.version,
-        "defaultHome": copy.default_home,
+        "defaultHome": super::HOME_WITHOUT_A_ROW,
         "at": iso(i.now_us),
         "catalog": {"members": members,
                     "leader": i.catalog_leader.and_then(|l| copy.nodes.values().find(|n| n.catalog_member && n.id == l)).map(|n| n.name.clone()),

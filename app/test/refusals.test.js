@@ -38,7 +38,7 @@ test('a sub-cluster that cannot be retired says what keeps it', () => {
     'It still owns billing and the default namespace, and it still holds old messages of ledger. Move them out first.')
   assert.equal(refusalText(refused(409, { code: 'not_empty', namespaces: [], holdsHistoryFor: [{ namespace: 'ledger' }] }), { sc: 1 }), 'It still holds old messages of ledger. Move those out first.')
   assert.equal(refusalText(refused(409, { code: 'holds_catalog' })), 'One of its nodes holds the catalog. Make another node a catalog member first.')
-  assert.equal(refusalText(refused(409, { code: 'is_home' })), 'A tenant’s home is there: its default namespace lives in it, and a home does not move.')
+  assert.equal(refusalText(refused(409, { code: 'is_home' })), 'A tenant’s home is there. Move the home first. Sub-cluster 0 always stays.')
 })
 
 test('the broker\'s own envelope (the code in `error`) is read too, and an unknown code says what the broker said', () => {

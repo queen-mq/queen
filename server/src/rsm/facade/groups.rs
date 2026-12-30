@@ -443,8 +443,8 @@ impl GroupRouter {
 
     /// The group number of `tenant`'s default namespace (its home sub-cluster):
     /// honours the highest-versioned home known from either a `WrongGroup`
-    /// redirect (`Catalogs`) or the cluster catalog (`CatalogCopy.homes` /
-    /// `default_home`), falling back to static tenant hashing / pins without a
+    /// redirect (`Catalogs`) or the cluster catalog (`CatalogCopy.homes`, else
+    /// sub-cluster 0), falling back to static tenant hashing / pins without a
     /// catalog. [`UNKNOWN`] on a node of sub-clusters that has no copy of the
     /// catalog yet, or no way to the home that the copy names.
     ///

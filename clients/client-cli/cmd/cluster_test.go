@@ -494,7 +494,12 @@ func TestClusterHomesMoveHomeAndDefaultHome(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":"m-home-1","tenant":"acme","namespaces":[""],"from":0,"to":2,"step":"done","pausedMs":320}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/cluster/homes/default":
 			_ = json.NewDecoder(r.Body).Decode(&defaultHomeBody)
-			_, _ = w.Write([]byte(`{"defaultHome":2}`))
+			if defaultHomeBody["subCluster"] != float64(0) {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"code":"default_home_fixed","defaultHome":0,"error":"move its home there with POST /api/v1/cluster/homes/move"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"defaultHome":0}`))
 		}
 	}))
 	defer srv.Close()
@@ -537,16 +542,20 @@ func TestClusterHomesMoveHomeAndDefaultHome(t *testing.T) {
 		t.Errorf("unexpected move-home --wait output: %q", stdout)
 	}
 
-	// default-home
-	stdout, _, err = runClusterCLI(t, srv.URL, "default-home", "2", "-o", "table")
+	// default-home: the broker takes 0 alone, and says what to do instead
+	stdout, _, err = runClusterCLI(t, srv.URL, "default-home", "0", "-o", "table")
 	if err != nil {
 		t.Fatalf("default-home: %v", err)
 	}
+	if !strings.Contains(stdout, "default home set to sub-cluster 0") {
+		t.Errorf("unexpected default-home output: %q", stdout)
+	}
+	_, _, err = runClusterCLI(t, srv.URL, "default-home", "2", "-o", "table")
 	if defaultHomeBody["subCluster"] != float64(2) {
 		t.Errorf("default-home body = %v, want subCluster=2", defaultHomeBody)
 	}
-	if !strings.Contains(stdout, "default home set to sub-cluster 2") {
-		t.Errorf("unexpected default-home output: %q", stdout)
+	if err == nil || !strings.Contains(err.Error(), "409 default_home_fixed: move its home there with POST /api/v1/cluster/homes/move") {
+		t.Errorf("default-home 2: %v, want the broker's refusal", err)
 	}
 
 	// Also verify homes array shape ([{"tenant":..., "subCluster":...}])

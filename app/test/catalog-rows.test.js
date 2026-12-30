@@ -84,9 +84,15 @@ test('a sub-cluster in full: what it says, its nodes, what it owns, and whether 
   // a calm one says who leads and how far behind the furthest is
   const calm = subClusterDetail(readCluster(payload({ subClusters: [sub(0, { lagEntriesMax: 0 })] })), 0, { now: NOW })
   assert.deepEqual(calm.says, [{ text: 'queen-0-0 leads in term 12, and every follower keeps up.' }])
-  // one that owns nothing can be retired, unless a node holds the catalog or a tenant's home is there
+  // one that owns nothing can be retired, unless a node holds the catalog or a tenant's home is there; sub-cluster 0 never is
   assert.deepEqual(subClusterDetail(c, 2).retire, { can: true, note: '' })
-  assert.match(subClusterDetail(c, 0).retire.note, /holds the catalog/)
+  assert.equal(subClusterDetail(c, 0).retire.note, 'Sub-cluster 0 always stays: it is the home of every tenant without one of its own.')
+  const kept = readCluster(payload({
+    nodes: payload().nodes.map((n) => (n.name === 'queen-1-2' ? { ...n, holdsCatalog: true } : n)),
+    subClusters: [sub(0), sub(1, { namespaces: 0 }), sub(2, { namespaces: 0, tenantsAtHome: 1 })],
+  }))
+  assert.match(subClusterDetail(kept, 1).retire.note, /^One of its nodes holds the catalog/)
+  assert.match(subClusterDetail(kept, 2).retire.note, /^A tenant’s home is there/)
   // a sub-cluster of one node keeps one copy of its data
   const one = subClusterDetail(c, 6)
   assert.deepEqual(one.says.map((s) => s.text), ['queen-6-0 leads in term 12.', 'One node: it keeps one copy of its data. It takes no part in steps across namespaces.'])

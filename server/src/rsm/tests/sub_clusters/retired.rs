@@ -42,7 +42,13 @@ async fn is_retired(r: &GroupRouter, n: usize) {
 /// (`""`: the tenant's home). The answer names it, and nothing is written.
 async fn refuses(nodes: &[Node], r: &GroupRouter, n: usize, left: &[(&str, &str)]) {
     let before = row_of(nodes, n).await;
-    let (s, b) = asked(r, n).await;
+    names(asked(r, n).await, left);
+    assert_eq!(row_of(nodes, n).await, before, "nothing is written");
+}
+
+/// The answer to a retirement is that `left` still lives there, and nothing
+/// else.
+fn names((s, b): (u16, Value), left: &[(&str, &str)]) {
     assert_eq!((s, &b["code"]), (409, &json!("not_empty")), "{b}");
     let named = |(t, ns): &(&str, &str)| json!({"tenant": t, "namespace": ns});
     let holds: Vec<Value> = left.iter().map(named).collect();
@@ -50,7 +56,17 @@ async fn refuses(nodes: &[Node], r: &GroupRouter, n: usize, left: &[(&str, &str)
     assert_eq!(b["total"], json!(left.len()), "{b}");
     let names: std::collections::BTreeSet<&str> = left.iter().map(|(_, ns)| *ns).collect();
     assert_eq!(b["namespaces"], json!(names), "{b}");
-    assert_eq!(row_of(nodes, n).await, before, "nothing is written");
+}
+
+/// Sub-cluster 0 is not retired, whatever lives there: it is the home of every
+/// tenant without a row. The catalog says after the call that it is active.
+async fn stays(nodes: &[Node], r: &GroupRouter) {
+    let (s, b) = asked(r, 0).await;
+    assert_eq!((s, &b["code"]), (409, &json!("is_home")), "{b}");
+    let says = b["error"].as_str().unwrap_or_default();
+    assert!(says.contains("cannot be retired"), "{b}");
+    assert_eq!(b["defaultHome"], 0, "{b}");
+    assert_eq!(row_of(nodes, 0).await.0.state, SubState::Active, "{b}");
 }
 
 /// The catalog's row of sub-cluster `n`, and its version.
@@ -60,7 +76,7 @@ async fn row_of(nodes: &[Node], n: usize) -> (cat::SubClusterRow, u64) {
 }
 
 /// Row `key` of the catalog says `value`, whatever it said before.
-async fn written(nodes: &[Node], key: String, value: Value) {
+pub(super) async fn written(nodes: &[Node], key: String, value: Value) {
     let c = catalog_leader(nodes).await.catalog.as_ref().expect("led");
     let w = CatalogWrite {
         key,
@@ -70,14 +86,14 @@ async fn written(nodes: &[Node], key: String, value: Value) {
     assert!(write_row(&**c, w).await, "the catalog takes the row");
 }
 
-/// The catalog says that sub-cluster 1 is in `state`, whatever lives there.
-async fn marked(nodes: &[Node], state: SubState) {
+/// The catalog says that sub-cluster `n` is in `state`, whatever lives there.
+async fn marked(nodes: &[Node], n: usize, state: SubState) {
     let row = cat::SubClusterRow {
         state,
         retired_us: (state == SubState::Retired).then_some(1),
-        ..row_of(nodes, 1).await.0
+        ..row_of(nodes, n).await.0
     };
-    written(nodes, cat::sub_key(1), json!(row)).await;
+    written(nodes, cat::sub_key(n), json!(row)).await;
 }
 
 /// Move `id` ends, and its keep time is over. The copy that it left is still
@@ -101,15 +117,8 @@ async fn home_leaves(nodes: &[Node], r: &GroupRouter, tenant: &str) {
     over(nodes, b["id"].as_str().expect("an id")).await;
 }
 
-/// Sub-cluster `n` is the default home, through router `r`.
-async fn default_home(r: &GroupRouter, n: usize) {
-    let body = json!({"subCluster": n});
-    let (s, b) = api(r, "PUT", "/api/v1/cluster/homes/default", body).await;
-    assert_eq!(s, 200, "{b}");
-}
-
 /// The context of a call by `tenant`.
-fn of(tenant: &str) -> ReqCtx {
+pub(super) fn of(tenant: &str) -> ReqCtx {
     ReqCtx::new(tenant, Deadline::after(Duration::from_secs(15)))
 }
 
@@ -126,18 +135,18 @@ async fn by(r: &GroupRouter, tenant: &str, method: &str, path: &str, body: Vec<u
     assert!(out.status < 300, "{method} {path}: {}", out.body);
 }
 
-/// Timer op `op` of `tenant`, through router `r`.
-async fn timer(r: &GroupRouter, tenant: &str, op: Value) {
+/// Timer op `op` of `tenant`, through router `r`: what is said of it.
+pub(super) async fn timer(r: &GroupRouter, tenant: &str, op: Value) -> Value {
     let req = TimersReq {
         ops: vec![op],
         producer_sub: None,
     };
     let done = until_answered(of(tenant), |cx| r.timers_apply(cx, req.clone())).await;
-    done.expect("a timer");
+    done.expect("a timer").results.remove(0)
 }
 
 /// The op that sets a timer of queue `queue`, due in an hour.
-fn in_an_hour(queue: &str) -> Value {
+pub(super) fn in_an_hour(queue: &str) -> Value {
     json!({"op": "schedule", "queue": queue, "timerKey": "t", "txn": "t",
            "delayMs": 3_600_000, "payload": "e30="})
 }
@@ -210,13 +219,19 @@ async fn a_sub_cluster_is_retired_once_nothing_lives_there() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Once sub-cluster 1 is the default home, no row of the catalog says that a
-/// tenant still lives in sub-cluster 0, where it was before. Three do: one with
-/// a KV row, one with an ephemeral queue it declared, one with a timer for a
-/// queue that does not exist yet. Until 2026-12-23 sub-cluster 0 was retired all
-/// the same, with a 200, and all that the three had went with its disks. It is
-/// refused now and names them. What a home leaves there when it moves is a copy
-/// and does not count, nor does the row of the operator's probe.
+/// No row of the catalog names the home of a tenant that never moved: it lives
+/// in sub-cluster 0. Three do: one with a KV row, one with an ephemeral queue it
+/// declared, one with a timer for a queue that does not exist yet. The next
+/// tenant will too: sub-cluster 0 is never retired, also when it is empty.
+///
+/// Until 2026-12-30 an empty one was, once the default home was another one and
+/// its nodes held no catalog; until 2026-12-23 even one with all that the three
+/// had. When an older release has retired it, the call makes it active again and
+/// names the three. What a home leaves there when it moves is a copy and does
+/// not count, nor does the row of the operator's probe.
+///
+/// Another sub-cluster has a home without a row when the catalog has lost that
+/// row. It says so, and is not retired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_home_that_no_row_names_keeps_its_sub_cluster() {
     let (root, nodes) = two_sub_clusters("retire-homes").await;
@@ -231,8 +246,11 @@ async fn a_home_that_no_row_names_keeps_its_sub_cluster() {
     let probe = until_answered(ctx(), |cx| nodes[0].router.raft_probe(cx, None)).await;
     assert_eq!(probe.expect("a probe").status, 200);
 
-    default_home(r, 1).await;
-    // Its row in the catalog was made with the new default home.
+    // What an older release asked for first: the default home is sub-cluster 1,
+    // and so is that of the default tenant, whose row was made with that change.
+    let changed = json!({"subCluster": 1});
+    written(&nodes, cat::DEFAULT_HOME_KEY.into(), changed).await;
+    report_all(&nodes.iter().collect::<Vec<_>>()).await;
     home_leaves(&nodes, r, DEFAULT_TENANT).await;
     // The catalog's members are other nodes by then. No node reports from here
     // on: a report would say again that these are.
@@ -243,21 +261,42 @@ async fn a_home_that_no_row_names_keeps_its_sub_cluster() {
         };
         written(&nodes, cat::node_key(0, n.id), json!(row)).await;
     }
+    let before = row_of(&nodes, 0).await;
+    stays(&nodes, r).await;
+    assert_eq!(row_of(&nodes, 0).await, before, "nothing is written");
     let homes = [(TENANT, ""), ("globex", ""), ("initech", "")];
-    refuses(&nodes, r, 0, &homes).await;
+    marked(&nodes, 0, SubState::Retired).await;
+    let (s, b) = asked(r, 0).await;
+    let says = b["error"].as_str().unwrap_or_default().to_string();
+    names((s, b), &homes);
+    let how = "a home with POST /api/v1/cluster/homes/move";
+    assert!(says.ends_with(how), "nothing else is needed: {says}");
+    assert_eq!(row_of(&nodes, 0).await.0, before.0, "it is active again");
 
-    // As the answer says: a home without a row moves while its sub-cluster is
-    // the default home. The two others remove what they have.
-    default_home(r, 0).await;
+    // As the answer says. The two others remove what they have.
     home_leaves(&nodes, r, TENANT).await;
     let inbox = "/api/v1/ephemeral/queue/inbox";
     by(r, "globex", "DELETE", inbox, Vec::new()).await;
     let cancel = json!({"op": "cancel", "queue": "later", "timerKey": "t"});
     timer(r, "initech", cancel).await;
-    default_home(r, 1).await;
     let source = leading(&nodes[..3]).await;
     assert!(holds(source, "settings", "k"), "the copy is still there");
-    is_retired(r, 0).await;
+    marked(&nodes, 0, SubState::Retired).await;
+    stays(&nodes, r).await;
+    // Nor is it when none of its nodes answers, as another one would be.
+    marked(&nodes, 0, SubState::Retired).await;
+    let silent = retires_over(&nodes[4], |g| saying(g, SILENT)).await;
+    stays(&nodes, &silent).await;
+    drop(silent);
+
+    // The catalog has lost the rows of the two homes that sub-cluster 1 has: one
+    // that says nothing is as none, for a node that has not read it before.
+    for tenant in [DEFAULT_TENANT, TENANT] {
+        written(&nodes, cat::home_key(tenant), json!({})).await;
+    }
+    let r = router_over(&nodes[4], &Way::new(|_| Fate::Lands)).await;
+    refuses(&nodes, &r, 1, &[(DEFAULT_TENANT, ""), (TENANT, "")]).await;
+    drop(r);
     close(nodes).await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -357,11 +396,11 @@ async fn a_sub_cluster_says_twice_that_it_is_empty() {
     drop(r);
 
     // Its state is written, and the call went no further.
-    marked(&nodes, SubState::Retired).await;
+    marked(&nodes, 1, SubState::Retired).await;
     let (s, b) = asked(&nodes[0].router, 1).await;
     assert_eq!((s, &b["holds"]), (409, &late), "{b}");
     assert_eq!(row_of(&nodes, 1).await.0, row, "it is active again");
-    marked(&nodes, SubState::Retired).await;
+    marked(&nodes, 1, SubState::Retired).await;
     let r = retires_over(&nodes[0], |g| saying(g, SILENT)).await;
     is_retired(&r, 1).await;
     assert_eq!(row_of(&nodes, 1).await.0.state, SubState::Retired);
@@ -418,7 +457,7 @@ async fn nothing_goes_to_a_sub_cluster_retired_meanwhile() {
 
     // A placement by number has read the same, and goes on to write its row in
     // the sub-cluster. The tenant's home never names that place.
-    marked(&nodes, SubState::Active).await;
+    marked(&nodes, 1, SubState::Active).await;
     let way = Way::new(|_| Fate::Lands);
     let placer = router_over(&nodes[4], &way).await;
     let (read, go) = way.stop_a_read();

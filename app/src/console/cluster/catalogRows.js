@@ -160,8 +160,9 @@ export function subClusterDetail(c, id, { now = Date.now() } = {}) {
     retire: {
       can: !row.retired && !owns,
       // what the broker would refuse, said before it is asked
-      note: catalog ? 'One of its nodes holds the catalog, so the broker will refuse it until another node holds it instead.'
-        : home ? 'A tenant’s home is there, so the broker will refuse it.' : '',
+      note: s.id === 0 ? 'Sub-cluster 0 always stays: it is the home of every tenant without one of its own.'
+        : catalog ? 'One of its nodes holds the catalog, so the broker will refuse it until another node holds it instead.'
+          : home ? 'A tenant’s home is there, so the broker will refuse it.' : '',
     },
   }
 }

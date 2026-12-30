@@ -431,7 +431,7 @@ var clusterMoveHomeCmd = &cobra.Command{
 
 var clusterDefaultHomeCmd = &cobra.Command{
 	Use:   "default-home <sub-cluster>",
-	Short: "Set the cluster's default home sub-cluster for new tenants",
+	Short: "Set the home of tenants without one of their own back to sub-cluster 0 (no other number is taken: use move-home)",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		sc, err := parseSubClusterArg(args[0])
