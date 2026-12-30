@@ -578,8 +578,10 @@ impl<'p, 'a, R: Reads + ?Sized> Router<'p, 'a, R> {
     /// A cursor or a dead letter reads only that its partition exists
     /// (`Planner::check_partition_rows`), from the committed row: no shard.
     /// Only a partition an entry in flight created is read from the overlay,
-    /// in its shard. A group registration writes its queue's groups, which
-    /// every thread reads: it waits.
+    /// in its shard. A dead letter also reads whether its queue encrypts
+    /// (`Planner::encrypts`): no thread writes a queue while others plan. A
+    /// group registration writes its queue's groups, which every thread reads:
+    /// it waits.
     fn rows(&mut self, pl: &mut Place, effects: &[Effect]) -> Result<bool, Refusal> {
         for e in effects {
             match e {

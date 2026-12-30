@@ -755,7 +755,9 @@ pub fn cursor_fresh(committed: i64, created_at_us: i64) -> CursorRow {
 /// A dead letter minus the key columns (tenant, queue, dlq_id).
 ///
 /// The payload is a SNAPSHOT, never a reference: a dead letter outlives the
-/// segment it came from, and retention may have unlinked those bytes.
+/// segment it came from, and retention may have unlinked those bytes. It is
+/// kept as the queue keeps its messages: an envelope when the queue encrypts
+/// (rows filed until 2026-12-30 hold the text in clear).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DlqRow {
     pub pid: Pid,

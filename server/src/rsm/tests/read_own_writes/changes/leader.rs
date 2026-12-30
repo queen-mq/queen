@@ -5,7 +5,7 @@
 //! comes in its log. It refuses a pop of a queue that the pop's group filters:
 //! the node catches up, and pops the queue that the group reads. It encrypts a
 //! payload that came in clear for a queue that encrypts. Until 2026-12-23 it
-//! did neither.
+//! did neither, and until 2026-12-30 it did not for a dead letter.
 //!
 //! As in the parent, a node applies nothing while a change is made through the
 //! leader, and the call is sent through that node. Each case says what came of
@@ -266,6 +266,29 @@ async fn a_streams_sink(c: &Cluster) -> Judged {
     encrypted(c, "sink", 1).await
 }
 
+/// A message stored before its queue encrypted, which a group gives up at the
+/// node: its dead letter was filed in clear.
+async fn a_dead_letter(c: &Cluster) -> Judged {
+    c.push("late", 0..1).await;
+    let message = c.next("late", "one", false).await;
+    let ack = json!({"consumerGroup": "one", "acknowledgments": [{
+        "transactionId": message["transactionId"], "partitionId": message["partitionId"],
+        "leaseId": message["leaseId"], "status": "dlq", "error": "poison",
+    }]});
+    let req = AckReq {
+        queue: None,
+        group: "one".into(),
+        raw: ack.to_string().into_bytes(),
+    };
+    let send = |cx: ReqCtx| c.node.ack(cx, req.clone());
+    let out = behind_the_key(c, "late", until_answered(ctx(), send)).await;
+    let out = parse(&out.expect("ack").body);
+    let rows = c.node.dlq_rows();
+    let filed: Vec<Value> = rows.iter().map(|row| opened(&row.payload)).collect();
+    let right = out[0]["dlq"] == true && filed == [json!({"kind": "a"})];
+    found(right, (out, filed))
+}
+
 /// The pops of a group that filters, then every way a payload comes in clear to
 /// a queue that encrypts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -280,6 +303,7 @@ async fn the_leader_sees_to_what_a_node_has_not_applied() {
         ("two timers", timers(&c).await),
         ("a timer from before", a_timer_from_before(&c).await),
         ("a stream's sink", a_streams_sink(&c).await),
+        ("a dead letter", a_dead_letter(&c).await),
     ];
     drop(c);
     close_all(nodes, dirs).await;

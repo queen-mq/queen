@@ -14,13 +14,14 @@
 //! on the RECEIVER: it pre-packs one frame per message, and the survivors'
 //! frames are CONCATENATED into the append blob, never repacked here. One
 //! exception: a frame in clear for a queue that encrypts
-//! ([`Planner::encrypted_frame`]).
+//! ([`Planner::encrypted_frame`]). A dead letter in clear likewise
+//! ([`Planner::encrypt_dead_letters`]).
 
 use crate::frames::{pack_frames, unpack_frames_ref, FrameIn, FLAG_ENCRYPTED, FLAG_LINK};
 use crate::rsm::effect::{cluster_allows, Effect, Pid, QueueConfig, VERSION_7};
 use crate::rsm::entry::{Outcome, PushOutcome, PushVerdict};
 
-use super::{Overlay, Plan, Planned, Planner, PushCommand, SEC_US};
+use super::{Overlay, Plan, Planned, Planner, PushCommand, Refusal, SEC_US};
 use crate::rsm::store::Reads;
 
 impl<'a, R: Reads + ?Sized> Planner<'a, R> {
@@ -396,5 +397,55 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             headers: f.headers,
             link: None,
         }]))
+    }
+
+    /// The dead letters among `effects`, each kept as its queue keeps its
+    /// messages: one that is in clear is encrypted when the queue encrypts now
+    /// ([`Planner::encrypts`]). It is a third longer then: the caller measures
+    /// what it logs after this.
+    ///
+    /// A receiver files a message as it is stored. One is in clear when it was
+    /// stored before its queue encrypted, or when a node of an older release
+    /// took the ack: until 2026-12-30 a node decrypted what it filed, and the
+    /// text went in clear into the raft log and the dead-letter table of every
+    /// node. An empty payload stays: the body was not kept.
+    pub(super) fn encrypt_dead_letters(
+        &self,
+        ov: &Overlay,
+        effects: &mut [Effect],
+    ) -> Result<(), Refusal> {
+        let key = &self.cfg.encryption;
+        if !key.is_enabled() {
+            return Ok(());
+        }
+        // The dead letters of one queue come together: one look for them all.
+        let mut last: Option<(String, String, bool)> = None;
+        for e in effects {
+            let Effect::DlqInsert {
+                tenant,
+                queue,
+                payload,
+                ..
+            } = e
+            else {
+                continue;
+            };
+            let known = last
+                .as_ref()
+                .filter(|(t, q, _)| t == tenant && q == queue)
+                .map(|(_, _, encrypts)| *encrypts);
+            let encrypts = match known {
+                Some(encrypts) => encrypts,
+                None => {
+                    let encrypts = self.encrypts(ov, tenant, queue)?;
+                    last = Some((tenant.clone(), queue.clone(), encrypts));
+                    encrypts
+                }
+            };
+            if encrypts {
+                *payload = key.encrypt_once(std::mem::take(payload));
+            }
+        }
+        Ok(())
     }
 }

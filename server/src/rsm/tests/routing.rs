@@ -57,9 +57,15 @@ fn parse(body: &str) -> Value {
 async fn open(tag: &str) -> (RaftFacade, PathBuf) {
     let dir = scratch(tag);
     let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    reads_version_8(&facade).await;
+    (facade, dir)
+}
+
+/// Waits until the cluster of `facade` reads catalogue version 8.
+async fn reads_version_8(facade: &RaftFacade) {
     for _ in 0..400 {
         if facade.cluster_allows(crate::rsm::effect::VERSION_8) {
-            return (facade, dir);
+            return;
         }
         // Any write runs a cycle, and the cycle raises the version.
         let _ = facade

@@ -975,8 +975,9 @@ pub enum Effect {
         offset: i64,
         message_id: Option<[u8; 16]>,
         txn: String,
-        /// The payload JSON, raw. Present because a dead letter outlives the
-        /// segment it came from.
+        /// The payload as the queue keeps its messages: the JSON, or its
+        /// envelope when the queue encrypts (`crate::encryption`). Present
+        /// because a dead letter outlives the segment it came from.
         payload: Vec<u8>,
         error: String,
         retry_count: u32,

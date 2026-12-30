@@ -521,11 +521,11 @@ impl RaftFacade {
         let encrypted_queues = self
             .encrypted_queues(&ctx.tenant, std::iter::once(queue.clone()).collect())
             .await?;
-        // A dead letter holds its message's bytes as the queue stored them.
-        // It is opened here, and encrypted again if the queue it goes to
-        // encrypts. One this node cannot open (it has no key, or another one)
-        // goes as it is, still marked encrypted: a node with the key opens it
-        // for its consumer. Rows filed until 2026-12-30 hold it in clear.
+        // A dead letter is kept as its queue keeps its messages. It is opened
+        // here, and encrypted again if the queue it goes to encrypts. One this
+        // node cannot open (it has no key, or another one) goes as it is,
+        // still marked encrypted: a node with the key opens it for its
+        // consumer. Rows filed until 2026-12-30 hold the text in clear.
         let encrypts = encrypted_queues.contains(&queue);
         let (payload, encrypted) = match self.encryption.decrypt_payload_bytes(&row.payload) {
             Some(plain) => self.encode_payload(encrypts, &plain, &queue),

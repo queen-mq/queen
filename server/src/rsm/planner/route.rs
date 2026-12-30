@@ -885,4 +885,35 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         }
         Ok(false)
     }
+
+    /// Whether a message of `queue` is kept encrypted: the queue encrypts, or a
+    /// queue it reads does, at any depth. A reading queue and a filtered
+    /// group's hidden queue never encrypt themselves (`route::keep_like`): they
+    /// hold links, and the messages are their sources'.
+    pub(super) fn encrypts(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+    ) -> Result<bool, Refusal> {
+        // Each queue once, also one that is read in two ways.
+        let mut names = vec![queue.to_string()];
+        let mut next = 0;
+        while let Some(name) = names.get(next) {
+            let cfg = self.queue_cfg(ov, tenant, name)?;
+            next += 1;
+            let Some(cfg) = cfg else {
+                continue;
+            };
+            if cfg.encryption_enabled {
+                return Ok(true);
+            }
+            for s in cfg.route().into_iter().flat_map(|r| &r.sources) {
+                if !names.contains(&s.queue) {
+                    names.push(s.queue.clone());
+                }
+            }
+        }
+        Ok(false)
+    }
 }

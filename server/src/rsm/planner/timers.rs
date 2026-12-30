@@ -1255,9 +1255,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 return;
             }
             // The dead letter itself could not be planned (a store read
-            // failed, or the timer's queue is gone and is not made here): fall
-            // through to a backoff, and the next attempt tries the archive
-            // again — nothing is lost.
+            // failed, the timer's queue is gone and is not made here, or it
+            // does not fit an entry): fall through to a backoff, and the next
+            // attempt tries the archive again — nothing is lost.
         }
         // `min(min_ms * 2^attempts, max_ms)` on the attempts BEFORE this
         // failure.
@@ -1334,15 +1334,6 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 pid
             }
         };
-        // Encrypted as its message would be: a frame scheduled before the
-        // queue encrypted holds its payload in clear.
-        let encrypts = self
-            .queue_cfg(ov, tenant, queue)?
-            .is_some_and(|c| c.encryption_enabled);
-        let mut payload = dlq_snapshot(&row.frame);
-        if encrypts && !crate::frames::any_flag(&row.frame, crate::frames::FLAG_ENCRYPTED) {
-            payload = self.cfg.encryption.encrypt(&payload).unwrap_or(payload);
-        }
         effs.push(Effect::DlqInsert {
             dlq_id: crate::util::uuidv7_bytes(),
             tenant: tenant.to_string(),
@@ -1352,7 +1343,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             offset: -1,
             message_id: Some(row.message_id),
             txn: row.txn.clone(),
-            payload,
+            payload: dlq_snapshot(&row.frame),
             error: error.to_string(),
             retry_count: attempts.max(0) as u32,
             failed_at_us: now,
@@ -1363,6 +1354,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             queue: queue.to_string(),
             key: key.to_string(),
         });
+        self.encrypt_dead_letters(ov, &mut effs)?;
+        self.check_planned_size(&effs)?;
         ov.apply_effects(&effs);
         Ok(effs)
     }

@@ -58,7 +58,7 @@ use crate::rsm::effect::{CursorRow, Effect, GarbageScope, GroupMeta, Pid, QueueC
 use crate::rsm::entry::{encode_entry, AckOutcome, AckResult, Entry, Outcome, RequestId};
 use crate::rsm::planner::kv::parse_ops;
 use crate::rsm::planner::timers::{parse_timer_ops, TimerFireConfig, TimersCommand};
-use crate::rsm::planner::txn::TxnCommand;
+use crate::rsm::planner::txn::{TxnCommand, TxnPartPlan};
 use crate::rsm::planner::{EffectsCommand, KvCommand, PlanConfig, PushCommand, PushItem};
 use crate::rsm::store::{keys, rows, Keyspace, Reads, Store, TypedReads};
 
@@ -2664,6 +2664,150 @@ fn a_rolled_back_replay_that_would_create_a_partition_does_not_send_its_run_back
         "and created nothing"
     );
     assert_eq!(rig.state.stats.poisoned, 0);
+}
+
+/// The planning threads encrypt the dead letters that come in clear for a queue
+/// that encrypts, each those of its own commands: a checkpoint's, and those of a
+/// transaction that several threads plan together. So does the one thread of a
+/// small batch.
+#[test]
+fn dead_letters_are_encrypted_on_every_planning_thread() {
+    let key = crate::encryption::Encryption::for_test([7; 32]);
+    let text = br#"{"card":"4111"}"#;
+    let push_of = |id: u64, partition: &str, txn: &str| {
+        let Command::Push(mut p) = push_cmd(id, "qd", partition, &[txn]) else {
+            unreachable!()
+        };
+        p.create_cfg.encryption_enabled = true;
+        p
+    };
+    // Partitions of three homes.
+    let home = |name: &str| {
+        crate::rsm::planner::homes::home_of_shard(
+            crate::rsm::planner::homes::Homes::shard_of_name(TENANT, name),
+            4,
+        )
+    };
+    let named = |h: usize| {
+        let mut names = (0..).map(|i| format!("p{i}"));
+        names.find(|n| home(n) == h).expect("a name of that home")
+    };
+    let [a, b, c] = [named(0), named(1), named(2)];
+    for threads in [1, 4] {
+        let mut rig = Rig::new(
+            "homes-dead-letters",
+            keep_verified(),
+            DedupFront::disabled(),
+            5,
+            threads,
+        );
+        rig.cycle(vec![Command::Push(push_of(1, &a, "m"))], &no_steps());
+        rig.apply(1);
+        let pid = rig.node.store().read(|r| r.pid_of(TENANT, "qd", &a));
+        let pid = pid.expect("a read").expect("the partition");
+        let dead = |n: u8| Effect::DlqInsert {
+            dlq_id: [n; 16],
+            tenant: TENANT.to_string(),
+            queue: "qd".to_string(),
+            pid,
+            group: "g1".to_string(),
+            offset: 0,
+            message_id: None,
+            txn: "m".to_string(),
+            payload: text.to_vec(),
+            error: "poison".to_string(),
+            retry_count: 0,
+            failed_at_us: BASE_US,
+            headers: Vec::new(),
+        };
+        let step = Command::Transaction(TxnCommand {
+            request_id: rid_of(2),
+            tenant: TENANT.to_string(),
+            pushes: vec![push_of(20, &a, "s1"), push_of(21, &b, "s2")],
+            acks: Vec::new(),
+            positional_acks: Vec::new(),
+            kv: Vec::new(),
+            timers: Vec::new(),
+            extra_effects: vec![dead(1), dead(2)],
+            allow_duplicate: false,
+            positions: Vec::new(),
+            engine_acks: AckOutcome::default(),
+        });
+        let checkpoint = |id: u64, n: u8| {
+            Command::Effects(EffectsCommand {
+                request_id: rid_of(id),
+                tenant: TENANT.to_string(),
+                effects: vec![dead(n)],
+            })
+        };
+        let batch = vec![
+            step,
+            checkpoint(3, 3),
+            Command::Push(push_of(4, &a, "x")),
+            Command::Push(push_of(5, &b, "y")),
+            Command::Push(push_of(6, &c, "z")),
+            checkpoint(7, 4),
+        ];
+        // Planned with the key, which the rig has not: its check compares what
+        // two planners make, and no two encrypt a payload alike.
+        let cfg = PlanConfig {
+            encryption: key.clone(),
+            ..Rig::plan_cfg()
+        };
+        let (parallel, spread) = (
+            rig.state.planned.parallel,
+            crate::rsm::batcher::spread_planned().0,
+        );
+        let out = plan_cycle_blocking(
+            rig.node.store_arc(),
+            &rig.front,
+            &mut rig.state,
+            rig.keep,
+            rig.threads,
+            None,
+            rig.inflight.iter().cloned().collect(),
+            batch,
+            cfg,
+            rig.wall,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let entry = out.expect("a cycle").entry.expect("an entry");
+        let mut filed = Vec::new();
+        for e in &entry.effects {
+            if let Effect::DlqInsert {
+                dlq_id, payload, ..
+            } = e
+            {
+                let open = key.decrypt_payload_bytes(payload);
+                let shown = String::from_utf8_lossy(payload);
+                assert_eq!(open.as_deref(), Some(&text[..]), "{dlq_id:?}: {shown}");
+                filed.push(dlq_id[0]);
+            }
+        }
+        filed.sort_unstable();
+        assert_eq!(filed, [1, 2, 3, 4], "{threads} threads");
+        if threads > 1 {
+            let planned = &rig.state.planned;
+            assert!(planned.parallel > parallel, "on one thread: {planned:?}");
+            let now = crate::rsm::batcher::spread_planned().0;
+            assert!(now > spread, "the transaction was planned by one thread");
+            assert_eq!(rig.state.stats.poisoned, 0);
+        }
+    }
+}
+
+/// A transaction that several threads planned is put together with its dead
+/// letters, or not at all: it would be logged without them.
+#[test]
+fn a_transaction_is_not_put_together_without_its_dead_letters() {
+    let mut step = super::planner_harness::txn(1);
+    step.extra_effects = vec![Effect::Noop];
+    let refused = step.assemble_parts(vec![TxnPartPlan::default()]);
+    assert_eq!(refused.expect_err("no part has them").code, "internal");
 }
 
 #[test]

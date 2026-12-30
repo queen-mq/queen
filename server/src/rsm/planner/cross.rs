@@ -594,7 +594,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         groups: &[u32],
         decider: Option<u32>,
     ) -> Planned {
-        let cmd: TxnCommand = postcard::from_bytes(cmd)
+        let mut cmd: TxnCommand = postcard::from_bytes(cmd)
             .map_err(|e| Refusal::client("bad_request", format!("a step's part: {e}")))?;
         if cmd.tenant != tenant {
             return Err(Refusal::client(
@@ -660,6 +660,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 ));
             }
         }
+        // Its dead letters as its finish files them: until then the part lies
+        // in the KV state of every node.
+        self.encrypt_dead_letters(ov, &mut cmd.extra_effects)?;
         let consumption = Consumption::of(&cmd);
         let rows = if consumption.is_empty() {
             None

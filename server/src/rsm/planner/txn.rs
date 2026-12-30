@@ -183,7 +183,7 @@ pub(crate) struct TxnPart {
     pub(crate) kv: Vec<usize>,
     /// The timers rider, whole: its keys share this one home.
     pub(crate) timers: bool,
-    /// The share that also checks the command and folds its riders
+    /// The share that also checks the command and plans its riders
     /// ([`TxnCommand::extra_effects`]): one of a transaction's shares.
     pub(crate) lead: bool,
 }
@@ -199,10 +199,13 @@ pub(crate) struct TxnPartPlan {
     kv: Vec<(usize, Option<Effect>, KvOpOutcome)>,
     /// The timers rider's effects and results.
     timers: Option<(Vec<Effect>, Vec<serde_json::Value>)>,
+    /// The lead's: the command's riders, as they are logged
+    /// ([`Planner::riders`]).
+    riders: Vec<Effect>,
 }
 
 impl TxnPartPlan {
-    /// The effects this share logs (the lead's riders are the command's own).
+    /// The effects this share logs, without the lead's riders.
     pub(crate) fn effects(&self) -> impl Iterator<Item = &Effect> {
         self.pushes
             .iter()
@@ -250,6 +253,7 @@ impl TxnCommand {
             (0..self.pushes.len()).map(|_| None).collect();
         let mut kv: Vec<(usize, Option<Effect>, KvOpOutcome)> = Vec::new();
         let mut timers = None;
+        let mut riders = Vec::new();
         for part in parts {
             for (k, effects, outcome) in part.pushes {
                 *pushes.get_mut(k).ok_or_else(missing)? = Some((effects, outcome));
@@ -258,6 +262,7 @@ impl TxnCommand {
             if part.timers.is_some() {
                 timers = part.timers;
             }
+            riders.extend(part.riders);
         }
         let mut effects = Vec::new();
         let mut out = TxnOutcome::default();
@@ -291,7 +296,10 @@ impl TxnCommand {
             effects.extend(e);
             out.timers = results;
         }
-        effects.extend(self.extra_effects.iter().cloned());
+        if riders.len() != self.extra_effects.len() {
+            return Err(missing());
+        }
+        effects.extend(riders);
         // The position of a transaction that reads, which the lead folded.
         if self.reads() {
             effects.push(Effect::Noop);
@@ -375,7 +383,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             plan.timers = Some((effects, results.iter().map(|r| r.to_json()).collect()));
         }
         if part.lead && !cmd.extra_effects.is_empty() {
-            ov.apply_effects(&cmd.extra_effects);
+            plan.riders = self.riders(ov, cmd).ok()?;
+            ov.apply_effects(&plan.riders);
         }
         // The lead folds the position of a transaction that reads, as the
         // single planner does after the riders ([`TxnCommand::reads`]).
@@ -383,6 +392,23 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             ov.apply_effects(&[Effect::Noop]);
         }
         Some(plan)
+    }
+
+    /// The rows a transaction carries ready-made ([`TxnCommand::extra_effects`])
+    /// as they are logged: its dead letters as their queues keep their messages,
+    /// and all of them within an entry (an encrypted dead letter is a third
+    /// longer than its text, whichever node encrypted it).
+    ///
+    /// The finish of a step over two sub-clusters is not measured. Its prepare
+    /// was, in clear when that leader had no key; and a finish that is refused
+    /// leaves a step that the other sub-cluster committed prepared for good.
+    fn riders(&self, ov: &Overlay, cmd: &TxnCommand) -> Result<Vec<Effect>, Refusal> {
+        let mut riders = cmd.extra_effects.clone();
+        self.encrypt_dead_letters(ov, &mut riders)?;
+        if self.finishing.borrow().is_none() {
+            self.check_planned_size(&riders)?;
+        }
+        Ok(riders)
     }
 
     /// Plan a transaction all-or-nothing (see the module header).
@@ -515,8 +541,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         }
 
         if !cmd.extra_effects.is_empty() {
-            ov.apply_effects(&cmd.extra_effects);
-            effects.extend(cmd.extra_effects.clone());
+            let riders = self.riders(ov, cmd)?;
+            ov.apply_effects(&riders);
+            effects.extend(riders);
         }
         // A transaction that reads: its position, last ([`TxnCommand::reads`]).
         if cmd.reads() {
@@ -562,7 +589,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         if !cmd.positions.is_empty() {
             effects.extend(self.plan_positions(ov, &cmd.tenant, &cmd.positions)?);
         }
-        effects.extend(cmd.extra_effects.iter().cloned());
+        effects.extend(self.riders(ov, cmd)?);
         // A transaction that reads: its position, last ([`TxnCommand::reads`]).
         // Without it a transaction of reads alone would log nothing.
         if cmd.reads() {

@@ -267,6 +267,8 @@ pub struct Cell {
     index: u64,
     term: u64,
     wall: i64,
+    /// What the leader plans with: the defaults, until a test changes them.
+    pub plan_cfg: PlanConfig,
     /// Persistent across cycles, exactly like the batcher owns it. Disabled by
     /// default so existing tests plan precisely as the baseline; `enable_front`
     /// turns it on for the PERF-B tests.
@@ -303,6 +305,7 @@ impl Cell {
             index: 0,
             term: 1,
             wall: BASE_US,
+            plan_cfg: PlanConfig::default(),
             front: DedupFront::disabled(),
         }
     }
@@ -406,8 +409,8 @@ impl Cell {
                 }
                 let now = ov.plan_now(&committed, wall).expect("plan now");
                 ov.mark_cycle_start();
-                let planner =
-                    Planner::new(committed, now, PlanConfig::default(), &self.front, None);
+                let cfg = self.plan_cfg.clone();
+                let planner = Planner::new(committed, now, cfg, &self.front, None);
                 let (effects, report) = planner.plan_timer_fire(&mut ov, fire).expect("fire");
                 Ok((report, effects))
             })
@@ -453,8 +456,8 @@ impl Cell {
                 let now = committed.plan_now(wall)?;
                 let mut ov = Overlay::new(r.next_pid()?, r.kv_version_next()?);
                 ov.mark_cycle_start();
-                let planner =
-                    Planner::new(committed, now, PlanConfig::default(), &self.front, None);
+                let cfg = self.plan_cfg.clone();
+                let planner = Planner::new(committed, now, cfg, &self.front, None);
 
                 // §7.1 step 3: the request-id lookup FIRST (D6, I6). A committed
                 // or in-flight hit is answered from the recorded outcome and

@@ -196,9 +196,9 @@ pub struct PlanConfig {
     /// consumption engine and apply.
     pub owners: std::sync::Arc<crate::rsm::moving::OwnerStates>,
     /// This node's key for payloads at rest, the facade's own
-    /// (`QUEEN_ENCRYPTION_KEY`): for a frame that came in clear
-    /// ([`Planner::encrypted_frame`]), and for a route's condition on an
-    /// encrypted payload. No key by default.
+    /// (`QUEEN_ENCRYPTION_KEY`): for a frame or a dead letter that came in
+    /// clear ([`Planner::encrypted_frame`], [`Planner::encrypt_dead_letters`]),
+    /// and for a route's condition on an encrypted payload. No key by default.
     pub encryption: std::sync::Arc<crate::encryption::Encryption>,
 }
 
@@ -582,6 +582,8 @@ pub enum AckStatus {
 pub struct DlqSnapshot {
     pub message_id: Option<[u8; 16]>,
     pub txn: String,
+    /// As the message is stored: its envelope when it is encrypted. A node of
+    /// an older release sends the text it opened.
     #[serde(with = "serde_bytes")]
     pub payload: Vec<u8>,
     /// The message's headers block (`crate::frames`), empty for none. Not in
@@ -3241,6 +3243,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // Before anything folds: a store error here refuses the command whole.
         self.note_delete_steps(ov, &c.effects)?;
         let mut effects = c.effects.clone();
+        self.encrypt_dead_letters(ov, &mut effects)?;
         // The namespace fence of a configure (`catalog.rs`): the queue lives
         // where the namespace its configure names lives; in a namespace group
         // a configure that names none keeps the queue's namespace. On the
@@ -3427,7 +3430,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         }
         // Routing's other side of a catalog change (route.rs), and what it
         // adds counts for the entry too: the marks of a reading are 16 bytes a
-        // source partition. Before anything folds.
+        // source partition. So does what a dead letter grew by when it was
+        // encrypted. Before anything folds.
         self.complete_routes(ov, &mut effects)?;
         self.check_planned_size(&effects)?;
         if catalog_sync.is_empty() {
@@ -3532,7 +3536,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
 
     /// A command must fit one entry. The push, KV, positions and timers
     /// planners measure theirs; an Effects command (an admin delete, a seek, a
-    /// streams reset) carries one effect per row and is measured here: an
+    /// streams reset) carries one effect per row and is measured here, as are
+    /// a transaction's ready-made rows and the dead letter of a timer: an
     /// entry over a follower's frame limit never replicates, and one over the
     /// codec limit stops the leader's log writer. The routes that make many
     /// effects send them in chunks well under this.

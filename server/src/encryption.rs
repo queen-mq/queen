@@ -12,8 +12,10 @@
 //! messages encrypted by v0.16.0 decrypt here, and vice-versa.
 //!
 //! Failure mode matches C++: a missing/invalid key disables encryption (a
-//! flagged queue then stores plaintext with a warning — it NEVER fails the push).
+//! flagged queue then stores plaintext — it NEVER fails the push). Only an
+//! invalid key is warned about, at boot.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use aes_gcm::aead::generic_array::GenericArray;
@@ -127,22 +129,35 @@ impl Encryption {
         cipher.decrypt(nonce, combined.as_slice()).ok()
     }
 
-    /// Whether `raw` has the shape of an envelope: the three fields, base64,
-    /// with a 16-byte IV and a 16-byte tag. It says nothing of the key.
+    /// `payload` as a queue that encrypts keeps it: one that is encrypted
+    /// already stays as it is, one in clear is encrypted when this node has the
+    /// key. An empty one stays empty: a dead letter filed without its body says
+    /// so by that.
+    pub fn encrypt_once(&self, payload: Vec<u8>) -> Vec<u8> {
+        if payload.is_empty() || Encryption::is_envelope(&payload) {
+            return payload;
+        }
+        self.encrypt(&payload).unwrap_or(payload)
+    }
+
+    /// Whether `raw` is what [`Encryption::encrypt`] writes, told by its shape
+    /// and without the key: this node may have none, or another one.
     pub fn is_envelope(raw: &[u8]) -> bool {
         #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Envelope<'a> {
             #[serde(borrow)]
-            encrypted: std::borrow::Cow<'a, str>,
+            encrypted: Cow<'a, str>,
             #[serde(borrow)]
-            iv: std::borrow::Cow<'a, str>,
+            iv: Cow<'a, str>,
             #[serde(borrow, rename = "authTag")]
-            tag: std::borrow::Cow<'a, str>,
+            tag: Cow<'a, str>,
         }
         let of_16 = |b64: &str| B64.decode(b64).is_ok_and(|b| b.len() == 16);
-        serde_json::from_slice::<Envelope>(raw).is_ok_and(|e| {
-            of_16(&e.iv) && of_16(&e.tag) && B64.decode(e.encrypted.as_bytes()).is_ok()
-        })
+        // The brace: a struct is read from an array too, by position.
+        raw.first() == Some(&b'{')
+            && serde_json::from_slice::<Envelope<'_>>(raw)
+                .is_ok_and(|e| e.encrypted.len().is_multiple_of(4) && of_16(&e.iv) && of_16(&e.tag))
     }
 
     /// Envelope-sniff a stored payload: if `raw` is a JSON object carrying
@@ -192,8 +207,10 @@ mod tests {
     /// What a node without the key can still tell of a payload.
     #[test]
     fn an_envelope_is_told_from_any_other_payload_without_its_key() {
-        let env = test_enc().encrypt(br#"{"card":"4111"}"#).unwrap();
-        assert!(Encryption::is_envelope(&env));
+        for text in [&b"{}"[..], b"4111", br#"{"card":"4111"}"#] {
+            let env = test_enc().encrypt(text).unwrap();
+            assert!(Encryption::is_envelope(&env));
+        }
         for other in [
             &br#"{"card":"4111"}"#[..],
             br#"{"encrypted":"yes","iv":"no","authTag":"no"}"#,
@@ -204,6 +221,47 @@ mod tests {
         ] {
             assert!(!Encryption::is_envelope(other), "{other:?}");
         }
+    }
+
+    /// An application's own JSON that holds the three texts is a message as any
+    /// other: one with a field more, a list of them, one whose IV or tag has
+    /// not 16 bytes, and one whose first text is no base64 by its length.
+    #[test]
+    fn what_only_resembles_an_envelope_is_a_message() {
+        let env = test_enc().encrypt(br#"{"card":"4111"}"#).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&env).unwrap();
+        let (text, iv, tag) = (&v["encrypted"], &v["iv"], &v["authTag"]);
+        let iv_12 = serde_json::json!(B64.encode([1u8; 12]));
+        for other in [
+            serde_json::json!({"encrypted": text, "iv": iv, "authTag": tag, "keyId": "k1"}),
+            serde_json::json!([text, iv, tag]),
+            serde_json::json!({"encrypted": text, "iv": iv_12, "authTag": tag}),
+            serde_json::json!({"encrypted": text, "iv": iv, "authTag": ""}),
+            serde_json::json!({"encrypted": "yes", "iv": iv, "authTag": tag}),
+        ] {
+            assert!(
+                !Encryption::is_envelope(other.to_string().as_bytes()),
+                "{other}"
+            );
+        }
+    }
+
+    /// A payload that is encrypted already, with this key or another, stays
+    /// byte for byte: encrypted again, it would open to an envelope.
+    #[test]
+    fn a_payload_is_encrypted_once() {
+        let e = test_enc();
+        let text = br#"{"card":"4111"}"#;
+        let once = e.encrypt_once(text.to_vec());
+        assert_eq!(e.decrypt_payload_bytes(&once).as_deref(), Some(&text[..]));
+        assert_eq!(e.encrypt_once(once.clone()), once);
+        let other = Encryption {
+            key: Some([9u8; 32]),
+        };
+        assert_eq!(other.encrypt_once(once.clone()), once);
+        assert_eq!(e.encrypt_once(Vec::new()), b"", "no body stays no body");
+        let none = Encryption::disabled_for_test();
+        assert_eq!(none.encrypt_once(text.to_vec()), text, "no key");
     }
 
     #[test]
