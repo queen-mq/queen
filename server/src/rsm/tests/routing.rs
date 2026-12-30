@@ -17,6 +17,8 @@ use crate::rsm::facade::{
     TxnReq,
 };
 
+mod dlq_encrypted;
+
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn scratch(tag: &str) -> PathBuf {

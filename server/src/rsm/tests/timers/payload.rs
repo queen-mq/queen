@@ -214,3 +214,51 @@ async fn a_payload_that_an_older_release_took_is_delivered_as_a_string() {
     f.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A timer that could not fire is filed as its message would have been
+/// stored: encrypted when its queue encrypts, also one scheduled before it
+/// did. Until 2026-12-30 that one was filed in clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_dead_timer_of_an_encrypted_queue_is_filed_encrypted() {
+    let dir = scratch("payload-dead");
+    let key = Encryption::for_test([7; 32]);
+    let mut cfg = fast_cfg();
+    cfg.plan.encryption = key.clone();
+    cfg.timer_fire.fail_queue = Some(Q.into());
+    cfg.timer_fire.max_attempts = 1;
+    let mut f = RaftFacade::open_with(&build_ctx(&dir), cfg).expect("open");
+    f.set_encryption_for_test(key.clone());
+    const SOON: i64 = 1_500;
+    let early = sched_op(Q, "early", SOON, "tx-early", r#"{"card":1}"#);
+    let said = sends(&f, &[early]).await.expect("taken");
+    assert_eq!(said[0]["ok"], true, "{said:?}");
+    let req = crate::rsm::facade::ApiReq {
+        method: "POST".into(),
+        path: "/api/v1/configure".into(),
+        query: None,
+        body: json!({"queue":Q,"options":{"encryptionEnabled":true}})
+            .to_string()
+            .into_bytes(),
+    };
+    let out = f.api(ctx(), req).await.expect("configured");
+    assert!(out.status < 300, "{}", out.body);
+    let late = sched_op(Q, "late", 0, "tx-late", r#"{"card":2}"#);
+    let said = sends(&f, &[late]).await.expect("taken");
+    assert_eq!(said[0]["ok"], true, "{said:?}");
+
+    let end = Instant::now() + PATIENCE;
+    let mut dead = f.dlq_rows();
+    while dead.len() < 2 {
+        assert!(Instant::now() < end, "filed: {dead:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        dead = f.dlq_rows();
+    }
+    for (txn, clear) in [("tx-early", r#"{"card":1}"#), ("tx-late", r#"{"card":2}"#)] {
+        let row = dead.iter().find(|r| r.txn == txn).expect(txn);
+        let open = key.decrypt_payload_bytes(&row.payload);
+        assert_eq!(open.as_deref(), Some(clear.as_bytes()), "{row:?}");
+    }
+
+    f.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

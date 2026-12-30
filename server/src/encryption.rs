@@ -127,6 +127,24 @@ impl Encryption {
         cipher.decrypt(nonce, combined.as_slice()).ok()
     }
 
+    /// Whether `raw` has the shape of an envelope: the three fields, base64,
+    /// with a 16-byte IV and a 16-byte tag. It says nothing of the key.
+    pub fn is_envelope(raw: &[u8]) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Envelope<'a> {
+            #[serde(borrow)]
+            encrypted: std::borrow::Cow<'a, str>,
+            #[serde(borrow)]
+            iv: std::borrow::Cow<'a, str>,
+            #[serde(borrow, rename = "authTag")]
+            tag: std::borrow::Cow<'a, str>,
+        }
+        let of_16 = |b64: &str| B64.decode(b64).is_ok_and(|b| b.len() == 16);
+        serde_json::from_slice::<Envelope>(raw).is_ok_and(|e| {
+            of_16(&e.iv) && of_16(&e.tag) && B64.decode(e.encrypted.as_bytes()).is_ok()
+        })
+    }
+
     /// Envelope-sniff a stored payload: if `raw` is a JSON object carrying
     /// `encrypted`+`iv`+`authTag` string fields, decrypt it; else None (leave
     /// as-is). Matches the C++ pop/messages sniff (by key presence, not a flag),
@@ -169,6 +187,23 @@ mod tests {
         // Round-trips via both the field API and the envelope-sniff API.
         let dec = e.decrypt_payload_bytes(&env).expect("decrypt");
         assert_eq!(&dec, pt);
+    }
+
+    /// What a node without the key can still tell of a payload.
+    #[test]
+    fn an_envelope_is_told_from_any_other_payload_without_its_key() {
+        let env = test_enc().encrypt(br#"{"card":"4111"}"#).unwrap();
+        assert!(Encryption::is_envelope(&env));
+        for other in [
+            &br#"{"card":"4111"}"#[..],
+            br#"{"encrypted":"yes","iv":"no","authTag":"no"}"#,
+            br#"{"encrypted":true,"iv":"AAAA","authTag":"AAAA"}"#,
+            br#"["encrypted","iv","authTag"]"#,
+            b"",
+            b"not json",
+        ] {
+            assert!(!Encryption::is_envelope(other), "{other:?}");
+        }
     }
 
     #[test]

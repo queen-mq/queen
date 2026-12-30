@@ -5788,6 +5788,8 @@ struct AckSnapshotWork {
     to: u64,
     hash: [u8; 16],
     txn: String,
+    /// The queue encrypts now ([`keeps_encrypted`]).
+    encrypts: bool,
 }
 
 /// An ack item that reached no target.
@@ -5922,6 +5924,9 @@ fn resolve_ack_targets(
         std::collections::HashMap::new();
     let mut parts: std::collections::HashMap<Pid, Option<rows::PartitionRow>> =
         std::collections::HashMap::new();
+    // Whether a signal's queue encrypts, read once per queue: no ack without a
+    // signal reads it, nor does a node without a key.
+    let mut encrypting: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut denied: Option<BadAck> = None;
 
     store
@@ -6036,6 +6041,15 @@ fn resolve_ack_targets(
                     if let Some(cur) = r.cursor(f.pid, group)? {
                         if let Some(to) = cur.batch_end {
                             let from = (cur.committed + 1).max(part.log_start as i64).max(0) as u64;
+                            let encrypts = match encrypting.get(&part.queue) {
+                                Some(&known) => known,
+                                None => {
+                                    let known = encryption.is_enabled()
+                                        && keeps_encrypted(r, tenant, &part.queue)?;
+                                    encrypting.insert(part.queue.clone(), known);
+                                    known
+                                }
+                            };
                             snapshot_work.push(AckSnapshotWork {
                                 input: f.index,
                                 per_item: per_item.len(),
@@ -6047,6 +6061,7 @@ fn resolve_ack_targets(
                                 to,
                                 hash,
                                 txn: f.txn.clone(),
+                                encrypts,
                             });
                         }
                     }
@@ -6084,6 +6099,35 @@ fn resolve_ack_targets(
         }
     }
     Ok((targets, per_item, bad))
+}
+
+/// Whether the dead letters filed under `queue` are stored encrypted, also
+/// those of messages that are not: the queue encrypts now, or one it reads
+/// does (a filtered group's hidden queue and a reading queue hold links, and
+/// encrypt nothing themselves).
+fn keeps_encrypted<R: crate::rsm::store::TypedReads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    queue: &str,
+) -> crate::rsm::store::Result<bool> {
+    let Some(cfg) = r.queue(tenant, queue)? else {
+        return Ok(false);
+    };
+    if cfg.encryption_enabled {
+        return Ok(true);
+    }
+    for source in cfg
+        .route()
+        .map(|c| c.sources.as_slice())
+        .unwrap_or_default()
+    {
+        if r.queue(tenant, &source.queue)?
+            .is_some_and(|c| c.encryption_enabled)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_dlq_snapshot(
@@ -6125,13 +6169,14 @@ fn read_dlq_snapshot(
                         message_offset,
                     )));
                 }
-                let payload = if frame.encrypted {
-                    encryption
-                        .decrypt_payload_bytes(frame.payload)
-                        .unwrap_or_else(|| frame.payload.to_vec())
-                } else {
-                    frame.payload.to_vec()
-                };
+                // Filed as it is stored: an encrypted message stays encrypted,
+                // in the raft log and in the dead-letter table, and the list
+                // and the replay open it. Until 2026-12-30 it was decrypted
+                // here. One pushed before its queue encrypted is encrypted now.
+                let payload = (work.encrypts && !frame.encrypted)
+                    .then(|| encryption.encrypt(frame.payload))
+                    .flatten()
+                    .unwrap_or_else(|| frame.payload.to_vec());
                 return Ok(Some((
                     DlqSnapshot {
                         message_id: Some(frame.message_id),

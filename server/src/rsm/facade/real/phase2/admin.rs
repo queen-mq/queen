@@ -521,14 +521,17 @@ impl RaftFacade {
         let encrypted_queues = self
             .encrypted_queues(&ctx.tenant, std::iter::once(queue.clone()).collect())
             .await?;
-        // New rows already hold plaintext snapshots; sniffing also makes rows
-        // written by an older raft build replay safely after this upgrade.
-        let plain = self
-            .encryption
-            .decrypt_payload_bytes(&row.payload)
-            .unwrap_or(row.payload);
-        let (payload, encrypted) =
-            self.encode_payload(encrypted_queues.contains(&queue), &plain, &queue);
+        // A dead letter holds its message's bytes as the queue stored them.
+        // It is opened here, and encrypted again if the queue it goes to
+        // encrypts. One this node cannot open (it has no key, or another one)
+        // goes as it is, still marked encrypted: a node with the key opens it
+        // for its consumer. Rows filed until 2026-12-30 hold it in clear.
+        let encrypts = encrypted_queues.contains(&queue);
+        let (payload, encrypted) = match self.encryption.decrypt_payload_bytes(&row.payload) {
+            Some(plain) => self.encode_payload(encrypts, &plain, &queue),
+            None if crate::encryption::Encryption::is_envelope(&row.payload) => (row.payload, true),
+            None => self.encode_payload(encrypts, &row.payload, &queue),
+        };
         // The replayed message keeps the headers it was filed with.
         let frame = pack_frames(&[FrameIn {
             message_id,

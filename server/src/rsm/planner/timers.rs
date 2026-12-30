@@ -1334,6 +1334,15 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 pid
             }
         };
+        // Encrypted as its message would be: a frame scheduled before the
+        // queue encrypted holds its payload in clear.
+        let encrypts = self
+            .queue_cfg(ov, tenant, queue)?
+            .is_some_and(|c| c.encryption_enabled);
+        let mut payload = dlq_snapshot(&row.frame);
+        if encrypts && !crate::frames::any_flag(&row.frame, crate::frames::FLAG_ENCRYPTED) {
+            payload = self.cfg.encryption.encrypt(&payload).unwrap_or(payload);
+        }
         effs.push(Effect::DlqInsert {
             dlq_id: crate::util::uuidv7_bytes(),
             tenant: tenant.to_string(),
@@ -1343,7 +1352,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             offset: -1,
             message_id: Some(row.message_id),
             txn: row.txn.clone(),
-            payload: dlq_snapshot(&row.frame),
+            payload,
             error: error.to_string(),
             retry_count: attempts.max(0) as u32,
             failed_at_us: now,
