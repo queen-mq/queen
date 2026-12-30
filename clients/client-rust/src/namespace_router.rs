@@ -1577,6 +1577,7 @@ mod tests {
     use crate::Queen;
     use queen_protocol::{Expiry, KvOperation, Message};
     use serde_json::{json, Value};
+    use tokio::sync::watch;
 
     type NodeHandler = Arc<dyn Fn(&MockHit) -> MockAction + Send + Sync>;
 
@@ -1591,12 +1592,15 @@ mod tests {
         handlers: HashMap<u64, Arc<Mutex<Option<NodeHandler>>>>,
         routes_body: Arc<Mutex<Option<String>>>,
         map_reads: Arc<AtomicU64>,
+        /// Whether a read of the map gets its answer (`true`) or waits for it.
+        map_gate: watch::Sender<bool>,
     }
 
     impl FakeCluster {
         async fn start(ids: &[u64]) -> Self {
             let routes_body: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let map_reads = Arc::new(AtomicU64::new(0));
+            let (map_gate, gate) = watch::channel(true);
             let mut nodes = HashMap::new();
             let mut handlers = HashMap::new();
             for &id in ids {
@@ -1604,12 +1608,13 @@ mod tests {
                 let slot_c = Arc::clone(&handler_slot);
                 let routes_c = Arc::clone(&routes_body);
                 let reads_c = Arc::clone(&map_reads);
+                let gate_c = gate.clone();
                 let srv = MockServer::start(move |hit| {
                     if hit.method == "GET" && hit.route() == ROUTES_PATH {
                         reads_c.fetch_add(1, Ordering::SeqCst);
                         let body = routes_c.lock().unwrap().clone();
                         return match body {
-                            Some(b) => MockAction::ok(b),
+                            Some(b) => MockAction::ok(b).held(gate_c.clone()),
                             None => MockAction::json(404, r#"{"error":"not found"}"#),
                         };
                     }
@@ -1628,7 +1633,18 @@ mod tests {
                 handlers,
                 routes_body,
                 map_reads,
+                map_gate,
             }
+        }
+
+        /// From here on a read of the map is counted and gets no answer, until
+        /// [`Self::answer_map_reads`].
+        fn hold_map_reads(&self) {
+            self.map_gate.send_replace(false);
+        }
+
+        fn answer_map_reads(&self) {
+            self.map_gate.send_replace(true);
         }
 
         fn url(&self, id: u64) -> String {
@@ -2466,15 +2482,19 @@ mod tests {
         router.refresh().await.unwrap();
         reaches(&q, "invoices", &[c.url(4)]).await;
 
-        // 1. x-queen-group-leader names node 3 -> immediate follow + refresh
+        // 1. x-queen-group-leader names node 3 -> immediate follow + refresh.
+        // The map still names node 4, and the client believes a map it reads: the
+        // read is held until the second push is out, or it could end before it.
         let before = c.reads();
+        c.hold_map_reads();
         c.set_group_headers(4, 1, Some("3"));
         c.clear_hits();
         q.queue("invoices").push(json!({"n": 1})).await.unwrap();
         assert_eq!(c.who_took().0, 4);
+        wait_for("refresh after leader change", || c.reads() > before).await;
         q.queue("invoices").push(json!({"n": 2})).await.unwrap();
         assert_eq!(c.who_took().0, 3, "must immediately follow leader=3");
-        wait_for("refresh after leader change", || c.reads() > before).await;
+        c.answer_map_reads();
 
         // 2. Agreeing headers trigger ZERO extra refreshes
         c.set_group_headers(4, 1, Some("4"));
@@ -2494,17 +2514,19 @@ mod tests {
 
         // 3. x-queen-sub-cluster / x-queen-sub-cluster-leader also followed immediately
         let before = c.reads();
+        c.hold_map_reads();
         c.set_sub_cluster_headers(4, 1, Some("3"));
         c.clear_hits();
         q.queue("invoices").push(json!({"n": 1})).await.unwrap();
         assert_eq!(c.who_took().0, 4);
+        wait_for("refresh after sub-cluster header", || c.reads() > before).await;
         q.queue("invoices").push(json!({"n": 2})).await.unwrap();
         assert_eq!(
             c.who_took().0,
             3,
             "must immediately follow x-queen-sub-cluster-leader=3"
         );
-        wait_for("refresh after sub-cluster header", || c.reads() > before).await;
+        c.answer_map_reads();
 
         // 4. Missing leader header triggers refresh
         c.clear_handler(4);
@@ -3029,6 +3051,7 @@ pub(crate) mod mock_http {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
 
     #[derive(Debug, Clone)]
     pub(crate) struct MockHit {
@@ -3054,10 +3077,22 @@ pub(crate) mod mock_http {
             headers: Vec<(String, String)>,
             body: String,
         },
+        /// The answer goes out once the gate is open (`true`).
+        Held {
+            gate: watch::Receiver<bool>,
+            then: Box<MockAction>,
+        },
         Close,
     }
 
     impl MockAction {
+        pub fn held(self, gate: watch::Receiver<bool>) -> Self {
+            Self::Held {
+                gate,
+                then: Box::new(self),
+            }
+        }
+
         pub fn ok(body: impl Into<String>) -> Self {
             Self::json(200, body)
         }
@@ -3192,10 +3227,15 @@ pub(crate) mod mock_http {
             buf.drain(..want);
 
             let hit = MockHit { method, path, body };
-            let action = handler(&hit);
+            let mut action = handler(&hit);
             hits.lock().unwrap().push(hit);
+            while let MockAction::Held { mut gate, then } = action {
+                let _ = gate.wait_for(|open| *open).await;
+                action = *then;
+            }
 
             match action {
+                MockAction::Held { .. } => unreachable!("opened above"),
                 MockAction::Close => return,
                 MockAction::Respond {
                     status,
