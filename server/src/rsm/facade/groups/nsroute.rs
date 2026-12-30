@@ -4790,6 +4790,245 @@ mod tests {
         assert_eq!(cat.home("billing.invoices"), "");
         assert_eq!(cat.home("shop.x"), "");
     }
+
+    type Vote = Result<TxnOut, RsmError>;
+
+    fn answered(status: u16, body: Value) -> Vote {
+        Ok(TxnOut {
+            status,
+            committed: false,
+            body: body.to_string(),
+        })
+    }
+
+    /// A NO of this release: the leader's code and words, and `answer`.
+    fn voted(error: &str, answer: Value) -> Vote {
+        let vote = json!({"vote": "no", "reason": "cross_vote_no", "error": error,
+                          "answer": answer, "later": "a field of a later release"});
+        answered(200, vote)
+    }
+
+    /// The part's condition at `index` of its results does not hold.
+    fn lost(ns: &str, key: &str, index: u64) -> Vote {
+        let answer = json!({"transactionId": "the part's", "success": false,
+                            "reason": "kv_precondition", "error": "QKV", "results": [],
+                            "ok": false, "failedIndex": index, "kvReason": "exists",
+                            "version": 7, "value": {"by": "w1"}});
+        let mut vote = voted("kv_precondition: it does not hold", answer);
+        let out = vote.as_mut().expect("a vote");
+        let mut body: Value = serde_json::from_str(&out.body).expect("json");
+        body["kvKey"] = json!([ns, key]);
+        out.body = body.to_string();
+        vote
+    }
+
+    fn refused(reason: &str) -> Vote {
+        let answer = json!({"transactionId": "the part's", "success": false,
+                            "reason": reason, "error": "why", "results": []});
+        voted(&format!("{reason}: why"), answer)
+    }
+
+    fn busy() -> Vote {
+        let body = json!({"vote": "no", "reason": "cross_vote_busy",
+                          "error": "key a/b is held by step s across namespaces"});
+        answered(200, body)
+    }
+
+    /// The part's messages are the whole transaction's 1 and 3, its KV
+    /// operations the ones at 4 and 6.
+    fn a_part() -> Part {
+        Part {
+            places: vec![(1, None), (3, None), (4, Some(1)), (6, Some(0))],
+            ..Part::default()
+        }
+    }
+
+    /// What a client reads when the parts of a step voted `votes`.
+    fn told(votes: Vec<Vote>) -> Result<(u16, Value), RsmError> {
+        let nos = votes.into_iter().filter_map(|v| no_of("s-1", &a_part(), v));
+        let out = told_first(nos.collect()).expect("a NO").answer?;
+        assert!(!out.committed);
+        Ok((out.status, serde_json::from_str(&out.body).expect("json")))
+    }
+
+    /// A step that did not commit is answered as the whole transaction: its
+    /// id, and the index of the operation in the client's own transaction.
+    #[test]
+    fn a_parts_no_is_told_as_the_whole_transactions() {
+        let yes = answered(200, json!({"vote": "yes"}));
+        assert!(no_of("s-1", &a_part(), yes).is_none());
+
+        for (in_part, whole) in [(2, 4), (3, 6)] {
+            let (status, body) = told(vec![lost("n", "k", in_part)]).expect("told");
+            assert_eq!(status, 200);
+            assert_eq!(
+                body,
+                json!({"transactionId": "s-1", "success": false,
+                       "reason": "kv_precondition", "error": "QKV", "results": [],
+                       "ok": false, "failedIndex": whole, "kvReason": "exists",
+                       "version": 7, "value": {"by": "w1"}})
+            );
+        }
+        // Past the end, and the place of a message: no index is told, and
+        // nothing that goes with it.
+        for wrong in [4, 0] {
+            let (_, body) = told(vec![lost("n", "k", wrong)]).expect("told");
+            assert_eq!(
+                body,
+                json!({"transactionId": "s-1", "success": false,
+                       "reason": "kv_precondition", "error": "QKV", "results": [],
+                       "ok": false})
+            );
+        }
+        // The member, or its leader, is of an older release: the vote's own
+        // code and words, as that release's router answers.
+        let error = "duplicate: QDUP a pushed message is there";
+        let old = json!({"vote": "no", "reason": "cross_vote_no", "error": error});
+        // The same for an `answer` that is not one.
+        for vote in [answered(200, old), voted(error, json!("later"))] {
+            let (status, body) = told(vec![vote]).expect("told");
+            assert_eq!(status, 200);
+            assert_eq!(
+                body,
+                json!({"transactionId": "s-1", "success": false,
+                       "reason": "cross_vote_no", "error": error, "results": []})
+            );
+        }
+    }
+
+    /// What a part's member refuses by itself keeps its status, as in one
+    /// sub-cluster, and so does an error the caller has to change something
+    /// for. One that passes is a rollback that says so.
+    #[test]
+    fn a_part_its_member_refused_keeps_its_status() {
+        let bad = json!({"transactionId": "the part's", "success": false,
+                         "reason": "kv_expiry_not_specified", "error": "op at index 0",
+                         "results": []});
+        let (status, body) = told(vec![answered(400, bad)]).expect("told");
+        assert_eq!((status, &body["transactionId"]), (400, &json!("s-1")));
+        assert_eq!(body["reason"], "kv_expiry_not_specified");
+
+        let long = RsmError::NameTooLong {
+            field: "queue",
+            len: 600,
+            limit: 511,
+        };
+        let e = told(vec![Err(long)]).expect_err("the error itself");
+        assert!(matches!(e, RsmError::NameTooLong { len: 600, .. }), "{e:?}");
+
+        let (status, body) = told(vec![Err(RsmError::Timeout)]).expect("told");
+        assert_eq!((status, &body["reason"]), (200, &json!("timeout")));
+        assert_eq!(body["error"], json!(RsmError::Timeout.to_string()));
+
+        // The part's namespace moved: the router makes the step again where it
+        // went, and another part's reason is told before this one.
+        let w = WrongGroup {
+            group: 2,
+            namespace: None,
+            queue: None,
+            placed: true,
+            version: None,
+        };
+        let moved = RsmError::Rejected {
+            code: namespaces::WRONG_GROUP.into(),
+            message: w.message(),
+        };
+        let no = no_of("s-1", &a_part(), Err(moved)).expect("a NO");
+        assert!(matches!(no.stray, Some(Stray::Wrong(_))));
+        assert_eq!(no.order.0, NOT_NOW);
+
+        // An ack of a partition that is in another sub-cluster, as far as the
+        // member can tell: the router looks for it before it answers.
+        let unknown = json!({"transactionId": "the part's", "success": false,
+                             "reason": "rejected_ack", "error": "QTXN no partition",
+                             "code": namespaces::UNKNOWN_PARTITION, "results": []});
+        let no = no_of("s-1", &a_part(), answered(200, unknown.clone())).expect("a NO");
+        assert!(matches!(no.stray, Some(Stray::Unknown)));
+        let (_, body) = told(vec![answered(200, unknown)]).expect("told");
+        assert_eq!(body["code"], namespaces::UNKNOWN_PARTITION);
+    }
+
+    /// Of several NOs the one told is the one that one sub-cluster comes to
+    /// first, whichever part is the first of the step.
+    #[test]
+    fn of_several_nos_one_is_told_as_one_sub_cluster_would() {
+        let itself = |status: u16, reason: &str| {
+            let body = json!({"success": false, "reason": reason, "error": "", "results": []});
+            answered(status, body)
+        };
+        let late_ack = || {
+            let vote = json!({"vote": "no", "reason": "rejected_ack", "error": "QTXN"});
+            answered(200, vote)
+        };
+        // In the order one sub-cluster checks them.
+        type No<'a> = (&'a str, Box<dyn Fn() -> Vote + 'a>);
+        let mut nos: Vec<No<'_>> = vec![
+            ("bad_request", Box::new(|| itself(400, "bad_request"))),
+            ("rejected_ack", Box::new(late_ack)),
+        ];
+        for reason in [
+            "queue_not_found",
+            "kv_reserved_namespace",
+            "queue_not_configured",
+            "kv_precondition",
+            "timers_bad_request",
+            "cross_step_too_large",
+        ] {
+            nos.push((reason, Box::new(move || refused(reason))));
+        }
+        let old = json!({"vote": "no", "reason": "cross_vote_no", "error": "duplicate: QDUP"});
+        nos.push((
+            "cross_vote_no",
+            Box::new(move || answered(200, old.clone())),
+        ));
+        let stay = nos.len();
+        // These may pass, and say nothing of a step that cannot commit.
+        nos.push(("cross_vote_busy", Box::new(busy)));
+        nos.push(("timeout", Box::new(|| Err(RsmError::Timeout))));
+        nos.push(("kv_not_yet", Box::new(|| itself(503, "kv_not_yet"))));
+        for (i, (first, no)) in nos[..stay].iter().enumerate() {
+            for (_, later) in &nos[i + 1..] {
+                for votes in [vec![no(), later()], vec![later(), no()]] {
+                    let (_, body) = told(votes).expect("told");
+                    assert_eq!(body["reason"], *first);
+                }
+            }
+        }
+        // The reasons that share a place with one of those.
+        for (first, second) in [
+            ("queue_not_configured", "kv_key_too_large"),
+            ("kv_key_too_large", "timers_bad_request"),
+            ("timers_bad_request", "cross_step_unsupported"),
+            ("cross_step_unsupported", "cross_vote_no"),
+        ] {
+            let (a, b) = (|| refused(first), || refused(second));
+            for votes in [vec![a(), b()], vec![b(), a()]] {
+                assert_eq!(told(votes).expect("told").1["reason"], first);
+            }
+        }
+        let (_, body) = told(vec![busy(), busy()]).expect("told");
+        assert_eq!(body["reason"], "cross_vote_busy");
+        // An ack that reaches no lease can be the member's own finding: it
+        // comes after what is wrong with the form of any part.
+        let (form, ack) = (
+            || itself(400, "bad_request"),
+            || itself(200, "rejected_ack"),
+        );
+        for votes in [vec![form(), ack()], vec![ack(), form()]] {
+            assert_eq!(told(votes).expect("told").1["reason"], "bad_request");
+        }
+
+        // Two conditions: by their namespaces, then by their keys.
+        let index = |votes| told(votes).expect("told").1["failedIndex"].take();
+        for (a, b) in [(("m", "z"), ("n", "a")), (("n", "a"), ("n", "b"))] {
+            let (first, second) = (|| lost(a.0, a.1, 2), || lost(b.0, b.1, 3));
+            assert_eq!(index(vec![first(), second()]), 4);
+            assert_eq!(index(vec![second(), first()]), 4);
+        }
+        // Of two that say the same, the first part's.
+        assert_eq!(index(vec![lost("n", "k", 2), lost("n", "k", 3)]), 4);
+        assert_eq!(index(vec![lost("n", "k", 3), lost("n", "k", 2)]), 6);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5060,9 +5299,9 @@ fn unsupported_step(what: &str) -> RsmError {
     }
 }
 
-/// A transaction's answer when it rolled back. `unknown`: for an ack whose
-/// partition no group has.
-fn rolled_back(step: &str, reason: &str, error: &str, unknown: bool) -> TxnOut {
+/// The body of a transaction's answer when it rolled back. `unknown`: for an
+/// ack whose partition no sub-cluster has.
+fn rollback_body(step: &str, reason: &str, error: &str, unknown: bool) -> Value {
     let mut body = json!({
         "transactionId": step,
         "success": false,
@@ -5073,11 +5312,140 @@ fn rolled_back(step: &str, reason: &str, error: &str, unknown: bool) -> TxnOut {
     if unknown {
         body["code"] = json!(namespaces::UNKNOWN_PARTITION);
     }
+    body
+}
+
+/// A transaction's answer when it rolled back.
+fn rolled_back(step: &str, reason: &str, error: &str) -> TxnOut {
     TxnOut {
         status: 200,
         committed: false,
-        body: body.to_string(),
+        body: rollback_body(step, reason, error, false).to_string(),
     }
+}
+
+/// Why a part of a step did not prepare, as the whole transaction is answered
+/// for it.
+struct PartNo {
+    /// Which of several NOs one sub-cluster comes to first: where it checks
+    /// what this one says ([`checked_at`]), then a KV condition's namespace
+    /// and key (`planner/kv.rs`, `apply_order`). Of equals, the first part's.
+    order: (u8, String, String),
+    /// The part reached a sub-cluster that does not have what it names.
+    stray: Option<Stray>,
+    answer: Result<TxnOut, RsmError>,
+}
+
+/// Refused for its form, before its leader was asked.
+const BY_ITS_FORM: u8 = 0;
+
+/// May pass when it is sent again: told only when no part gives a reason that
+/// stays.
+const NOT_NOW: u8 = 9;
+
+/// Where one sub-cluster checks what `reason` says, in its order: the acks,
+/// what the rest names, the pushes, the KV conditions, the timers. Then what
+/// only a step is refused for, and last the vote of an older member or leader,
+/// which has no reason a client can use.
+fn checked_at(reason: &str) -> u8 {
+    use crate::rsm::planner::catalog::RESERVED_NAMESPACE;
+    use crate::rsm::planner::cross::{TOO_LARGE, UNSUPPORTED, VOTE_BUSY, VOTE_NO};
+    match reason {
+        "rejected_ack" => 1,
+        "queue_not_found" => 2,
+        RESERVED_NAMESPACE => 3,
+        "kv_precondition" | "kv_key_too_large" => 5,
+        "timers_bad_request" => 6,
+        UNSUPPORTED | TOO_LARGE => 7,
+        VOTE_NO => 8,
+        VOTE_BUSY => NOT_NOW,
+        // A push's.
+        _ => 4,
+    }
+}
+
+/// Why `part` of step `step` did not prepare, by its `vote`. `None`: it did.
+/// A member of an older release, or one whose leader is, sends no `answer`:
+/// the step is answered with the vote's own code and words, and no index.
+fn no_of(step: &str, part: &Part, vote: Result<TxnOut, RsmError>) -> Option<PartNo> {
+    use crate::rsm::planner::cross::VOTE_NO;
+    let at = |n: u8| (n, String::new(), String::new());
+    let out = match vote {
+        Ok(out) => out,
+        Err(e) => {
+            let stray = wrong_of_rsm(&e).map(Stray::Wrong);
+            return Some(if stray.is_some() || e.retried_by_clients() {
+                PartNo {
+                    order: at(NOT_NOW),
+                    stray,
+                    answer: Ok(rolled_back(step, e.code(), &e.to_string())),
+                }
+            } else {
+                PartNo {
+                    order: at(BY_ITS_FORM),
+                    stray,
+                    answer: Err(e),
+                }
+            });
+        }
+    };
+    let mut said: Value = serde_json::from_str(&out.body).unwrap_or(Value::Null);
+    let text = |k: &str| said.get(k).and_then(Value::as_str).map(str::to_string);
+    let vote = text("vote");
+    if vote.as_deref() == Some("yes") {
+        return None;
+    }
+    let reason = text("reason");
+    // Refused by the member itself, before it asked its leader: the whole
+    // answer, as one sub-cluster gives it.
+    let unasked = vote.is_none() && reason.is_some();
+    let reason = reason.unwrap_or_else(|| VOTE_NO.to_string());
+    let error = text("error").unwrap_or_default();
+    // Read off the vote's own words, never the answer's.
+    let stray = Stray::of(text("code").as_deref(), &error);
+    let named = |i: usize| said["kvKey"][i].as_str().unwrap_or("").to_string();
+    let (kv_ns, kv_key) = (named(0), named(1));
+    let answer = said.get_mut("answer").map(Value::take);
+    let (status, mut body) = match answer.filter(Value::is_object) {
+        Some(answer) => (200, answer),
+        None if unasked => (out.status, said),
+        None => {
+            let unknown = matches!(stray, Some(Stray::Unknown));
+            (200, rollback_body(step, &reason, &error, unknown))
+        }
+    };
+    body["transactionId"] = json!(step);
+    if let Some(k) = body.get("failedIndex").and_then(Value::as_u64) {
+        if let Some((flat, Some(_))) = part.places.get(k as usize) {
+            body["failedIndex"] = json!(flat);
+        } else if let Some(body) = body.as_object_mut() {
+            // Not the place of a rider: no index, rather than a wrong one.
+            for k in ["failedIndex", "kvReason", "version", "value"] {
+                body.remove(k);
+            }
+        }
+    }
+    let told = body.get("reason").and_then(Value::as_str);
+    let n = match told.unwrap_or(VOTE_NO) {
+        _ if unasked && status == 503 => NOT_NOW,
+        told if !unasked || told == "rejected_ack" => checked_at(told),
+        _ => BY_ITS_FORM,
+    };
+    Some(PartNo {
+        order: (n, kv_ns, kv_key),
+        stray,
+        answer: Ok(TxnOut {
+            status,
+            committed: false,
+            body: body.to_string(),
+        }),
+    })
+}
+
+/// Of the NOs of a step's parts, the one its caller is told.
+fn told_first(nos: Vec<PartNo>) -> Option<PartNo> {
+    // Of equals, `min_by` gives the first.
+    nos.into_iter().min_by(|a, b| a.order.cmp(&b.order))
 }
 
 /// What came of a transaction that names objects of several groups.
@@ -5345,40 +5713,18 @@ impl GroupRouter {
                 async move { group.transaction(sub, TxnReq { raw }).await }
             });
             let votes = futures_util::future::join_all(prepares).await;
-            let mut no: Option<(String, String, bool)> = None;
+            let mut nos: Vec<PartNo> = Vec::new();
             // The parts that reached a group which does not have what they name.
             let mut strays: Vec<(usize, Stray)> = Vec::new();
-            for ((g, _), v) in parts.iter().zip(&votes) {
-                match v {
-                    Ok(out) => {
-                        let v: Value = serde_json::from_str(&out.body).unwrap_or(Value::Null);
-                        if v.get("vote").and_then(Value::as_str) != Some("yes") {
-                            let error = v
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let stray = Stray::of(v.get("code").and_then(Value::as_str), &error);
-                            let unknown = matches!(stray, Some(Stray::Unknown));
-                            strays.extend(stray.map(|s| (*g, s)));
-                            no.get_or_insert((
-                                v.get("reason")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("cross_vote_no")
-                                    .to_string(),
-                                error,
-                                unknown,
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        strays.extend(wrong_of_rsm(e).map(|w| (*g, Stray::Wrong(w))));
-                        no.get_or_insert((e.code().to_string(), e.to_string(), false));
-                    }
-                }
+            for ((g, p), vote) in parts.iter().zip(votes) {
+                let Some(mut no) = no_of(&step, p, vote) else {
+                    continue;
+                };
+                strays.extend(no.stray.take().map(|s| (*g, s)));
+                nos.push(no);
             }
             // 2. Decide, once.
-            let commit = self.decide(&ctx, decider, &step, no.is_none()).await?;
+            let commit = self.decide(&ctx, decider, &step, nos.is_empty()).await?;
             // 3. Finish everywhere it may have prepared: a NO prepared
             //    nothing, and a finish of nothing is answered at once.
             let finishes = parts.iter().map(|(g, p)| {
@@ -5416,13 +5762,17 @@ impl GroupRouter {
                         continue;
                     }
                 }
-                let (reason, error, unknown) = no.unwrap_or_else(|| {
-                    ("cross_aborted".into(), "the step was aborted".into(), false)
-                });
                 self.steps.add(&self.steps.aborted, 1);
                 self.steps.add_pairs(&step_namespaces(&cat, txn));
-                let out = rolled_back(&step, &reason, &error, unknown);
-                return Ok(StepEnd::Answer(out));
+                return match told_first(nos) {
+                    Some(no) => no.answer.map(StepEnd::Answer),
+                    // Every part prepared, and a resolver had aborted the step.
+                    None => Ok(StepEnd::Answer(rolled_back(
+                        &step,
+                        "cross_aborted",
+                        "the step was aborted",
+                    ))),
+                };
             }
             // A part that says it was let go (`plan_cross_finish`): no
             // decision allows it, and it is no success if it happens.
@@ -5606,10 +5956,16 @@ impl GroupRouter {
             commit,
         };
         self.group(d).catalog_change(next_ctx(ctx), op).await?;
+        // The router's own read: a caller's grants are for what the caller
+        // names, and each part's member checks those.
+        let own = ReqCtx {
+            scope: None,
+            ..next_ctx(ctx)
+        };
         let read = self
             .group(d)
             .kv(
-                next_ctx(ctx),
+                own,
                 KvReq {
                     ops: vec![json!({
                         "op": "get",

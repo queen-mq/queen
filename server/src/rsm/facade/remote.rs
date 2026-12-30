@@ -108,6 +108,13 @@ const POP_WAIT_MAGIC: &[u8; 4] = b"QPW1";
 /// its own state, as before.
 const POP_CONFLATION_MAGIC: &[u8; 4] = b"QPC1";
 
+/// First bytes of what may follow the encoded refusal of a step's prepare: its
+/// cause ([`crate::rsm::planner::NoCause`], kept out of the refusal's serde
+/// shape). A follower that predates it never looks past the reply. A leader
+/// that predates it does not send it, and the step is answered with the
+/// vote's own code and words, as before.
+const STEP_NO_MAGIC: &[u8; 4] = b"QNO1";
+
 fn pop_of(command: &mut Command) -> Option<&mut crate::rsm::planner::PopCommand> {
     match command {
         Command::PopPinned(c) | Command::PopWildcard(c) | Command::PopDiscover(c) => Some(c),
@@ -260,6 +267,10 @@ fn encode_reply(r: Result<Reply, RsmError>, seen: u64) -> Vec<u8> {
         }) => p.conflation,
         _ => None,
     };
+    let cause = match &r {
+        Ok(Reply::Refused(r)) => r.cause.as_deref().and_then(|c| postcard::to_stdvec(c).ok()),
+        _ => None,
+    };
     let w = match r {
         Ok(Reply::Done { outcome, at }) => WireReply::Done {
             outcome: outcome.encode(),
@@ -290,6 +301,10 @@ fn encode_reply(r: Result<Reply, RsmError>, seen: u64) -> Vec<u8> {
         out.extend_from_slice(POP_CONFLATION_MAGIC);
         out.push(u8::from(on));
     }
+    if let Some(cause) = cause {
+        out.extend_from_slice(STEP_NO_MAGIC);
+        out.extend_from_slice(&cause);
+    }
     out
 }
 
@@ -316,7 +331,13 @@ pub(super) fn decode_reply(b: &[u8]) -> Result<(Reply, u64), RsmError> {
                 at.map_or(seen, |(index, _)| index),
             ))
         }
-        WireReply::Refused(r) => Ok((Reply::Refused(r), 0)),
+        WireReply::Refused(mut r) => {
+            r.cause = rest
+                .strip_prefix(STEP_NO_MAGIC.as_slice())
+                .and_then(|b| postcard::from_bytes(b).ok())
+                .map(Box::new);
+            Ok((Reply::Refused(r), 0))
+        }
         WireReply::Retry { hint } => Ok((Reply::Retry { hint }, 0)),
         WireReply::Error {
             code,
@@ -1081,6 +1102,67 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    /// The cause of a step's NO travels behind the refusal, whose own bytes
+    /// stay what an older follower reads. An older leader's refusal has none,
+    /// and neither has one whose cause this node cannot read.
+    #[test]
+    fn a_steps_no_carries_its_cause_behind_the_reply() {
+        use crate::rsm::entry::{KvPrecondition, KvReason};
+        use crate::rsm::planner::{cross::VOTE_NO, NoCause, Refusal};
+        let no = |cause: Option<NoCause>| {
+            let mut r = Refusal::client(VOTE_NO, "duplicate: `m1` is there already");
+            r.cause = cause.map(Box::new);
+            r
+        };
+        let refused = |b: &[u8]| match decode_reply(b).expect("decodes") {
+            (Reply::Refused(r), 0) => r,
+            other => panic!("{other:?}"),
+        };
+        // What every release before 3.0.0 final sends, and reads: the second
+        // kind of reply, the code, the words, and that it is not sent again.
+        let mut plain = vec![1];
+        for text in [no(None).code, no(None).message] {
+            plain.push(text.len() as u8);
+            plain.extend(text.into_bytes());
+        }
+        plain.push(0);
+        for cause in [
+            None,
+            Some(NoCause::Refused {
+                code: "duplicate".into(),
+                message: "`m1` is there already".into(),
+            }),
+            Some(NoCause::Lost(KvPrecondition {
+                index: 3,
+                reason: KvReason::Version,
+                version: 41,
+                value: Some(b"{\"owner\":\"w2\"}".to_vec()),
+            })),
+            Some(NoCause::Lost(KvPrecondition {
+                index: 0,
+                reason: KvReason::Absent,
+                version: 0,
+                value: None,
+            })),
+        ] {
+            let bytes = encode_reply(Ok(Reply::Refused(no(cause.clone()))), 12);
+            assert_eq!(&bytes[..plain.len()], &plain[..]);
+            assert_eq!(bytes.len() == plain.len(), cause.is_none());
+            // A follower of an older release decodes the reply with one of
+            // these calls.
+            let whole = postcard::from_bytes::<WireReply>(&bytes).expect("an older follower");
+            let (first, _) = postcard::take_from_bytes::<WireReply>(&bytes).expect("one of 3.0");
+            for read in [whole, first] {
+                assert!(matches!(read, WireReply::Refused(r) if r == no(None)));
+            }
+            assert_eq!(refused(&bytes), no(cause));
+        }
+        for unreadable in [&b"QNO2\x00\x01a\x01b"[..], b"QNO1", b"QNO1\x07"] {
+            let bytes = [&plain[..], unreadable].concat();
+            assert_eq!(refused(&bytes), no(None), "{unreadable:?}");
         }
     }
 }

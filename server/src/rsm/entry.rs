@@ -537,7 +537,7 @@ pub struct DlqHeadOutcome {
 
 /// The closed `reason` taxonomy of a KV write that did not apply (024 §5.3,
 /// §5.4). Permanent codes: the byte is in recorded outcomes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KvReason {
     /// `expect:0` (putIfAbsent) against a live row, or delete `expect:0`.
@@ -623,7 +623,7 @@ pub enum KvOpOutcome {
 /// A write that lost its precondition with `"required": true` (024 §6.1 point
 /// 5): the WHOLE call wrote nothing, and the answer is 024's DETAIL — the
 /// receiver adds `op`, `ns` and `key` from the op at `index`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct KvPrecondition {
     /// The op's position in the call (0-based, input order).
     pub index: u32,

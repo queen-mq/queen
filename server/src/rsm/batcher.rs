@@ -1129,6 +1129,12 @@ enum Waiter {
         outcome: Outcome,
         reply: oneshot::Sender<Reply>,
     },
+    /// Answer with this refusal, which may rest on this entry: only once the
+    /// entry is committed. If it fails, the command is to be judged again.
+    Refused {
+        refusal: Refusal,
+        reply: oneshot::Sender<Reply>,
+    },
 }
 
 /// One entry the batcher has proposed and is tracking.
@@ -1195,6 +1201,7 @@ impl InFlightEntry {
                         at: Some(at),
                     },
                 ),
+                Waiter::Refused { refusal, reply } => (reply, Reply::Refused(refusal)),
             };
             let _ = tx.send(msg);
         }
@@ -1202,7 +1209,7 @@ impl InFlightEntry {
 
     /// The entry is committed (not yet applied here): answer every waiter
     /// whose reply is its outcome alone — a push, a multi-push, an ack, a
-    /// nack, and an empty read that barriered on this entry — and every
+    /// nack, an empty read and a refusal that barriered on this entry — and every
     /// command `at_commit` names (the consumption engine's checkpoints: durable
     /// once committed, and the claims and acks they carry wait on them). A pop
     /// keeps waiting for local apply (its answer reads this node's rows and
@@ -1231,6 +1238,9 @@ impl InFlightEntry {
                         self.waiters.push(Waiter::Fixed { outcome, reply });
                     }
                 }
+                Waiter::Refused { refusal, reply } => {
+                    let _ = reply.send(Reply::Refused(refusal));
+                }
             }
         }
     }
@@ -1238,11 +1248,23 @@ impl InFlightEntry {
     /// Fail every waiter (`Retry`), dropping this entry's overlay contribution.
     fn fail(&mut self, hint: Option<NodeId>) {
         for w in self.waiters.drain(..) {
-            let tx = match w {
-                Waiter::Command { reply, .. } => reply,
-                Waiter::Fixed { reply, .. } => reply,
+            let (tx, msg) = match w {
+                Waiter::Command { reply, .. } | Waiter::Fixed { reply, .. } => {
+                    (reply, Reply::Retry { hint })
+                }
+                // Nothing of it is in a log, so it is refused and not in
+                // doubt: what it reserved is let go (`facade/intake.rs`), and
+                // it is sent again.
+                Waiter::Refused { reply, .. } => (
+                    reply,
+                    Reply::Refused(Refusal::retry(
+                        "unavailable",
+                        "the entry this command was judged on is not known to be committed; \
+                         send it again",
+                    )),
+                ),
             };
-            let _ = tx.send(Reply::Retry { hint });
+            let _ = tx.send(msg);
         }
     }
 }
@@ -1268,6 +1290,9 @@ pub(crate) enum Slot {
     /// An empty result (§5.4): answered at once if nothing was in flight, else
     /// after the entries it read applied.
     Empty(Outcome),
+    /// Refused for the state it read ([`Plan::Refused`]): answered as `Empty`
+    /// is.
+    Refused(Refusal),
     /// The planning budget (O17) was spent before this command was reached;
     /// return it for the next cycle.
     Deferred(Box<Command>),
@@ -1282,7 +1307,7 @@ impl Slot {
                 entry.and_then(|e| cmd.of(e)).map(|c| &c.outcome)
             }
             Slot::InFlightHit { outcome, .. } | Slot::Empty(outcome) => Some(outcome),
-            Slot::Immediate(_) | Slot::Deferred(_) => None,
+            Slot::Immediate(_) | Slot::Refused(_) | Slot::Deferred(_) => None,
         };
         outcome.is_some_and(crate::rsm::planner::asks_push_again)
     }
@@ -1290,18 +1315,18 @@ impl Slot {
     /// Does this drained command become a waiter on the entry proposed THIS
     /// cycle — i.e. is its answer gated on that entry committing? Only these get
     /// an `arrival_to_proposed` sample (PERF-1): a `Logged` command and a
-    /// `SameCycle` retry both wait on the new entry, and an `Empty` read that
-    /// barriered on it (its `barrier_seq` is this entry's `seq`) is answered when
-    /// it commits. Everything else drained this cycle was NOT proposed here — an
-    /// `Immediate` answer, a `Deferred` re-queue, an `InFlightHit` on an OLDER
-    /// entry, or an `Empty` read barriered on an older entry — so it must not be
-    /// priced against this entry's propose (the metric counted every drained
-    /// submission before). The caller has confirmed an entry was proposed, so an
-    /// `Empty` with no barrier cannot reach here.
+    /// `SameCycle` retry both wait on the new entry, and an `Empty` read or a
+    /// `Refused` command that barriered on it (its `barrier_seq` is this entry's
+    /// `seq`) is answered when it commits. Everything else drained this cycle was
+    /// NOT proposed here — an `Immediate` answer, a `Deferred` re-queue, an
+    /// `InFlightHit` on an OLDER entry, or an `Empty` or a `Refused` barriered on
+    /// an older entry — so it must not be priced against this entry's propose (the
+    /// metric counted every drained submission before). The caller has confirmed
+    /// an entry was proposed, so neither can reach here with no barrier.
     fn waits_on_new_entry(&self, seq: u64, barrier_seq: Option<u64>) -> bool {
         match self {
             Slot::Logged(_) | Slot::SameCycle(_) => true,
-            Slot::Empty(_) => barrier_seq == Some(seq),
+            Slot::Empty(_) | Slot::Refused(_) => barrier_seq == Some(seq),
             Slot::Immediate(_) | Slot::InFlightHit { .. } | Slot::Deferred(_) => false,
         }
     }
@@ -3646,10 +3671,10 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             0
         };
 
-        // The barrier entry for an empty answer that read the overlay (§7.2):
-        // the new entry if one was built, else the newest UNRESOLVED in-flight
-        // entry; if neither exists the read was of committed state alone and is
-        // answered at once.
+        // The barrier entry for an empty answer or a refusal that read the
+        // overlay (§7.2): the new entry if one was built, else the newest
+        // UNRESOLVED in-flight entry; if neither exists the read was of
+        // committed state alone and is answered at once.
         let barrier_seq: Option<u64> = if has_entry {
             Some(seq)
         } else {
@@ -3700,7 +3725,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             // A transaction this cycle did not log — refused, planned empty (a
             // lost KV precondition), or answered from an earlier commit of its
             // id: the reservation of its consumption half, if any, is released.
-            if matches!(slot, Slot::Immediate(_) | Slot::Empty(_)) {
+            if matches!(slot, Slot::Immediate(_) | Slot::Empty(_) | Slot::Refused(_)) {
                 self.txn_not_logged(txn_id);
             }
             match slot {
@@ -3745,6 +3770,21 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                             e.waiters.push(Waiter::Fixed { outcome, reply });
                         } else {
                             let _ = reply.send(Reply::Done { outcome, at: None });
+                        }
+                    }
+                },
+                Slot::Refused(refusal) => match barrier_seq {
+                    None => {
+                        let _ = reply.send(Reply::Refused(refusal));
+                    }
+                    Some(bseq) if bseq == seq && has_entry => {
+                        waiters.push(Waiter::Refused { refusal, reply });
+                    }
+                    Some(bseq) => {
+                        if let Some(e) = self.inflight.iter_mut().find(|e| e.seq == bseq) {
+                            e.waiters.push(Waiter::Refused { refusal, reply });
+                        } else {
+                            let _ = reply.send(Reply::Refused(refusal));
                         }
                     }
                 },
@@ -4757,7 +4797,7 @@ mod waiter_tests {
     //! Each waiter of an entry gets its own command's outcome, whatever the
     //! order they wait in, and an entry of many commands is answered in the
     //! time of its waiters, not of their square.
-    use super::{AppliedAt, Entry, InEntry, InFlightEntry, Outcome, Reply, Waiter};
+    use super::{AppliedAt, Entry, InEntry, InFlightEntry, Outcome, Refusal, Reply, Waiter};
     use crate::rsm::effect::{Effect, VERSION_10};
     use crate::rsm::entry::{PushOutcome, PushVerdict, RenewOutcome, RequestId};
     use std::sync::Arc;
@@ -4867,6 +4907,33 @@ mod waiter_tests {
         assert_eq!((done, left.len()), (renews - named, 0));
     }
 
+    /// A refusal that may rest on the entry is told as it is once the entry is
+    /// committed, or applied when nothing said so before. An entry that fails
+    /// says nothing of it: the command is to be sent again, and is refused
+    /// rather than in doubt, for nothing of it can be in a log.
+    #[test]
+    fn a_refusal_is_told_once_its_entry_is_committed_and_judged_again_if_it_fails() {
+        let after = |ends: fn(&mut InFlightEntry)| {
+            let (mut e, _answers) = in_flight();
+            let (reply, mut rx) = oneshot::channel();
+            let refusal = Refusal::client("not_that_one", "the row is another's");
+            e.waiters.push(Waiter::Refused { refusal, reply });
+            ends(&mut e);
+            match rx.try_recv() {
+                Ok(Reply::Refused(r)) => r,
+                other => panic!("{other:?}"),
+            }
+        };
+        let told = Refusal::client("not_that_one", "the row is another's");
+        assert_eq!(after(|e| e.answer_committed(AT, &|_| false)), told);
+        assert_eq!(after(|e| e.resolve_ok(AT)), told);
+        let again = after(|e| e.fail(Some(2)));
+        assert_eq!(
+            (again.code.as_str(), again.retryable),
+            ("unavailable", true)
+        );
+    }
+
     /// `cargo test --release --lib waiter_tests -- --ignored --nocapture`
     #[test]
     #[ignore = "a timing, read by a person"]
@@ -4898,8 +4965,8 @@ mod perf1_arrival_tests {
     //! registry (that singleton is shared across the whole parallel test binary,
     //! so an exact count on it is not observable), it exercises the selection
     //! directly. Reverting the selection to "every drained submission" makes the
-    //! `assert_eq!`s below read 5 instead of 3 / 2, so the test fails.
-    use super::{proposed_arrivals, Command, InEntry, Outcome, Reply, Slot, Submission};
+    //! `assert_eq!`s below read 6 instead of 4 / 2, so the test fails.
+    use super::{proposed_arrivals, Command, InEntry, Outcome, Refusal, Reply, Slot, Submission};
     use crate::rsm::planner::RenewCommand;
     use std::time::Instant;
 
@@ -4931,7 +4998,8 @@ mod perf1_arrival_tests {
     fn mixed_batch() -> Vec<Slot> {
         // One logged command, one same-cycle retry of it (both wait on the new
         // entry), one duplicate answered at once, one hit on an OLDER in-flight
-        // entry, and one empty read (its disposition depends on the barrier).
+        // entry, and one empty read and one refusal for what was read (their
+        // disposition depends on the barrier).
         vec![
             Slot::Logged(InEntry {
                 id: [1u8; 16],
@@ -4947,6 +5015,7 @@ mod perf1_arrival_tests {
                 outcome: Outcome::Empty,
             },
             Slot::Empty(Outcome::Empty),
+            Slot::Refused(Refusal::client("no", "")),
         ]
     }
 
@@ -4957,23 +5026,23 @@ mod perf1_arrival_tests {
         let arrivals = vec![now; slots.len()];
         let seq = 9u64;
 
-        // The empty read barriered on THIS entry (barrier_seq == seq): Logged,
-        // SameCycle and Empty are the three that wait on it — not the Immediate
-        // answer nor the older-entry InFlightHit.
+        // The empty read and the refusal barriered on THIS entry (barrier_seq ==
+        // seq): Logged, SameCycle, Empty and Refused are the four that wait on it
+        // — not the Immediate answer nor the older-entry InFlightHit.
         let on_this = proposed_arrivals(&slots, &arrivals, seq, Some(seq));
         assert_eq!(
             on_this.len(),
-            3,
-            "only the commands proposed in THIS entry are priced (not all 5 drained)",
+            4,
+            "only the commands proposed in THIS entry are priced (not all 6 drained)",
         );
 
-        // The empty read barriered on an OLDER in-flight entry: it is answered by
-        // that entry's commit, so it is NOT this entry's arrival→proposed sample.
+        // Both barriered on an OLDER in-flight entry: they are answered by that
+        // entry's commit, so they are NOT this entry's arrival→proposed samples.
         let on_older = proposed_arrivals(&slots, &arrivals, seq, Some(seq - 1));
         assert_eq!(
             on_older.len(),
             2,
-            "an empty read on an older barrier is not priced against this entry",
+            "what waits on an older barrier is not priced against this entry",
         );
     }
 
@@ -4987,8 +5056,11 @@ mod perf1_arrival_tests {
         assert!(Slot::Logged(cmd).waits_on_new_entry(seq, Some(seq)));
         assert!(Slot::SameCycle(cmd).waits_on_new_entry(seq, Some(seq)));
         assert!(Slot::Empty(Outcome::Empty).waits_on_new_entry(seq, Some(seq)));
+        let refused = Slot::Refused(Refusal::client("no", ""));
+        assert!(refused.waits_on_new_entry(seq, Some(seq)));
         // Not proposed in this entry:
         assert!(!Slot::Empty(Outcome::Empty).waits_on_new_entry(seq, Some(seq - 1)));
+        assert!(!refused.waits_on_new_entry(seq, Some(seq - 1)));
         assert!(!Slot::Immediate(Reply::Retry { hint: None }).waits_on_new_entry(seq, Some(seq)));
         assert!(!Slot::InFlightHit {
             request_id: [0u8; 16],

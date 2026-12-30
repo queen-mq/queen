@@ -24,11 +24,11 @@ fn schedule(queue: &str, delay_ms: u64, payload: &str) -> Value {
 }
 
 /// A step over two groups, whose timer has a payload that is not JSON, writes
-/// nothing in either. It answers as every step that is rolled back, with the
-/// reason that a plain transaction gives. Its decision is forgotten soon after,
-/// for each group took the finish, and the same step with JSON commits. Before,
-/// the first one committed, and no consumer could read the answer that held its
-/// timer's message.
+/// nothing in either. It answers as a plain transaction does, with a 400 and
+/// its reason. Its decision is forgotten soon after, for each group took the
+/// finish, and the same step with JSON commits. Before, the first one
+/// committed, and no consumer could read the answer that held its timer's
+/// message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_step_with_a_payload_that_is_not_json_is_rolled_back() {
     let dir = scratch("timer-payload");
@@ -49,7 +49,7 @@ async fn a_step_with_a_payload_that_is_not_json_is_rolled_back() {
 
     let out = step(HI).await.expect("an answer");
     let says = parse(&out.body);
-    assert_eq!((out.status, out.committed), (200, false), "{says}");
+    assert_eq!((out.status, out.committed), (400, false), "{says}");
     assert_eq!(says["reason"], PAYLOAD_NOT_JSON, "{says}");
     let why = says["error"].as_str().unwrap_or_default();
     assert!(why.contains("the payload of timer `k`"), "{says}");

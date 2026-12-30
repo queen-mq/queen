@@ -1146,6 +1146,63 @@ where
 /// 1, 2 and 4; node 4 runs no tenant group.
 const MEMBERS3: [&[u64]; 3] = [&[1, 2, 3], &[2, 3, 4], &[1, 2, 4]];
 
+/// A step that cannot commit is told why, whichever node it is sent to: the one
+/// that leads the part, one that follows and hears the reason from its leader,
+/// and one that does not run the part's sub-cluster and hears it from a member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_node_says_why_a_step_cannot_commit() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, _) = open_with_billing().await;
+    let marker = |by: &str, op: &str| {
+        json!({"op": op, "ns": "billing", "key": "done", "value": {"by": by},
+               "ttlSeconds": 600, "required": true})
+    };
+    let first = &nodes[0].router;
+    let seed = KvReq {
+        ops: vec![marker("w1", "put")],
+    };
+    // A new request each time: it sets a ttl ([`until_answered`]).
+    until_answered(ctx(), |_| first.kv(ctx(), seed.clone()))
+        .await
+        .expect("seed");
+    let read = KvReq {
+        ops: vec![json!({"op": "get", "ns": "billing", "key": "done"})],
+    };
+    let row = until_answered(ctx(), |cx| first.kv(cx, read.clone()))
+        .await
+        .expect("read the row")
+        .results
+        .remove(0);
+    assert!(row["version"].is_u64(), "{row}");
+    // The same for every node: had one of them written a message, the next
+    // would be told `duplicate`.
+    let step = json!({
+        "operations": [{"type": "push", "items": [item("orders", 1, "o1"), item("billing.x", 1, "b1")]}],
+        "kv": [marker("w2", "putIfAbsent")],
+    });
+    for (i, node) in nodes.iter().enumerate() {
+        let raw = step.to_string().into_bytes();
+        let out = step_until_answered(&node.router, ctx(), TxnReq { raw })
+            .await
+            .expect("an answer");
+        let mut said = parse(&out.body);
+        said["transactionId"].take();
+        said["error"].take();
+        assert_eq!(
+            said,
+            json!({"transactionId": null, "success": false, "reason": "kv_precondition",
+                   "error": null, "results": [], "ok": false, "failedIndex": 2,
+                   "kvReason": "exists", "version": row["version"], "value": {"by": "w1"}}),
+            "node {}",
+            i + 1
+        );
+    }
+    close(nodes).await;
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// A step between two namespace groups is decided in the lower of them
 /// (2026-12-17: in the tenant's default group until then), so with the
 /// default group stopped on every node such a step still commits, one whose

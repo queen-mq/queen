@@ -53,17 +53,18 @@ use std::collections::BTreeSet;
 
 use crate::namespaces::{self, CATALOG_KV_NS, CROSS_INDEX_TENANT, CROSS_KV_NS};
 use crate::rsm::effect::Effect;
-use crate::rsm::entry::{AckOutcome, Outcome};
+use crate::rsm::entry::{AckOutcome, KvPrecondition, Outcome};
 use crate::rsm::owner::{self, NsKey};
 use crate::rsm::store::{Reads, TypedReads};
 
 use super::kv::{KvExpiry, KvOp};
 use super::txn::TxnCommand;
-use super::{Overlay, Plan, Planned, Planner, Refusal};
+use super::{NoCause, Overlay, Plan, Planned, Planner, Refusal};
 
 /// The refusal that is a prepare's permanent NO: the part would not commit on
 /// a retry either (a lost KV precondition, a part above the size cap, or a
-/// rejected op). Its message says why.
+/// rejected op). The code is the vote's, between nodes. What a client reads is
+/// its cause ([`NoCause`]).
 pub const VOTE_NO: &str = "cross_vote_no";
 
 /// The refusal that is a prepare's transient NO: another step or transaction
@@ -77,6 +78,41 @@ pub const SPLIT: &str = "cross_step_split";
 
 /// The refusal of a part a step across groups cannot carry yet.
 pub const UNSUPPORTED: &str = "cross_step_unsupported";
+
+/// The cause of the NO of a part above `QUEEN_CROSS_STEP_PART_MAX_BYTES`.
+pub const TOO_LARGE: &str = "cross_step_too_large";
+
+/// The NO of a part that met refusal `r`.
+fn vote_no(r: Refusal) -> Refusal {
+    let mut no = Refusal::client(VOTE_NO, format!("{}: {}", r.code, r.message));
+    no.cause = Some(Box::new(NoCause::Refused {
+        code: r.code,
+        message: r.message,
+    }));
+    no
+}
+
+/// The NO of a part whose `required` condition `f` does not hold.
+fn vote_lost(f: KvPrecondition) -> Refusal {
+    let mut no = Refusal::client(
+        VOTE_NO,
+        "kv_precondition: a required KV precondition does not hold",
+    );
+    no.cause = Some(Box::new(NoCause::Lost(f)));
+    no
+}
+
+/// A part refused for good as it is: busy when its namespace moved (the router
+/// makes the step again where it lives now), and a NO for anything else.
+fn refused_part(r: Refusal) -> Planned {
+    if r.code == namespaces::WRONG_GROUP {
+        return Err(Refusal::client(
+            VOTE_BUSY,
+            format!("{}: {}", r.code, r.message),
+        ));
+    }
+    Ok(Plan::Refused(vote_no(r)))
+}
 
 /// How long a decision and a finished mark are kept: far past any step's
 /// deadline, so a prepare or a finish sent again still finds them.
@@ -239,10 +275,12 @@ fn unsupported(cmd: &TxnCommand) -> Option<&'static str> {
     None
 }
 
-/// Whether a part's plan writes nothing because a `required` KV condition of it
-/// does not hold.
-fn lost_condition(outcome: &Outcome) -> bool {
-    crate::rsm::batcher::TxnOutcome::from_outcome(outcome).is_some_and(|o| o.kv.failed.is_some())
+/// The `required` KV condition that does not hold, for which a part's plan
+/// writes nothing.
+fn lost_condition(outcome: &Outcome) -> Option<KvPrecondition> {
+    crate::rsm::batcher::TxnOutcome::from_outcome(outcome)?
+        .kv
+        .failed
 }
 
 /// The step a planner finishes, while it plans that step's part.
@@ -581,7 +619,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
 
     /// PREPARE: this group's part of step `step` of `tenant`. `Empty` when it
     /// was prepared (or finished) already; logged when prepared now; the
-    /// [`VOTE_NO`] refusal when it would not commit or a key it needs is held.
+    /// [`VOTE_NO`] refusal with its cause when it would not commit; the
+    /// [`VOTE_BUSY`] one when a key, a partition or a cursor it needs is held.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_cross_prepare(
         &self,
@@ -634,16 +673,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // arriving, the vote is NO with the group it lives in, and the
         // router makes the step again there.
         if let Err(r) = self.guard_txn(ov, &cmd) {
-            return Err(if r.retryable {
-                r
-            } else {
-                let code = if r.code == namespaces::WRONG_GROUP {
-                    VOTE_BUSY
-                } else {
-                    VOTE_NO
-                };
-                Refusal::client(code, format!("{}: {}", r.code, r.message))
-            });
+            return if r.retryable { Err(r) } else { refused_part(r) };
         }
         // Open on its namespaces from its prepare to its finish: a freeze of
         // one waits for it, and holds new parts back meanwhile
@@ -671,10 +701,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         };
         let size = body.len() + rows.as_ref().map_or(0, String::len);
         if size > self.cfg.step_part_max_bytes {
-            return Err(Refusal::client(
-                VOTE_NO,
+            return refused_part(Refusal::client(
+                TOO_LARGE,
                 format!(
-                    "cross_step_too_large: this part carries {size} bytes, more than {} \
+                    "this part carries {size} bytes, more than {} \
                      (QUEEN_CROSS_STEP_PART_MAX_BYTES): a prepared part is kept whole in RAM \
                      until its finish; split the transaction, or keep it in one namespace",
                     self.cfg.step_part_max_bytes
@@ -738,22 +768,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         match planned {
             Ok(Plan::Logged { .. }) => {}
             Ok(Plan::Empty(outcome)) => {
-                if lost_condition(&outcome) {
-                    return Err(Refusal::client(
-                        VOTE_NO,
-                        "kv_precondition: a required KV precondition does not hold",
-                    ));
+                if let Some(f) = lost_condition(&outcome) {
+                    return Ok(Plan::Refused(vote_lost(f)));
                 }
             }
             Ok(Plan::Refused(r)) | Err(r) if r.retryable => return Err(r),
-            Ok(Plan::Refused(r)) | Err(r) => {
-                let code = if r.code == namespaces::WRONG_GROUP {
-                    VOTE_BUSY
-                } else {
-                    VOTE_NO
-                };
-                return Err(Refusal::client(code, format!("{}: {}", r.code, r.message)));
-            }
+            Ok(Plan::Refused(r)) | Err(r) => return refused_part(r),
         }
         // Prepared: the part (its consumption rows with it), its holds, its
         // index line, its pins.
@@ -974,7 +994,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 match planned {
                     // Its prepare found it true, and nothing may change a held
                     // key: said, never taken for a part with nothing to write.
-                    Ok(Plan::Empty(o)) if lost_condition(&o) => {
+                    Ok(Plan::Empty(o)) if lost_condition(&o).is_some() => {
                         tracing::error!(
                             target: "rsm",
                             tenant,

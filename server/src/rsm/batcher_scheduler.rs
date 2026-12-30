@@ -973,6 +973,9 @@ fn plan_group<R: Reads + ?Sized>(
                 let out = match cmd.plan(planner, &mut ov) {
                     Ok(Plan::Logged { effects, outcome }) => Out::Logged { effects, outcome },
                     Ok(Plan::Empty(o)) => Out::Empty(o),
+                    // Answered at once. No command planned here returns a
+                    // `Plan::Refused`, which waits for the entries it read: a
+                    // step's prepare is planned late ([`Class::Late`]).
                     Ok(Plan::Refused(r)) | Err(r) => Out::Refused(r),
                 };
                 if let Some(t0) = t0 {
@@ -2100,7 +2103,8 @@ fn plan_serial<R: Reads + ?Sized>(
                 }
             }
             Ok(Plan::Empty(outcome)) => Slot::Empty(outcome),
-            Ok(Plan::Refused(refusal)) | Err(refusal) => Slot::Immediate(Reply::Refused(refusal)),
+            Ok(Plan::Refused(refusal)) => Slot::Refused(refusal),
+            Err(refusal) => Slot::Immediate(Reply::Refused(refusal)),
         };
         if let Some(t1) = t1 {
             super::record_command(&cmd, t1.elapsed(), cx.cfg.slow_command_ms, batch_len as u64);

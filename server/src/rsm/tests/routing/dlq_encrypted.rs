@@ -751,7 +751,7 @@ mod planned {
             c.plan_cfg.step_part_max_bytes = 2_500;
             match c.one(part) {
                 Ok(Plan::Logged { .. }) if fits => {}
-                Err(refused) if !fits => {
+                Ok(Plan::Refused(refused)) if !fits => {
                     let why = &refused.message;
                     assert!(why.starts_with("cross_step_too_large"), "{refused:?}");
                 }

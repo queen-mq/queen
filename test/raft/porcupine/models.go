@@ -576,9 +576,10 @@ func CrossKVTransferModel(initBal, initVer [CrossAccounts]int64) porcupine.Model
 				return out.Balance == st.Bal[in.Src] && out.Version == st.Ver[in.Src], st
 			case CrossOpTransfer:
 				if !out.Committed {
-					// In No-Wait 2PC, a step may abort on version mismatch OR on
-					// a concurrent held-key conflict (`cross_vote_no`). Either way
-					// nothing mutates.
+					// In No-Wait 2PC, a step may abort on version mismatch
+					// (`kv_precondition`; `cross_vote_no` from an older broker) OR
+					// on a concurrent held-key conflict (`cross_vote_busy`).
+					// Either way nothing mutates.
 					return true, st
 				}
 				if st.Ver[in.Src] != in.ExpectSrc || st.Ver[in.Dst] != in.ExpectDst {

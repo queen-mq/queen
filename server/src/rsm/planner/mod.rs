@@ -59,8 +59,8 @@
 //! §5.4) and, on a miss, calls the matching `plan_*`. A [`Plan::Logged`] is
 //! added to the entry (its effects are already folded into the overlay so the
 //! next command sees them) and its outcome recorded under the id; a
-//! [`Plan::Empty`] or [`Plan::Refused`] is answered at once and neither logged
-//! nor recorded (§5.4).
+//! [`Plan::Empty`] or [`Plan::Refused`] is neither logged nor recorded (§5.4),
+//! and answered once every entry it may have read is committed.
 
 // The planner MAY read the clock and MAY use randomness (D5, §5.2), so it is
 // NOT under the I2 `disallowed_methods` deny that `apply`, `state` and `store`
@@ -236,6 +236,21 @@ pub struct Refusal {
     pub code: String,
     pub message: String,
     pub retryable: bool,
+    /// For a step's part that cannot commit ([`cross::VOTE_NO`]). Kept out of
+    /// the serde shape, which nodes of older releases read too: it travels
+    /// behind the reply (`facade/remote.rs`, `STEP_NO_MAGIC`).
+    #[serde(skip)]
+    pub cause: Option<Box<NoCause>>,
+}
+
+/// Why a step's part cannot commit: what one sub-cluster answers a whole
+/// transaction for the same.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum NoCause {
+    /// The refusal the part met: its own code and words.
+    Refused { code: String, message: String },
+    /// A `required` KV condition that does not hold. Its index is the part's.
+    Lost(crate::rsm::entry::KvPrecondition),
 }
 
 impl Refusal {
@@ -244,6 +259,7 @@ impl Refusal {
             code: code.into(),
             message: message.into(),
             retryable: false,
+            cause: None,
         }
     }
 
@@ -252,6 +268,7 @@ impl Refusal {
             code: code.into(),
             message: message.into(),
             retryable: true,
+            cause: None,
         }
     }
 
@@ -279,6 +296,7 @@ impl Refusal {
             code: code.to_string(),
             message: message.to_string(),
             retryable: PUSH_AGAIN_CODES.contains(&code),
+            cause: None,
         }
     }
 
@@ -336,7 +354,10 @@ pub enum Plan {
     /// an empty pop, an all-duplicate push, a read that found nothing to do.
     /// Logging these would make cost follow the poll rate (G-3).
     Empty(Outcome),
-    /// A whole-command refusal.
+    /// Refused for the state it read, which may be that of entries still in
+    /// flight: neither logged nor recorded, and answered as `Empty` is, once
+    /// they are committed. An `Err` is answered at once. Only a step's prepare
+    /// returns it ([`cross`]).
     Refused(Refusal),
 }
 

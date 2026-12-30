@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use queen_protocol::scope::{layer, Grant, Scope};
 use serde_json::{json, Value};
 
 use crate::namespaces::{self, WrongGroup, CROSS_NAMESPACE, WRONG_GROUP};
@@ -1240,6 +1241,499 @@ async fn a_condition_that_is_not_required_holds_in_a_step_as_in_one_group() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same transactions are sent twice. In the run `one` both of their
+/// namespaces, `one-a` and `one-b`, are in sub-cluster 1. In the run `two`,
+/// `two-b` is in sub-cluster 2, and each transaction is a step.
+const RUNS: [&str; 2] = ["one", "two"];
+
+/// Both runs' namespaces, with a queue `<namespace>.in` in each.
+async fn place_runs(r: &dyn Rsm) {
+    for (ns, group) in [("one-a", 1), ("one-b", 1), ("two-a", 1), ("two-b", 2)] {
+        assert_eq!(place(r, ns, group).await.0, 200, "{ns}");
+        configure(r, &format!("{ns}.in"), ns).await;
+    }
+}
+
+/// What a client of HTTP reads of the transaction `body` makes for each run:
+/// the status, and the body without the id of the transaction. Both runs must
+/// be told the same. Their names are compared as one, the ids in `alike` too,
+/// and `version` as the one of the row at `row`, a namespace and a key: each
+/// sub-cluster counts its own.
+async fn told(
+    r: &dyn Rsm,
+    case: &str,
+    row: Option<(&str, &str)>,
+    alike: [&str; 2],
+    body: impl Fn(&str) -> Value,
+) -> (u16, Value) {
+    let mut answers = Vec::new();
+    for (run, id) in RUNS.into_iter().zip(alike) {
+        let out = txn(r, body(run)).await;
+        assert!(!out.committed, "{case}, {run}: {}", out.body);
+        let mut text = out.body.replace(&format!("{run}-"), "run-");
+        if !id.is_empty() {
+            text = text.replace(id, "its-id");
+        }
+        let mut said = parse(&text);
+        let step = said.as_object_mut().expect("an object");
+        assert!(step.remove("transactionId").is_some_and(|t| t.is_string()));
+        if let Some((ns, key)) = row {
+            let is = get(r, &format!("{run}-{ns}"), key).await["version"].take();
+            assert!(is.is_u64(), "{case}, {run}: no row {ns}/{key}");
+            assert_eq!(said["version"], is, "{case}, {run}: {said}");
+            said["version"] = json!("the row's");
+        }
+        answers.push((out.status, said));
+    }
+    let two = answers.pop().expect("two");
+    let one = answers.pop().expect("one");
+    assert_eq!(two, one, "{case}: over two sub-clusters, then in one");
+    two
+}
+
+/// A step that cannot commit is answered as the same transaction is in one
+/// sub-cluster: with its status, reason, words and fields, and the index of the
+/// operation in the client's own transaction. When several parts of it cannot
+/// commit, the reason told is the one that one sub-cluster comes to first.
+///
+/// Until 2026-12-30 the reason was `cross_vote_no` for all of these, with
+/// nothing to branch on. Every SDK throws it, where `kv_precondition` is
+/// returned: a worker tried a step that was done already until the message was
+/// dead-lettered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_that_cannot_commit_answers_as_one_sub_cluster_does() {
+    let dir = scratch("cross-answers");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    place_runs(&r).await;
+    let big = "v".repeat(5_000);
+    let (mut leased, mut run_out) = (HashMap::new(), HashMap::new());
+    for run in RUNS {
+        let (a, b) = (format!("{run}-a"), format!("{run}-b"));
+        configure_leased(&r, &format!("{b}.short"), &b, 1).await;
+        let reads = json!({"queue": format!("{b}.reads"), "namespace": b,
+                           "options": {"from": format!("{b}.in")}});
+        let (status, made) = api(&r, "POST", "/api/v1/configure", reads).await;
+        assert!(status < 300, "a reading queue: {status} {made}");
+        push(
+            &r,
+            json!([
+                item(&format!("{a}.in"), 1, "a-1"),
+                item(&format!("{b}.in"), 1, "b-1"),
+                item(&format!("{b}.short"), 1, "s-1"),
+            ]),
+        )
+        .await;
+        leased.insert(run, pop(&r, &format!("{a}.in")).await);
+        run_out.insert(run, pop(&r, &format!("{b}.short")).await);
+        kv(&r, json!([put_kv(&a, "seen", 1)])).await.expect("seed");
+        kv(
+            &r,
+            json!([
+                put_kv(&b, "there", 7),
+                put_kv(&b, "left", 5),
+                {"op":"put","ns":b,"key":"lock","value":{"owner":"w2"},"ttlSeconds":600},
+                {"op":"put","ns":b,"key":"big","value":big,"ttlSeconds":600},
+            ]),
+        )
+        .await
+        .expect("seed");
+    }
+    // The lease of `s-1` runs out.
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    let pushes = |items: Value| json!({"type": "push", "items": items});
+    let a_in = |run: &str, txn: &str| item(&format!("{run}-a.in"), 2, txn);
+    let b_in = |run: &str, txn: &str| item(&format!("{run}-b.in"), 2, txn);
+    // A write that no row has the version of.
+    let lost = |ns: String, key: &str| {
+        json!({"op":"put","ns":ns,"key":key,"value":0,"ttlSeconds":600,
+               "expect":777_777,"required":true})
+    };
+    let no = ["", ""];
+
+    let (status, said) = told(
+        &r,
+        "a message pushed before",
+        None,
+        no,
+        |run| json!({"operations": [pushes(json!([a_in(run, "n-1"), b_in(run, "b-1")]))]}),
+    )
+    .await;
+    assert_eq!((status, &said["reason"]), (200, &json!("duplicate")));
+
+    let (status, said) = told(&r, "a push to a reading queue", None, no, |run| {
+        let reads = item(&format!("{run}-b.reads"), 2, "n-2");
+        json!({"operations": [pushes(json!([a_in(run, "n-1"), reads]))]})
+    })
+    .await;
+    assert_eq!((status, &said["reason"]), (200, &json!("reading_queue")));
+
+    // Three messages, an ack and two writes stand before it in the client's
+    // transaction, and one of each before it in its part.
+    let at = Some(("b", "there"));
+    let (status, said) = told(&r, "a lost condition", at, no, |run| {
+        json!({
+            "operations": [
+                pushes(json!([a_in(run, "n-1"), b_in(run, "n-2"), a_in(run, "n-3")])),
+                ack_op("a-1", &leased[run]),
+            ],
+            "kv": [
+                put_kv(&format!("{run}-a"), "new", 1),
+                put_kv(&format!("{run}-b"), "new", 1),
+                lost(format!("{run}-b"), "there"),
+            ],
+        })
+    })
+    .await;
+    assert_eq!((status, &said["reason"]), (200, &json!("kv_precondition")));
+    assert_eq!(
+        (&said["failedIndex"], &said["kvReason"], &said["value"]),
+        (&json!(6), &json!("version"), &json!(7)),
+        "{said}"
+    );
+
+    let (_, said) = told(&r, "a key that is there", at, no, |run| {
+        json!({
+            "operations": [pushes(json!([a_in(run, "n-1")]))],
+            "kv": [{"op":"putIfAbsent","ns":format!("{run}-b"),"key":"there",
+                    "value":0,"ttlSeconds":600,"required":true}],
+        })
+    })
+    .await;
+    assert_eq!(
+        (&said["failedIndex"], &said["kvReason"], &said["value"]),
+        (&json!(1), &json!("exists"), &json!(7)),
+        "{said}"
+    );
+
+    // What `.guard(lock)` puts on a transaction: its caller reads who has it.
+    let at = Some(("b", "lock"));
+    let (_, said) = told(&r, "a lock of another worker", at, no, |run| {
+        json!({
+            "operations": [pushes(json!([a_in(run, "n-1")]))],
+            "kv": [{"op":"check","ns":format!("{run}-b"),"key":"lock",
+                    "expect":777_777,"required":true}],
+        })
+    })
+    .await;
+    assert_eq!(
+        (&said["kvReason"], &said["value"]["owner"]),
+        (&json!("version"), &json!("w2")),
+        "{said}"
+    );
+
+    let at = Some(("b", "left"));
+    let (_, said) = told(&r, "a counter at its limit", at, no, |run| {
+        json!({
+            "operations": [pushes(json!([a_in(run, "n-1")]))],
+            "kv": [{"op":"incr","ns":format!("{run}-b"),"key":"left","delta":1,"max":5,
+                    "ttlSeconds":600,"required":true}],
+        })
+    })
+    .await;
+    assert_eq!(
+        (&said["kvReason"], &said["value"]),
+        (&json!("limit"), &json!(5)),
+        "{said}"
+    );
+
+    // Too long for the answer: one sub-cluster then says none of the four.
+    let (_, said) = told(&r, "a long value", None, no, |run| {
+        json!({
+            "operations": [pushes(json!([a_in(run, "n-1")]))],
+            "kv": [lost(format!("{run}-b"), "big")],
+        })
+    })
+    .await;
+    assert_eq!(said["reason"], "kv_precondition", "{said}");
+    for field in ["failedIndex", "kvReason", "version", "value"] {
+        assert_eq!(said.get(field), None, "{said}");
+    }
+
+    let (status, said) = told(&r, "a write without its ttl", None, no, |run| {
+        json!({
+            "operations": [pushes(json!([a_in(run, "n-1")]))],
+            "kv": [{"op":"put","ns":format!("{run}-b"),"key":"new","value":1}],
+        })
+    })
+    .await;
+    assert_eq!(
+        (status, &said["reason"]),
+        (400, &json!("kv_expiry_not_specified")),
+        "{said}"
+    );
+
+    // Two parts that cannot commit.
+    let at = Some(("a", "seen"));
+    let (_, said) = told(&r, "two lost conditions", at, no, |run| {
+        json!({
+            "operations": [pushes(json!([b_in(run, "n-1")]))],
+            "kv": [
+                lost(format!("{run}-b"), "there"),
+                lost(format!("{run}-a"), "seen"),
+            ],
+        })
+    })
+    .await;
+    assert_eq!(
+        (&said["failedIndex"], &said["value"]),
+        (&json!(2), &json!(1)),
+        "by their namespaces, not by their places: {said}"
+    );
+
+    let (_, said) = told(&r, "a lost condition and a duplicate", None, no, |run| {
+        json!({
+            "operations": [pushes(json!([a_in(run, "n-1"), b_in(run, "b-1")]))],
+            "kv": [lost(format!("{run}-a"), "seen")],
+        })
+    })
+    .await;
+    assert_eq!(said["reason"], "duplicate", "{said}");
+
+    let id = |run: &str| pid_of(&run_out[run]).to_string();
+    let (one, two) = (id("one"), id("two"));
+    let ids = [one.as_str(), two.as_str()];
+    let (_, said) = told(&r, "a duplicate and a late ack", None, ids, |run| {
+        json!({"operations": [
+            pushes(json!([a_in(run, "a-1")])),
+            ack_op("s-1", &run_out[run]),
+        ]})
+    })
+    .await;
+    assert_eq!(said["reason"], "rejected_ack", "{said}");
+
+    // Nothing of any of them is there.
+    for run in RUNS {
+        for ns in ["a", "b"] {
+            let ns = format!("{run}-{ns}");
+            assert_eq!(get(&r, &ns, "new").await["found"], false, "{ns}");
+        }
+        let b = pop(&r, &format!("{run}-b.in")).await;
+        assert_eq!(txns_of(&b), ["b-1"], "{b}");
+        let a = &leased[run];
+        assert_eq!(txns_of(a), ["a-1"], "{a}");
+        let acked = ack(&r, json!([ack_item("a-1", a)])).await;
+        assert_eq!(acked[0]["success"], true, "still leased: {acked:?}");
+        let a = pop(&r, &format!("{run}-a.in")).await;
+        assert!(a.is_null(), "{a}");
+    }
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a member refuses with an error of its own is that error for a step
+/// too, with the status one sub-cluster gives it. Until 2026-12-30 a name that
+/// is too long was a 200 over two sub-clusters. A caller with grants was
+/// refused for every step, also for one that was decided to commit: the router
+/// read the step's decision with the caller's grants, which do not cover it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_that_a_member_refuses_fails_as_in_one_sub_cluster() {
+    let dir = scratch("cross-refused");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    place_runs(&r).await;
+    let queue = |run: &str, ns: &str| format!("{run}-{ns}.in");
+    let body = |run: &str, partition: &str, id: &str| {
+        let last = json!({"queue": queue(run, "b"), "partition": partition, "payload": 1,
+                          "transactionId": id});
+        let items = json!([item(&queue(run, "a"), 1, "n-1"), last]);
+        let body = json!({"operations": [{"type": "push", "items": items}]});
+        TxnReq {
+            raw: body.to_string().into_bytes(),
+        }
+    };
+    let may_push_to = |queues: &[String]| {
+        let grant = |q: &String| json!({"queue": q, "ops": ["produce"]});
+        let grants = Value::Array(queues.iter().map(grant).collect());
+        let grants: Vec<Grant> = serde_json::from_value(grants).expect("grants");
+        let mut caller = ctx();
+        caller.scope = Some(Arc::new(Scope::new(vec![layer(&grants, None)])));
+        caller
+    };
+    let (long, wide) = ("p".repeat(600), "t".repeat(70_000));
+    for (status, partition, id, limited) in [
+        (413, long.as_str(), "n-2", false),
+        (400, "p0", wide.as_str(), false),
+        (403, "p0", "n-2", true),
+    ] {
+        let mut told = Vec::new();
+        for run in RUNS {
+            let caller = if limited {
+                may_push_to(&[queue(run, "a")])
+            } else {
+                ctx()
+            };
+            let Err(e) = r.transaction(caller, body(run, partition, id)).await else {
+                panic!("{status}, {run}: answered");
+            };
+            let words = e.to_string().replace(&format!("{run}-"), "run-");
+            let code = e.code();
+            let is = crate::handlers::raft::err_response(e).status().as_u16();
+            told.push((is, code, words));
+        }
+        assert_eq!(told[1], told[0], "over two sub-clusters, then in one");
+        assert_eq!(told[1].0, status, "{told:?}");
+    }
+
+    // Nothing of them is there, or these would be duplicates.
+    for run in RUNS {
+        let caller = may_push_to(&[queue(run, "a"), queue(run, "b")]);
+        let out = r.transaction(caller, body(run, "p0", "n-2")).await;
+        let out = out.unwrap_or_else(|e| panic!("{run}: its grants cover it: {e}"));
+        assert!(out.committed, "{run}: {}", out.body);
+        assert_eq!(txns_of(&pop(&r, &queue(run, "a")).await), ["n-1"]);
+        assert_eq!(txns_of(&pop(&r, &queue(run, "b")).await), ["n-2"]);
+    }
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A router of an older release reads the `vote`, the `reason`, the `error` and
+/// the `code` of a member's vote, and they are what they always were. The
+/// answer of one sub-cluster stands beside them, its index the part's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_no_reads_as_before_to_an_older_router() {
+    let dir = scratch("cross-vote");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    configure(&r, "billing.invoices", "billing").await;
+    push(&r, json!([item("billing.invoices", 1, "m-1")])).await;
+    kv(&r, json!([put_kv("billing", "seen", 1)]))
+        .await
+        .expect("seed");
+    let member: &dyn Rsm = &*groups[1];
+    let step = |n: u64| format!("01a29300-0000-7000-8000-{n:012}");
+    let part = |txn: &str, expect: Value| {
+        json!({
+            "operations": [{"type": "push", "items": [item("billing.invoices", 2, txn)]}],
+            "kv": [{"op":"put","ns":"billing","key":"seen","value":2,"ttlSeconds":600,
+                    "expect":expect,"required":true}],
+        })
+    };
+    let version = get(&r, "billing", "seen").await["version"].take();
+
+    let pushed = part("m-1", version.clone());
+    let mut no = vote_in(member, &step(1), vec![1, 2], 60_000, pushed).await;
+    let answer = no["answer"].take();
+    assert_eq!(answer["reason"], "duplicate", "{answer}");
+    let words = answer["error"].as_str().expect("words");
+    assert!(words.starts_with("QDUP a pushed message"), "{words}");
+    let before = json!({"vote": "no", "reason": "cross_vote_no",
+                        "error": format!("duplicate: {words}"), "answer": null});
+    assert_eq!(no, before);
+
+    let lost = part("m-2", json!(777_777));
+    let mut no = vote_in(member, &step(2), vec![1, 2], 60_000, lost).await;
+    let answer = no["answer"].take();
+    assert_eq!(answer["reason"], "kv_precondition", "{answer}");
+    assert_eq!(answer["failedIndex"], 1, "{answer}");
+    let words = "kv_precondition: a required KV precondition does not hold";
+    let before = json!({"vote": "no", "reason": "cross_vote_no", "error": words,
+                        "answer": null, "kvKey": ["billing", "seen"]});
+    assert_eq!(no, before);
+
+    // The key is another step's: nothing is known of what it will hold.
+    let holds = part("m-3", version.clone());
+    prepare_in(member, &step(3), vec![1, 2], 60_000, holds.clone()).await;
+    let second = part("m-4", version);
+    let mut no = vote_in(member, &step(4), vec![1, 2], 60_000, second).await;
+    assert!(no["error"].take().is_string(), "{no}");
+    let before = json!({"vote": "no", "reason": "cross_vote_busy", "error": null});
+    assert_eq!(no, before);
+    finish_in(member, &step(3), false, holds).await;
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A transaction sent again after it committed (its answer was lost) is told
+/// that it is done, with the reason one sub-cluster gives, and writes nothing a
+/// second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_sent_again_after_it_committed_answers_as_one_sub_cluster_does() {
+    let dir = scratch("cross-again");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    place_runs(&r).await;
+    let mut leased = HashMap::new();
+    for run in RUNS {
+        let input = format!("{run}-a.in");
+        push(&r, json!([item(&input, 1, "in")])).await;
+        leased.insert(run, pop(&r, &input).await);
+    }
+    let once = |ns: String, key: &str, by: &str| {
+        json!({"op":"putIfAbsent","ns":ns,"key":key,"value":{"by":by},
+               "ttlSeconds":600,"required":true})
+    };
+    let pushes =
+        |queue: String, txn: &str| json!({"type": "push", "items": [item(&queue, 2, txn)]});
+    // A worker's step: its input, what it makes of it, and its marker.
+    let worked = |run: &str| {
+        json!({
+            "operations": [ack_op("in", &leased[run]), pushes(format!("{run}-b.in"), "out")],
+            "kv": [once(format!("{run}-b"), "worked", "w1")],
+        })
+    };
+    // A message with an id of its own, and the marker elsewhere.
+    let sent = |run: &str| {
+        json!({
+            "operations": [pushes(format!("{run}-a.in"), "sent")],
+            "kv": [once(format!("{run}-b"), "sent", "w1")],
+        })
+    };
+    // The marker alone says it: the message has a new id each time.
+    let marked = |run: &str, by: &str| {
+        json!({
+            "operations": [pushes(format!("{run}-b.in"), &format!("by-{by}"))],
+            "kv": [once(format!("{run}-a"), "marked", by)],
+        })
+    };
+    for run in RUNS {
+        for body in [worked(run), sent(run), marked(run, "w1")] {
+            let out = txn(&r, body).await;
+            assert!(out.committed, "{run}: {}", out.body);
+            let groups = parse(&out.body)["groups"].take();
+            assert_eq!(groups == 2, run == "two", "{run}: {}", out.body);
+        }
+    }
+
+    let id = |run: &str| pid_of(&leased[run]).to_string();
+    let (one, two) = (id("one"), id("two"));
+    let ids = [one.as_str(), two.as_str()];
+    let (_, said) = told(&r, "its input is acked", None, ids, worked).await;
+    assert_eq!(said["reason"], "rejected_ack", "{said}");
+    let (_, said) = told(&r, "its message is there", None, ["", ""], sent).await;
+    assert_eq!(said["reason"], "duplicate", "{said}");
+    let at = Some(("a", "marked"));
+    let (_, said) = told(&r, "its marker is there", at, ["", ""], |run| {
+        marked(run, "w2")
+    })
+    .await;
+    assert_eq!(
+        (&said["reason"], &said["kvReason"], &said["value"]["by"]),
+        (&json!("kv_precondition"), &json!("exists"), &json!("w1")),
+        "{said}"
+    );
+    assert_eq!(said["failedIndex"], 1, "{said}");
+
+    for run in RUNS {
+        let b = pop(&r, &format!("{run}-b.in")).await;
+        assert_eq!(txns_of(&b), ["out", "by-w1"], "{b}");
+        let a = pop(&r, &format!("{run}-a.in")).await;
+        assert_eq!(txns_of(&a), ["sent"], "{a}");
+    }
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_prepared_step_holds_its_keys_until_the_resolver_lets_it_go() {
     let dir = scratch("cross-hold");
@@ -1694,6 +2188,12 @@ async fn a_steps_part_above_the_size_cap_is_refused() {
     )
     .await;
     assert!(!out.committed, "{}", out.body);
+    assert_eq!(
+        parse(&out.body)["reason"],
+        "cross_step_too_large",
+        "{}",
+        out.body
+    );
     assert!(out.body.contains("cross_step_too_large"), "{}", out.body);
     let left = pop(&*groups[1], "billing.big").await;
     assert!(left.is_null(), "nothing of it was pushed: {left}");
@@ -2075,6 +2575,18 @@ async fn a_step_sets_a_position_in_one_namespace_and_pushes_in_another() {
 /// A part of step `step` prepared in group `g` (its router's call, sent
 /// straight to the group): `groups` the step's groups, `body` its share.
 async fn prepare_in(g: &dyn Rsm, step: &str, groups: Vec<u32>, deadline_ms: i64, body: Value) {
+    let vote = vote_in(g, step, groups, deadline_ms, body).await;
+    assert_eq!(vote["vote"], "yes", "{vote}");
+}
+
+/// What group `g` votes on its part of step `step`.
+async fn vote_in(
+    g: &dyn Rsm,
+    step: &str,
+    groups: Vec<u32>,
+    deadline_ms: i64,
+    body: Value,
+) -> Value {
     let out = g
         .transaction(
             ReqCtx {
@@ -2092,7 +2604,7 @@ async fn prepare_in(g: &dyn Rsm, step: &str, groups: Vec<u32>, deadline_ms: i64,
         )
         .await
         .expect("prepare");
-    assert_eq!(parse(&out.body)["vote"], "yes", "{}", out.body);
+    parse(&out.body)
 }
 
 /// The finish of step `step` in group `g`, as decided.

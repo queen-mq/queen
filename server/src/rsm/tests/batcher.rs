@@ -35,8 +35,14 @@ use crate::rsm::batcher::{
 };
 use crate::rsm::dedup::DedupFront;
 use crate::rsm::effect::Effect;
-use crate::rsm::entry::{decode_entry, Outcome, PushVerdict};
-use crate::rsm::planner::{EffectsCommand, PlanConfig, PushCommand};
+use crate::rsm::entry::{
+    decode_entry, KvOpOutcome, KvPrecondition, KvReason, Outcome, PushVerdict,
+};
+use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+use crate::rsm::planner::cross::VOTE_NO;
+use crate::rsm::planner::kv::parse_ops;
+use crate::rsm::planner::txn::TxnCommand;
+use crate::rsm::planner::{EffectsCommand, NoCause, PlanConfig, PushCommand};
 use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::fake::{FakeReplicator, Step};
 use crate::rsm::replicator::local::{LocalReplicator, NoWaker, OpenConfig};
@@ -45,14 +51,15 @@ use crate::rsm::replicator::{
     AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
     Replicator, Role,
 };
-use crate::rsm::store::{HeedStore, Store, TypedReads};
+use crate::rsm::store::{meta, HeedStore, Store, TypedReads, TypedWrites, Writes};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use serde_json::json;
 use tokio::sync::{oneshot, watch};
 
 use super::apply::{cfg, store_opts};
-use super::planner_harness::{cursor_row, item, qcfg, rid, TENANT};
+use super::planner_harness::{cursor_row, item, qcfg, rid, txn, TENANT};
 use super::stale_leader::{claim, until};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -711,6 +718,120 @@ async fn an_entry_that_timed_out_and_was_never_logged_holds_nothing() {
     .await;
     assert_eq!(done(&retry).1, Some(1), "{retry:?}");
     fx.close().await;
+}
+
+/// The prepare of a step's part that writes `jepsen/<key>` only when no row is
+/// there.
+fn prepare_claim(id: u64, key: &str) -> Command {
+    let ops = json!([{
+        "op": "put", "ns": "jepsen", "key": key, "value": "second",
+        "forever": true, "expect": 0, "required": true
+    }]);
+    let max = crate::rsm::planner::kv::MAX_VALUE_BYTES_DEFAULT;
+    let ops = parse_ops(ops.as_array().expect("ops"), TENANT, true, 511, max);
+    let part = TxnCommand {
+        kv: ops.expect("valid ops"),
+        ..txn(id)
+    };
+    let hour = Duration::from_secs(3_600);
+    let deadline = std::time::SystemTime::now() + hour;
+    let deadline = deadline.duration_since(std::time::UNIX_EPOCH);
+    Command::Catalog(CatalogCommand {
+        request_id: rid(id),
+        tenant: TENANT.into(),
+        op: CatalogOp::CrossPrepare {
+            step: "01a29300-0000-7000-8000-000000000001".into(),
+            body: "{}".into(),
+            cmd: postcard::to_allocvec(&part).expect("a part"),
+            deadline_us: deadline.expect("clock").as_micros() as i64,
+            groups: vec![0, 1],
+            decider: None,
+        },
+    })
+}
+
+/// A step's part that cannot commit because of a write in flight is told so
+/// once that write is committed. When the entry of the write fails, or nobody
+/// knows what became of it, the part is to be judged again: its caller reads
+/// "the row exists" as "this is done", and acks the message it works on.
+/// Until 2026-12-30 the refusal went out at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steps_no_waits_for_the_entry_it_was_judged_on() {
+    let slow = Duration::from_millis(300);
+    let lost = ProposeError::NotLeader { hint: None };
+    // In one entry with the write, or planned while that entry is in flight.
+    for together in [true, false] {
+        for (what, entry) in [
+            ("committed", Step::After(slow)),
+            ("lost", Step::FailAfter(slow, lost.clone())),
+            ("timed out", Step::Timeout),
+        ] {
+            let at = format!("{what}, together: {together}");
+            let mut cfg = small_pipeline(4, 400);
+            if together {
+                (cfg.pipeline, cfg.batch_max_cmds) = (1, 8);
+            }
+            let fx = FakeFixture::open("no-waits", cfg);
+            {
+                let mut w = fx._store.write().expect("write");
+                let version = u32::from(crate::rsm::effect::VERSION_10);
+                w.set_meta_u32(meta::CLUSTER_VERSION, version).expect("set");
+                w.commit().expect("commit");
+            }
+
+            let (claim, mut first) = Submission::new(claim(1, "done", "first"));
+            let (part, mut no) = Submission::new(prepare_claim(2, "done"));
+            if together {
+                // The one place in the pipeline is taken: both wait, and the
+                // next cycle takes both.
+                fx.fake.push_step(Step::After(Duration::from_millis(100)));
+                let (ahead, _) = Submission::new(push(3, "q", "p0", &["a"]));
+                fx.tx.send(ahead).await.expect("send");
+                until("the entry ahead", || fx.fake.proposal_count() == 1).await;
+                fx.fake.push_step(entry);
+                fx.tx.send(claim).await.expect("send");
+                fx.tx.send(part).await.expect("send");
+                until("the claim's entry", || fx.fake.proposal_count() == 2).await;
+            } else {
+                fx.fake.push_step(entry);
+                fx.tx.send(claim).await.expect("send");
+                until("the claim's entry", || fx.fake.proposal_count() == 1).await;
+                fx.tx.send(part).await.expect("send");
+            }
+            let early = tokio::time::timeout(Duration::from_millis(100), &mut no).await;
+            assert!(early.is_err(), "{at}: before its entry: {early:?}");
+            assert!(first.try_recv().is_err(), "{at}: the entry is in flight");
+
+            let limit = Duration::from_secs(10);
+            let first = tokio::time::timeout(limit, first).await;
+            let first = first.expect("answered").expect("reply");
+            let no = tokio::time::timeout(limit, no).await;
+            let Reply::Refused(no) = no.expect("answered").expect("reply") else {
+                panic!("{at}: not refused");
+            };
+            if what == "committed" {
+                let Outcome::Kv(claimed) = done(&first).0 else {
+                    panic!("{at}: {first:?}");
+                };
+                let KvOpOutcome::Write(row) = &claimed.results[0] else {
+                    panic!("{at}: {claimed:?}");
+                };
+                let exists = NoCause::Lost(KvPrecondition {
+                    index: 0,
+                    reason: KvReason::Exists,
+                    version: row.version,
+                    value: Some(b"\"first\"".to_vec()),
+                });
+                assert_eq!((no.code.as_str(), no.retryable), (VOTE_NO, false), "{at}");
+                assert_eq!(no.cause.as_deref(), Some(&exists), "{at}");
+            } else {
+                assert!(matches!(first, Reply::Retry { .. }), "{at}: {first:?}");
+                let told = (no.code.as_str(), no.retryable, no.cause);
+                assert_eq!(told, ("unavailable", true, None), "{at}");
+            }
+            fx.close().await;
+        }
+    }
 }
 
 /// A driver that dropped its pipeline on `NotLeader` waits for the role watch

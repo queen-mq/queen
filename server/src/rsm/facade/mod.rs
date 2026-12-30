@@ -323,7 +323,11 @@ pub struct ReqCtx {
 /// What the group router asks of a group for a step across namespaces.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CrossRole {
-    /// Judge the part and hold its keys: answered `{"vote": "yes"|"no"}`.
+    /// Judge the part and hold its keys: answered `{"vote": "yes"|"no"}`. A NO
+    /// has its `reason` and `error`. When the part cannot commit it also has
+    /// `answer`, what one sub-cluster answers the whole transaction for it (its
+    /// `failedIndex` counts in the part), and for a KV condition that does not
+    /// hold `kvKey`, its namespace and key.
     /// `groups`: every group of the step, kept with the part, so whoever
     /// finishes it (the router, or the resolver when the router is gone) can
     /// tell when the whole step is done.

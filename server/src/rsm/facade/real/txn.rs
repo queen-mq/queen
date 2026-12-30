@@ -38,7 +38,7 @@ use crate::rsm::planner::positions::{parse_position_ops, PositionOp};
 use crate::rsm::planner::timers::{
     any_headers, check_payloads, parse_timer_ops, TimerOp, PAYLOAD_NOT_JSON,
 };
-use crate::rsm::planner::{AckStatus, AckTarget, Links, PushCommand, PushItem};
+use crate::rsm::planner::{AckStatus, AckTarget, Links, NoCause, PushCommand, PushItem};
 use crate::rsm::qlog::codec;
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::store::{HeedStore, Store, TypedReads};
@@ -241,23 +241,11 @@ impl RaftFacade {
                 reason,
                 error,
                 code,
-            }) => {
-                let mut body = json!({
-                    "transactionId": txn_id,
-                    "success": false,
-                    "reason": reason,
-                    "error": error,
-                    "results": [],
-                });
-                if let Some(code) = code {
-                    body["code"] = json!(code);
-                }
-                Ok(TxnOut {
-                    status,
-                    committed: false,
-                    body: body.to_string(),
-                })
-            }
+            }) => Ok(TxnOut {
+                status,
+                committed: false,
+                body: verdict(&txn_id, &reason, &error, code).to_string(),
+            }),
             Err(Stop::Error(e)) => Err(e),
         }
     }
@@ -370,7 +358,10 @@ impl RaftFacade {
         };
         let reply = match ctx.cross.clone() {
             None => self.submit(&ctx, Command::Transaction(cmd)).await?,
-            Some(role) => self.txn_part(&ctx, role, &cmd, raw, &body, txn_id).await?,
+            Some(role) => {
+                self.txn_part(&ctx, role, &cmd, at.kv, raw, &body, txn_id)
+                    .await?
+            }
         };
         let out = match reply {
             Reply::Done { outcome, .. } => TxnOutcome::from_outcome(&outcome).ok_or_else(|| {
@@ -388,7 +379,11 @@ impl RaftFacade {
             other => return Err(reply_error(other).into()),
         };
         if let Some(f) = &out.kv.failed {
-            return Err(Stop::Answer(kv_precondition(txn_id, &kv, f, at.kv)));
+            return Err(Stop::Answer(TxnOut {
+                status: 200,
+                committed: false,
+                body: kv_precondition(txn_id, &kv, f, at.kv).to_string(),
+            }));
         }
 
         // 4. The answer.
@@ -1186,18 +1181,21 @@ impl RaftFacade {
     /// One group's part of a step across namespaces (`planner/cross.rs`): the
     /// transaction travels inside the step's own command. A prepare is
     /// answered with its vote; a finish goes on as a transaction does, unless
-    /// there was nothing left to finish.
+    /// there was nothing left to finish. `kv_at`: the first ordinal of its KV
+    /// results ([`Riders`]).
+    #[allow(clippy::too_many_arguments)]
     async fn txn_part(
         &self,
         ctx: &ReqCtx,
         role: CrossRole,
         cmd: &TxnCommand,
+        kv_at: usize,
         raw: &[u8],
         body: &TxnBody<'_>,
         txn_id: &str,
     ) -> Result<Reply, Stop> {
         let acked: Vec<Pid> = cmd.acks.iter().map(|t| t.pid).collect();
-        let cmd = postcard::to_allocvec(cmd)
+        let bytes = postcard::to_allocvec(cmd)
             .map_err(|e| RsmError::Internal(format!("a step's part: {e}")))?;
         let submit = |op: CatalogOp| {
             let step = Command::Catalog(CatalogCommand {
@@ -1231,7 +1229,7 @@ impl RaftFacade {
                 let vote = match submit(CatalogOp::CrossPrepare {
                     step,
                     body,
-                    cmd,
+                    cmd: bytes,
                     deadline_us,
                     groups,
                     decider,
@@ -1241,11 +1239,28 @@ impl RaftFacade {
                     Reply::Done { .. } => json!({"vote": "yes"}),
                     Reply::Refused(r) if !r.retryable => {
                         self.unless_gone(ctx, &r.code, acked).await?;
-                        json!({
+                        let mut vote = json!({
                             "vote": "no",
                             "reason": r.code,
                             "error": r.message,
-                        })
+                        });
+                        // What one sub-cluster answers the whole transaction
+                        // for this, its index this part's.
+                        match r.cause.as_deref() {
+                            Some(NoCause::Refused { code, message }) => {
+                                vote["answer"] = verdict(txn_id, code, message, None);
+                            }
+                            Some(NoCause::Lost(f)) => {
+                                vote["answer"] = kv_precondition(txn_id, &cmd.kv, f, kv_at);
+                                let op = cmd.kv.get(f.index as usize);
+                                vote["kvKey"] = json!([
+                                    op.map_or("", KvOp::ns),
+                                    op.and_then(KvOp::key).unwrap_or(""),
+                                ]);
+                            }
+                            None => {}
+                        }
+                        vote
                     }
                     other => return Err(reply_error(other).into()),
                 };
@@ -1256,7 +1271,12 @@ impl RaftFacade {
                 }))
             }
             CrossRole::Finish { step, commit } => {
-                match submit(CatalogOp::CrossFinish { step, commit, cmd }).await? {
+                let finish = CatalogOp::CrossFinish {
+                    step,
+                    commit,
+                    cmd: bytes,
+                };
+                match submit(finish).await? {
                     // Nothing was prepared here, or it finished already.
                     Reply::Done {
                         outcome: Outcome::Empty,
@@ -1307,10 +1327,25 @@ impl Riders {
     }
 }
 
+/// The body of a bundle that wrote nothing ([`Stop::Verdict`]).
+fn verdict(txn_id: &str, reason: &str, error: &str, code: Option<&str>) -> Value {
+    let mut body = json!({
+        "transactionId": txn_id,
+        "success": false,
+        "reason": reason,
+        "error": error,
+        "results": [],
+    });
+    if let Some(code) = code {
+        body["code"] = json!(code);
+    }
+    body
+}
+
 /// A lost `required` KV precondition rolled the whole bundle back: 024's
 /// precondition body (failedIndex in the FLAT space, kvReason, version,
 /// value), HTTP 200.
-fn kv_precondition(txn_id: &str, ops: &[KvOp], failed: &KvPrecondition, kv_at: usize) -> TxnOut {
+fn kv_precondition(txn_id: &str, ops: &[KvOp], failed: &KvPrecondition, kv_at: usize) -> Value {
     let mut body = json!({
         "transactionId": txn_id,
         "success": false,
@@ -1330,11 +1365,7 @@ fn kv_precondition(txn_id: &str, ops: &[KvOp], failed: &KvPrecondition, kv_at: u
         body["version"] = field("version");
         body["value"] = field("value");
     }
-    TxnOut {
-        status: 200,
-        committed: false,
-        body: body.to_string(),
-    }
+    body
 }
 
 /// The results of a KV rider that reads: rendered by apply at the

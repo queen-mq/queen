@@ -961,7 +961,10 @@ async fn a_step_sent_where_its_namespace_was_is_told_where_it_went() {
     )
     .await
     .expect("an answer");
+    // It can pass where the namespace is now: no reason that a caller is told.
     assert_eq!(vote["vote"], "no", "{vote}");
+    assert_eq!(vote["reason"], "cross_vote_busy", "{vote}");
+    assert_eq!(vote.get("answer"), None, "{vote}");
     let w = WrongGroup::parse(vote["error"].as_str().unwrap_or("")).expect("a wrong-group NO");
     assert_eq!(w.group, 1, "{vote}");
     close(gs).await;

@@ -734,7 +734,9 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                 // leadership.
                 if let Some(e) = self.inflight.iter_mut().rev().find(|e| e.index == index) {
                     s.asked.extend(e.waiters.drain(..).map(|w| match w {
-                        Waiter::Command { reply, .. } | Waiter::Fixed { reply, .. } => reply,
+                        Waiter::Command { reply, .. }
+                        | Waiter::Fixed { reply, .. }
+                        | Waiter::Refused { reply, .. } => reply,
                     }));
                 }
             }

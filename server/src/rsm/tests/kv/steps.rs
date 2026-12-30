@@ -10,6 +10,7 @@ use super::*;
 use crate::rsm::batcher::TxnOutcome;
 use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
 use crate::rsm::planner::txn::TxnCommand;
+use crate::rsm::planner::{cross, NoCause};
 
 const STEP: &str = "01a29300-0000-7000-8000-000000000001";
 
@@ -168,4 +169,66 @@ fn the_sweep_comes_back_to_a_key_a_step_held() {
     };
     assert_eq!(swept(0), ["free"]);
     assert_eq!(swept(2), ["held"]);
+}
+
+/// A part whose `required` condition does not hold is refused with the
+/// condition: which op of the part lost it, why, and what the row is, as one
+/// sub-cluster answers a whole transaction. Until 2026-12-30 the refusal had a
+/// sentence only. A key another step holds is busy, which says nothing of the
+/// row.
+#[test]
+fn a_prepares_no_names_the_condition_that_lost() {
+    let mut c = cell("kv-step-lost");
+    let seeded = results(
+        &mut c,
+        2,
+        json!([
+            {"op":"put","ns":"s","key":"a","value":1,"ttlSeconds":600},
+            {"op":"put","ns":"s","key":"b","value":{"owner":"w2"},"ttlSeconds":600},
+        ]),
+    );
+    let asked = |c: &mut Cell, step_id: &str, ops: Value| {
+        let op = CatalogOp::CrossPrepare {
+            step: step_id.into(),
+            body: "{}".into(),
+            cmd: part(&ops),
+            deadline_us: c.now() + 3_600 * SEC,
+            groups: vec![0, 1],
+            decider: Some(1),
+        };
+        let cycle = c.run(&[step(903, op)]);
+        assert!(!cycle.logged, "a refusal writes nothing");
+        cycle.plan(0).clone()
+    };
+    let ops = json!([
+        {"op":"put","ns":"s","key":"a","value":2,"ttlSeconds":600},
+        {"op":"put","ns":"s","key":"b","value":3,"ttlSeconds":600,
+         "expect":version(&seeded[0]),"required":true},
+    ]);
+    match asked(&mut c, STEP, ops) {
+        Ok(Plan::Refused(r)) => {
+            assert_eq!(r.code, cross::VOTE_NO);
+            assert_eq!(
+                r.message,
+                "kv_precondition: a required KV precondition does not hold"
+            );
+            let lost = KvPrecondition {
+                index: 1,
+                reason: KvReason::Version,
+                version: version(&seeded[1]),
+                value: Some(br#"{"owner":"w2"}"#.to_vec()),
+            };
+            assert_eq!(r.cause.as_deref(), Some(&NoCause::Lost(lost)));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let holds = json!([{"op":"put","ns":"s","key":"b","value":4,"ttlSeconds":600}]);
+    prepare(&mut c, &holds);
+    let ops = json!([{"op":"put","ns":"s","key":"b","value":5,"ttlSeconds":600,
+                      "expect":777_777,"required":true}]);
+    match asked(&mut c, "01a29300-0000-7000-8000-000000000002", ops) {
+        Err(r) => assert_eq!((r.code.as_str(), r.cause), (cross::VOTE_BUSY, None)),
+        other => panic!("{other:?}"),
+    }
 }
