@@ -222,8 +222,9 @@ pub const FEED_GONE: &str = "feed_position_gone";
 /// was never one.
 pub const UNKNOWN_PARTITION: &str = "unknown_partition";
 
-/// The refusal of an atomic call (a KV call, a timer call, a transaction) whose
-/// objects live in more than one group. Phase 3 of the plan lifts it.
+/// The refusal of a call whose objects live in more than one sub-cluster: a KV
+/// call, a timer call, a stream whose queues do, or a feed that names or selects
+/// such queues.
 pub const CROSS_NAMESPACE: &str = "cross_namespace";
 
 /// Whether `name` may name a declared namespace: a KV namespace's characters

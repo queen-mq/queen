@@ -28,6 +28,13 @@
 //! Until 2026-12-29 the number was taken for a place in the new group's log:
 //! messages were skipped or read twice, without an error.
 //!
+//! A read is of one sub-cluster. A call that names neither a namespace nor its
+//! queues, or picks them by a pattern, is read in the tenant's home, and is
+//! refused when it selects a queue that lives elsewhere ([`Around`]). Until
+//! 2026-12-30 the page left that queue out and said "caught up": when a
+//! namespace left the home, a reader of everything passed over the messages it
+//! had not read yet, without an error.
+//!
 //! The leader of a cluster never serves it. A node that leads the tenant's
 //! raft group answers 421 with the followers to ask instead, so the only work
 //! a reader costs the leader is that answer. `QUEEN_FEED_ON_LEADER=true` lifts
@@ -43,8 +50,12 @@ use serde_json::{json, Value};
 use super::json_out::{push_payload, push_str};
 use super::{read_error, ApiOut, RaftFacade, ReqCtx, RsmError};
 use crate::frames::{unpack_frames_ref, uuid_bytes_to_string};
-use crate::namespaces::{WrongGroup, DEFAULT, FEED_BEFORE, FEED_GONE, WRONG_GROUP};
+use crate::namespaces::{
+    GroupPlace, QueueRow, WrongGroup, CATALOG_KV_NS, CROSS_NAMESPACE, DEFAULT, FEED_BEFORE,
+    FEED_GONE, WRONG_GROUP,
+};
 use crate::obs::panic_policy::LockExt;
+use crate::rsm::lives::{lives_in, Lives};
 use crate::rsm::moving::{FeedEnd, FeedNumbers, OwnerState, FEED_MARGIN};
 use crate::rsm::owner::namespace_of_config;
 use crate::rsm::planner::catalog::owner_row_committed;
@@ -112,7 +123,9 @@ struct FeedBody {
     #[serde(default)]
     queues: Option<Vec<String>>,
     /// Scope the feed to queues belonging to this Queen namespace (optional).
-    /// Omitted or empty reads every queue of the tenant on this sub-cluster.
+    /// Omitted or empty reads every queue of the tenant that `queues` selects,
+    /// and is refused (`cross_namespace`) when one of them lives in another
+    /// sub-cluster.
     #[serde(default)]
     namespace: Option<String>,
     #[serde(default)]
@@ -168,7 +181,8 @@ struct Asked {
     mixed: bool,
     /// The namespace was given away, and the whole copy of it is still here.
     kept: Option<FeedEnd>,
-    /// The namespaces the queues it names are in.
+    /// The namespaces the queues it names are in; the home for one without a
+    /// row of its own.
     spaces: Vec<String>,
 }
 
@@ -186,7 +200,11 @@ impl Asked {
             None => {
                 for q in ask.named() {
                     if let Some(cfg) = r.queue(tenant, q)? {
-                        spaces.push(namespace_of_config(&cfg).to_string());
+                        let ns = namespace_of_config(&cfg);
+                        // One without a row of its own is a part of the home:
+                        // a pattern beside the name selects in all of it.
+                        let own = owner_row_committed(r, tenant, ns)?.is_some();
+                        spaces.push(if own { ns } else { DEFAULT }.to_string());
                     }
                 }
             }
@@ -249,6 +267,93 @@ impl Asked {
     }
 }
 
+/// What is around a call that picks its queues by a pattern, or reads all of
+/// them: where the tenant's namespaces live, and what the call selects that a
+/// read here would leave out.
+struct Around {
+    lives: Vec<Lives>,
+    /// The tenant's home lives here.
+    home: bool,
+    /// The first queue that would be left out, and its namespace.
+    outside: Option<(String, String)>,
+}
+
+impl Around {
+    fn read<R: Reads + ?Sized>(
+        r: &R,
+        place: &GroupPlace,
+        tenant: &str,
+        ask: &FeedAsk,
+    ) -> crate::rsm::store::Result<Around> {
+        // The `ns/` rows first, the `q/` rows after them: the entry by which a
+        // namespace leaves writes the rows of its queues before its own, and
+        // rows are read live.
+        let lives = lives_in(r, place, tenant)?;
+        let home = lives.iter().any(|l| l.namespace.is_empty() && l.here);
+        let outside = {
+            // The copy that a home left behind leaves out every namespace with
+            // a row of its own (`Asked::keeps`), also one that lives here.
+            let away: HashSet<&str> = lives
+                .iter()
+                .filter(|l| !l.namespace.is_empty() && !(home && l.here))
+                .map(|l| l.namespace.as_str())
+                .collect();
+            match away.is_empty() {
+                true => None,
+                false => Around::first_of(r, tenant, ask, &away)?,
+            }
+        };
+        Ok(Around {
+            lives,
+            home,
+            outside,
+        })
+    }
+
+    /// The first queue that `ask` selects in one of the namespaces `away`, by
+    /// the home's list of names, with its namespace. A queue is in that list
+    /// before it is made in another sub-cluster, and until it is gone.
+    fn first_of<R: Reads + ?Sized>(
+        r: &R,
+        tenant: &str,
+        ask: &FeedAsk,
+        away: &HashSet<&str>,
+    ) -> crate::rsm::store::Result<Option<(String, String)>> {
+        let mut found = None;
+        r.scan_kv(
+            tenant,
+            CATALOG_KV_NS,
+            "q/",
+            None,
+            usize::MAX,
+            &mut |key, row| {
+                let Some(q) = key.strip_prefix("q/") else {
+                    return true;
+                };
+                if crate::rsm::route::is_hidden(q) || !ask.selects_queue(q) {
+                    return true;
+                }
+                let of = serde_json::from_slice::<Value>(&row.value)
+                    .ok()
+                    .and_then(|v| QueueRow::from_json(&v));
+                found = of
+                    .filter(|of| away.contains(of.namespace.as_str()))
+                    .map(|of| (q.to_string(), of.namespace));
+                found.is_none()
+            },
+        )?;
+        Ok(found)
+    }
+}
+
+/// The refusal of a call that selects queues of more than one sub-cluster.
+fn crosses(message: String) -> RsmError {
+    RsmError::Rejected {
+        code: CROSS_NAMESPACE.to_string(),
+        message,
+    }
+}
+
 /// Where in this group's log a call reads, and by which numbers it answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FeedAt {
@@ -257,6 +362,9 @@ struct FeedAt {
     start: Start,
     /// Read from the copy of a namespace that was given away, up to here.
     kept: Option<FeedEnd>,
+    /// Where the tenant's namespaces lived when a call by a pattern was judged
+    /// ([`Around`]); empty for any other call.
+    lives: Vec<Lives>,
 }
 
 impl FeedAt {
@@ -287,6 +395,9 @@ struct FeedAsk {
     max_bytes: usize,
     max_records: usize,
     shard: Option<Shard>,
+    /// It reads nothing, and only asks where the home's log is: a 2.x SDK sends
+    /// it when a stream starts, whatever queues the stream names.
+    position_only: bool,
 }
 
 impl FeedAsk {
@@ -294,6 +405,17 @@ impl FeedAsk {
     fn named(&self) -> impl Iterator<Item = &str> {
         let patterns = self.patterns.iter().flatten().map(String::as_str);
         patterns.filter(|p| !p.contains(['*', '?']))
+    }
+
+    /// Whether the call picks queues by a pattern, or reads all of them,
+    /// without a namespace: it selects among the queues of the tenant's home.
+    fn by_pattern(&self) -> bool {
+        self.namespace.is_none()
+            && !self.position_only
+            && self
+                .patterns
+                .as_ref()
+                .is_none_or(|p| p.iter().any(|p| p.contains(['*', '?'])))
     }
 }
 
@@ -438,6 +560,8 @@ impl FeedAsk {
                 })
             }
         };
+        let position_only =
+            start == Start::Now && wait == 0 && namespace.is_none() && patterns.is_none();
         Ok((
             FeedAsk {
                 start,
@@ -449,6 +573,7 @@ impl FeedAsk {
                 max_bytes,
                 max_records,
                 shard,
+                position_only,
             },
             wait,
         ))
@@ -1313,6 +1438,15 @@ impl RaftFacade {
         TEST_INDEX_SLOTS.store(n, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Where a call with `body` is read here now, to be compared with another
+    /// moment (tests).
+    #[cfg(test)]
+    pub(crate) async fn feed_judged_for_test(&self, ctx: ReqCtx, body: Value) -> String {
+        let body = serde_json::from_value(body).expect("a body");
+        let (ask, _) = FeedAsk::from_body(body).expect("a call");
+        format!("{:?}", self.feed_judged(&ctx, &ask).await)
+    }
+
     /// The followers a feed read goes to instead of this node: every other
     /// member of the cluster, when this node leads the tenant's raft group and
     /// the leader does not serve the feed (`QUEEN_FEED_ON_LEADER`). Empty when
@@ -1395,8 +1529,8 @@ impl RaftFacade {
     }
 
     /// `Ok` when this group serves the namespace and the queues `ask` names,
-    /// and the tenant's home when it names neither. A pattern names none: it
-    /// selects among the queues that are here.
+    /// and the tenant's home when it names neither. A pattern names none:
+    /// [`Around`] says whether it selects a queue that is not here.
     fn serves_feed(&self, ctx: &ReqCtx, ask: &FeedAsk) -> Result<(), RsmError> {
         match ask.namespace.as_deref().filter(|ns| !ns.is_empty()) {
             Some(ns) => self.serves_namespace(ctx, ns)?,
@@ -1407,8 +1541,33 @@ impl RaftFacade {
     }
 
     /// Where `ask` is read here, by the rows as they are now, or the refusal
-    /// that says where it is.
-    fn feed_at(&self, ctx: &ReqCtx, ask: &FeedAsk) -> Result<FeedAt, RsmError> {
+    /// that says where it is, or that no sub-cluster has all of it.
+    async fn feed_judged(&self, ctx: &ReqCtx, ask: &FeedAsk) -> Result<FeedAt, RsmError> {
+        let around = match ask.by_pattern() {
+            true => Some(self.around(&ctx.tenant, ask).await?),
+            false => None,
+        };
+        self.feed_at(ctx, ask, around.as_ref())
+    }
+
+    /// [`Around`] for `ask`, by this node's own copy.
+    async fn around(&self, tenant: &str, ask: &FeedAsk) -> Result<Around, RsmError> {
+        let (store, place) = (self.store.clone(), self.place.clone());
+        let (tenant, ask) = (tenant.to_string(), ask.clone());
+        let read = move || store.read(|r| Around::read(r, &place, &tenant, &ask));
+        tokio::task::spawn_blocking(read)
+            .await
+            .map_err(|e| RsmError::Internal(format!("where a feed's queues live: {e}")))?
+            .map_err(read_error)
+    }
+
+    /// [`Self::feed_judged`] with what is `around` a call by a pattern.
+    fn feed_at(
+        &self,
+        ctx: &ReqCtx,
+        ask: &FeedAsk,
+        around: Option<&Around>,
+    ) -> Result<FeedAt, RsmError> {
         let asked = self
             .store
             .read(|r| Asked::read(r, &ctx.tenant, ask))
@@ -1420,11 +1579,33 @@ impl RaftFacade {
             }
             Err(e) => return Err(e),
         };
+        if let (None, Some(a)) = (&away, around) {
+            // By the rows: once the router has read the catalog
+            // (`ReqCtx::placed_here`), `serves_namespace` says `Ok` of a home
+            // that is not here.
+            if !a.home && ask.named().next().is_some() {
+                return Err(crosses(
+                    "a pattern without `namespace` is looked up in the tenant's home sub-cluster, \
+                     and the queues this call names live in another one: give `namespace` too, or \
+                     name every queue in full"
+                        .to_string(),
+                ));
+            }
+            if let Some((q, ns)) = &a.outside {
+                return Err(crosses(format!(
+                    "queue {q} of namespace {ns} lives in another sub-cluster, and a feed reads \
+                     one sub-cluster: this call selects it and would pass over its messages. Send \
+                     one call for each namespace, with `namespace`, or name in `queues` only \
+                     queues of one sub-cluster"
+                )));
+            }
+        }
         let n = &asked.numbers;
         let at = |start, kept| FeedAt {
             asked: asked.clone(),
             start,
             kept,
+            lives: around.map(|a| a.lives.clone()).unwrap_or_default(),
         };
         let Start::At(p) = ask.start else {
             return away.map_or(Ok(at(ask.start, None)), Err);
@@ -1469,7 +1650,21 @@ impl RaftFacade {
             };
         match (away, asked.kept) {
             (None, _) => Ok(at(Start::At(seq), None)),
-            (Some(_), Some(end)) if p < end.position => Ok(at(Start::At(seq), Some(end))),
+            (Some(e), Some(end)) if p < end.position => match around {
+                // The copy is of one namespace, not of the home that a pattern
+                // is looked up in.
+                Some(_) if asked.spaces != [DEFAULT] => Err(e),
+                Some(Around {
+                    outside: Some((q, ns)),
+                    ..
+                }) => Err(crosses(format!(
+                    "position {p} is from before the tenant's home moved to another sub-cluster, \
+                     and queue {q} of namespace {ns} did not move with it: read on from here with \
+                     one call for each namespace, with `namespace`, or name in `queues` only \
+                     queues of the home"
+                ))),
+                _ => Ok(at(Start::At(seq), Some(end))),
+            },
             (Some(e), _) => Err(e),
         }
     }
@@ -1491,11 +1686,30 @@ impl RaftFacade {
         let mut watch: Option<crate::notify::PartitionWatch> = None;
         // The last empty page: what a re-read that gets no slot answers.
         let mut last: Option<String> = None;
+        let mut up_to_date = false;
         loop {
-            let at = match self.feed_at(&ctx, &ask) {
+            let at = match self.feed_judged(&ctx, &ask).await {
                 Ok(at) => at,
-                // A move ended the wait: the next call reads where it went.
-                Err(refused) => return last.map(|json| ApiOut::json(200, json)).ok_or(refused),
+                Err(refused) => {
+                    // A move ended the wait: the next call reads where it went.
+                    if let Some(json) = last {
+                        return Ok(ApiOut::json(200, json));
+                    }
+                    // A reader stops at `cross_namespace` for good. So a node
+                    // that may be behind does not say it by its rows alone: the
+                    // queue can have come home, or be deleted, since. It
+                    // catches up, and judges once more.
+                    let elsewhere = match &refused {
+                        RsmError::Rejected { code, .. } => code == CROSS_NAMESPACE,
+                        _ => false,
+                    };
+                    if up_to_date || !elsewhere {
+                        return Err(refused);
+                    }
+                    self.linearizable(&ctx).await?;
+                    up_to_date = true;
+                    continue;
+                }
             };
             // After it: a leader says too that another group has the feed. Its
             // followers would, and a reader would go from one to the other. A
@@ -1549,7 +1763,7 @@ impl RaftFacade {
             };
             // The rows are read live: a move that ended while they were read
             // took queues out of the page, and the page would pass them over.
-            if self.feed_at(&ctx, &ask).ok().as_ref() != Some(&at) {
+            if self.feed_judged(&ctx, &ask).await.ok().as_ref() != Some(&at) {
                 continue;
             }
             let now = Instant::now();
@@ -1607,6 +1821,7 @@ fn watch_keys(tenant: &str, ask: &FeedAsk, selected: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rsm::store::{Keyspace, Result as StoreResult};
 
     #[test]
     fn glob_matches_like_a_shell() {
@@ -1841,6 +2056,158 @@ mod tests {
             watch_keys("t", &c, &["orders".to_string()]),
             vec![key("orders")]
         );
+    }
+
+    /// Only a call that selects among the queues of the home is judged by all
+    /// that is around it. The one that asks for a place alone is not: a 2.x SDK
+    /// sends it for a stream of any queues.
+    #[test]
+    fn which_calls_pick_queues_by_a_pattern() {
+        for (body, by_pattern, position_only) in [
+            (json!({}), false, true),
+            (json!({"from": "now"}), false, true),
+            (json!({"from": "now", "maxWaitMs": 0}), false, true),
+            (json!({"from": "now", "maxWaitMs": 1}), true, false),
+            (json!({"from": "now", "queues": ["*"]}), true, false),
+            (json!({"from": "earliest"}), true, false),
+            (json!({"from": 1}), true, false),
+            (json!({"from": 1, "namespace": ""}), true, false),
+            (json!({"from": 1, "queues": ["a*"]}), true, false),
+            (json!({"from": 1, "queues": ["a", "b?"]}), true, false),
+            (json!({"from": 1, "queues": ["a", "b"]}), false, false),
+            (json!({"from": "now", "queues": ["a"]}), false, false),
+            (json!({"from": 1, "namespace": "x"}), false, false),
+            (
+                json!({"from": 1, "namespace": "x", "queues": ["a*"]}),
+                false,
+                false,
+            ),
+            (json!({"from": "now", "namespace": "x"}), false, false),
+        ] {
+            let a = shard_ask(body.clone()).unwrap();
+            assert_eq!(
+                (a.by_pattern(), a.position_only),
+                (by_pattern, position_only),
+                "{body}"
+            );
+        }
+    }
+
+    /// The catalog of a tenant as it is read live: `later` is written between
+    /// the first scan and the second.
+    #[derive(Default)]
+    struct Live {
+        rows: BTreeMap<Vec<u8>, Vec<u8>>,
+        later: BTreeMap<Vec<u8>, Vec<u8>>,
+        scans: std::cell::Cell<usize>,
+    }
+
+    /// A row of [`Live`].
+    fn row(key: &str, value: Value) -> (Vec<u8>, Vec<u8>) {
+        let row = crate::rsm::store::rows::KvRow {
+            value: value.to_string().into_bytes(),
+            version: 1,
+            expires_at_us: None,
+            created_at_us: 1,
+            updated_at_us: 1,
+        };
+        let key = crate::rsm::store::keys::kv("t", CATALOG_KV_NS, key);
+        (key, crate::rsm::store::rows::kv_encode(&row))
+    }
+
+    impl Reads for Live {
+        fn get_raw(&self, _: Keyspace, key: &[u8]) -> StoreResult<Option<&[u8]>> {
+            Ok(self.rows.get(key).map(Vec::as_slice))
+        }
+
+        fn max_key_len(&self) -> usize {
+            511
+        }
+
+        fn scan_raw(
+            &self,
+            _: Keyspace,
+            from: &[u8],
+            prefix: &[u8],
+            limit: usize,
+            cb: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+        ) -> StoreResult<usize> {
+            let mut now = self.rows.clone();
+            if self.scans.replace(self.scans.get() + 1) > 0 {
+                now.extend(self.later.clone());
+            }
+            let rows = now.iter().filter(|(k, _)| k.starts_with(prefix));
+            let mut n = 0;
+            for (k, v) in rows.filter(|(k, _)| k.as_slice() >= from).take(limit) {
+                n += 1;
+                if !cb(k, v) {
+                    break;
+                }
+            }
+            Ok(n)
+        }
+
+        fn scan_rev_raw(
+            &self,
+            _: Keyspace,
+            _: &[u8],
+            _: &[u8],
+            _: usize,
+            _: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+        ) -> StoreResult<usize> {
+            unreachable!("nothing here is read backwards")
+        }
+    }
+
+    /// The queue that a call with `queues` would leave out, and its namespace.
+    fn outside(r: &Live, queues: Value) -> Option<(String, String)> {
+        let ask = shard_ask(json!({"from": 1, "queues": queues})).unwrap();
+        let place = GroupPlace::single();
+        Around::read(r, &place, "t", &ask).unwrap().outside
+    }
+
+    #[test]
+    fn what_a_call_would_leave_out_is_a_queue_it_selects_elsewhere() {
+        let kept = crate::rsm::route::hidden_queue("invoices", "audit-it");
+        let r = Live {
+            rows: BTreeMap::from([
+                row("ns/billing", json!({"group": 1})),
+                row("ns/post", json!({"group": 0})),
+                row(&format!("q/{kept}"), json!({"namespace": "billing"})),
+                row("q/invoices", json!({"namespace": "billing"})),
+                row("q/letters", json!({"namespace": "post"})),
+            ]),
+            ..Live::default()
+        };
+        let invoices = Some(("invoices".to_string(), "billing".to_string()));
+        assert_eq!(outside(&r, json!(null)), invoices);
+        assert_eq!(outside(&r, json!(["orders", "inv*"])), invoices);
+        assert_eq!(outside(&r, json!(["orders", "let*"])), None);
+        // The queue that a filtered group reads is nobody's to name, and never
+        // in a feed.
+        assert!(glob_match("*-it", &kept));
+        assert_eq!(outside(&r, json!(["*-it"])), None);
+    }
+
+    /// `billing` leaves while the rows are read. The entry by which it leaves
+    /// writes the names of its queues, and then its own row: who sees that it is
+    /// gone sees what is gone with it.
+    #[test]
+    fn a_namespace_is_not_seen_to_be_gone_without_its_queues() {
+        let r = Live {
+            later: BTreeMap::from([
+                row("ns/billing", json!({"group": 1})),
+                row("q/invoices", json!({"namespace": "billing"})),
+            ]),
+            ..Live::default()
+        };
+        let ask = shard_ask(json!({"from": 1})).unwrap();
+        for _ in 0..2 {
+            let around = Around::read(&r, &GroupPlace::single(), "t", &ask).unwrap();
+            let gone = around.lives.iter().any(|l| l.namespace == "billing");
+            assert_eq!(gone, around.outside.is_some(), "{:?}", around.lives);
+        }
+        assert_eq!(r.scans.get(), 3, "before it left, and after");
     }
 
     #[test]

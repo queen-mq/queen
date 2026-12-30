@@ -1546,14 +1546,15 @@ async fn feed_page(nodes: &[Node], first: usize, known: &mut Vec<usize>, from: &
     panic!("from {from}, first node {first}: every node asked is a leader: {known:?}");
 }
 
+/// Two sub-clusters: no node has both groups.
+const APART: [&[u64]; 2] = [&[1, 2], &[3, 4]];
+
 /// A feed is read from followers, also from the copy that a move left in the
 /// sub-cluster the namespace came from. Whichever node a reader begins at, it
 /// gets every message once: no leader sends it to followers that would send it
 /// back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn followers_serve_a_feed_through_a_move_whichever_node_is_asked() {
-    /// Two sub-clusters: no node has both groups.
-    const APART: [&[u64]; 2] = [&[1, 2], &[3, 4]];
     let _one = ONE_AT_A_TIME.lock().await;
     a_feed_through_a_move(&MEMBERS).await;
     a_feed_through_a_move(&APART).await;
@@ -1641,6 +1642,88 @@ async fn a_feed_through_a_move(members: &'static [&'static [u64]]) {
         }
         assert_eq!(*seen, (0..20).collect::<Vec<_>>(), "node {first}");
     }
+    close(nodes).await;
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// `orders` is in the tenant's home, `invoices` in a namespace placed in the
+/// other sub-cluster. A feed of both is refused by every node, whatever it
+/// runs: a follower of the home, a node without a member of it, and the home's
+/// leader, which sends nobody to its followers for that.
+///
+/// A reader stops at this refusal. So a follower that is behind does not give
+/// it for a queue that is deleted by now: it waits until it knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_feed_over_two_sub_clusters_is_refused_whichever_node_is_asked() {
+    use super::apply_held::ApplyHeld;
+    use crate::rsm::facade::RsmError;
+    use crate::rsm::store::TypedReads;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, _) = open_cluster_in(false, &APART).await;
+    let r = &nodes[0].router;
+    place(r, "billing", 1).await;
+    configure_through(r, json!({"queue": "invoices", "namespace": "billing"})).await;
+    let items = json!([item("orders", 1, "t1"), item("invoices", 2, "t2")]);
+    for one in items.as_array().expect("items") {
+        let out = push(r, json!([one])).await;
+        assert_eq!(out[0]["status"], "queued", "{out:?}");
+    }
+    let leader = leading(&nodes, 0).await;
+    let follower = 1 - leader;
+    let home = |n: usize| nodes[n].local[0].clone().expect("a member of the home");
+    let lists = |n: usize| {
+        let row =
+            home(n).with_store_for_test(|r| r.kv(TENANT, namespaces::CATALOG_KV_NS, "q/invoices"));
+        row.is_some()
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while !(lists(leader) && lists(follower)) {
+        assert!(Instant::now() < end, "a member of the home is behind");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ask = |n: usize| {
+        let body = json!({"from": "earliest"}).to_string().into_bytes();
+        let ask = ApiReq {
+            method: "POST".into(),
+            path: "/api/v1/feed".into(),
+            query: None,
+            body,
+        };
+        api_until_answered(&nodes[n].router, ctx(), ask)
+    };
+    for n in 0..nodes.len() {
+        match ask(n).await {
+            Err(RsmError::Rejected { code, message }) => {
+                assert_eq!(code, namespaces::CROSS_NAMESPACE, "node {n}: {message}");
+                assert!(message.contains("queue invoices"), "node {n}: {message}");
+            }
+            other => panic!("node {n}, the home's leader is {leader}: {other:?}"),
+        }
+    }
+
+    let held = ApplyHeld::new(&home(follower));
+    let queue = "/api/v1/resources/queues/invoices";
+    let gone = api(&nodes[leader].router, "DELETE", queue, None).await;
+    assert_eq!(gone.status, 200, "{}", gone.body);
+    let (behind, answer) = {
+        let mut asked = Box::pin(ask(follower));
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut asked).await;
+        let behind = lists(follower);
+        drop(held);
+        match early {
+            Ok(answer) => (behind, answer),
+            Err(_) => (behind, asked.await),
+        }
+    };
+    assert!(behind, "it did not know of the delete");
+    let page = answer.expect("nothing is elsewhere any more");
+    assert_eq!(page.status, 200, "{}", page.body);
+    let seen = parse(&page.body);
+    let seen = seen["entries"].as_array().expect("entries");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["queue"], "orders", "{seen:?}");
     close(nodes).await;
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);

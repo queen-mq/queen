@@ -948,7 +948,8 @@ impl GroupRouter {
 
     /// The one group of `queues`, and of namespace `ns`, or the refusal of a
     /// call that names objects of several ([`CROSS_NAMESPACE`]). The default
-    /// group for a call that names nothing.
+    /// group for a call that names nothing: of a feed, the tenant's home judges
+    /// whether all that it selects is there (`real/phase2/feed.rs`, `Around`).
     fn one_group(
         &self,
         cat: &Catalog,

@@ -5,10 +5,21 @@
 //! that said "caught up", and the reader skipped every message pushed until
 //! that log was as long. With a longer one it gave messages again, or skipped
 //! some of them. Both without an error.
+//!
+//! And a feed is of one sub-cluster. A call that selects queues of two is
+//! refused. Until 2026-12-30 one without a namespace that named no queue, or
+//! only patterns, was answered with the queues of the tenant's home, and a
+//! reader of everything passed over the messages of a namespace that left it.
 
+use super::restored_queues::{configure, place};
 use super::*;
+use crate::namespaces::{CROSS_NAMESPACE, FEED_GONE};
 use crate::rsm::facade::groups::GroupRouter;
+use crate::rsm::facade::ApiOut;
+use crate::rsm::planner::catalog::CatalogOp;
+use crate::rsm::store::TypedReads;
 use crate::rsm::tests::retry::api_until_answered;
+use std::ops::Range;
 use std::sync::Mutex;
 
 const PATH: &str = "/api/v1/feed";
@@ -21,16 +32,37 @@ fn router_of(gs: &[Arc<RaftFacade>]) -> GroupRouter {
     )
 }
 
+/// The last entry of its log that group `g` has applied.
+fn applied(g: &RaftFacade) -> u64 {
+    g.with_store_for_test(|r| r.applied_index())
+}
+
 /// A queue `invoices` in namespace `billing` of group 0, and what makes the
 /// two logs as long as the test wants: `n0` entries more in group 0, `n1` in
 /// group 1.
 async fn two_logs(gs: &[Arc<RaftFacade>], n0: u64, n1: u64) {
     for (g, n) in [(0, n0), (1, n1)] {
+        if n == 0 {
+            continue;
+        }
+        // A KV namespace that lives in group `g`: a write to one that lives
+        // elsewhere is refused there, and makes no entry.
+        let filler = format!("filler-{g}");
+        if g != 0 {
+            place(&router_of(gs), &filler, g).await;
+        }
+        let long = applied(&gs[g]) + n;
         for i in 0..n {
-            let ops = json!([{"op":"put","ns":"filler","key":"k","value":i,"forever":true}]);
-            // Straight to the group's log, whatever the namespace.
-            let put = kv(&*gs[g], ops).await;
-            assert!(put.is_ok() || g != 0, "{put:?}");
+            let ops = json!([{"op":"put","ns":filler,"key":"k","value":i,"forever":true}]);
+            kv(&*gs[g], ops).await.expect("a put");
+        }
+        let end = Instant::now() + Duration::from_secs(20);
+        while applied(&gs[g]) < long {
+            assert!(
+                Instant::now() < end,
+                "the log of group {g} is not {long} long"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
     let (s, b) = api(
@@ -45,11 +77,63 @@ async fn two_logs(gs: &[Arc<RaftFacade>], n0: u64, n1: u64) {
 
 /// Messages `from..to`, one push each, over three partitions.
 async fn pushes(r: &dyn Rsm, from: u64, to: u64) {
-    for n in from..to {
-        let out = push(r, json!([item("invoices", &format!("p{}", n % 3), n)]))
+    pushes_to(r, "invoices", from..to).await;
+}
+
+/// [`pushes`] to `queue`.
+async fn pushes_to(r: &dyn Rsm, queue: &str, numbers: Range<u64>) {
+    for n in numbers {
+        let out = push(r, json!([item(queue, &format!("p{}", n % 3), n)]))
             .await
             .expect("push");
         assert_eq!(out[0]["status"], "queued", "{out:?}");
+    }
+}
+
+/// What the feed says to `body`, asked again while it says 503: the messages
+/// of the page and where the next one starts, or the code and the text of a
+/// refusal.
+async fn fed(r: &dyn Rsm, body: &Value) -> Result<(Vec<u64>, u64), (String, String)> {
+    let ask = ApiReq {
+        method: "POST".into(),
+        path: PATH.into(),
+        query: None,
+        body: body.to_string().into_bytes(),
+    };
+    match api_until_answered(r, ctx(), ask).await {
+        Ok(out) => {
+            let page = parse(&out.body);
+            assert_eq!(out.status, 200, "{body}: {page}");
+            Ok((numbers_of(&page), page["next"].as_u64().expect("next")))
+        }
+        Err(RsmError::Rejected { code, message }) => Err((code, message)),
+        Err(e) => panic!("{body}: {e}"),
+    }
+}
+
+/// The messages of a page.
+fn numbers_of(page: &Value) -> Vec<u64> {
+    let entries = page["entries"].as_array().expect("entries").iter();
+    entries
+        .map(|e| e["payload"]["n"].as_u64().expect("n"))
+        .collect()
+}
+
+/// The text of the refusal of `body`, a call that selects queues of two
+/// sub-clusters.
+async fn crosses(r: &dyn Rsm, body: Value) -> String {
+    match fed(r, &body).await {
+        Err((code, message)) if code == CROSS_NAMESPACE => message,
+        other => panic!("{body} is of two sub-clusters: {other:?}"),
+    }
+}
+
+/// Deletes the copy that move `sp` left in group `g`.
+async fn cleaned(g: &RaftFacade, sp: &MoveSpec) {
+    let mut chunks = 0;
+    while !mover::cleanup(g, sp, 1000).await.expect("cleanup") {
+        chunks += 1;
+        assert!(chunks < 100, "never cleaned");
     }
 }
 
@@ -64,6 +148,14 @@ struct Reader {
 }
 
 impl Reader {
+    /// A reader of what `ask` selects, from the first message there is.
+    fn asking(ask: Value) -> Reader {
+        Reader {
+            ask,
+            ..Reader::new(json!("earliest"))
+        }
+    }
+
     fn new(from: Value) -> Reader {
         Reader {
             ask: json!({"namespace": "billing"}),
@@ -145,6 +237,11 @@ async fn a_feed_reads_on_where_it_was_when_its_namespace_moves() {
         two_logs(&gs, n0, n1).await;
         let router = router_of(&gs);
         pushes(&router, 0, 20).await;
+        match (applied(&gs[1]), applied(&gs[0])) {
+            (new, old) if name == "shorter" => assert!(new + 300 < old, "{new}, {old}"),
+            (new, old) if name == "longer" => assert!(new > old + 300, "{new}, {old}"),
+            (new, old) => assert!(new.abs_diff(old) < 60, "{new}, {old}"),
+        }
         let mut middle = Reader::new(json!("earliest"));
         assert_eq!(middle.page(&router, 6).await.0, [0, 1, 2, 3, 4, 5]);
         let mut end = Reader::new(json!("earliest"));
@@ -366,13 +463,61 @@ async fn readers_and_a_writer_go_on_while_a_namespace_moves_around() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Move `billing` from group `from` to `to` while a read of `body` in `from`
+/// has begun and has read no row yet: it is held by the room its answer needs,
+/// which the test has until the move is over. The move, whether the read was
+/// held all along, and what it answered then.
+async fn read_through_a_move(
+    gs: &[Arc<RaftFacade>],
+    id: &str,
+    (from, to): (usize, usize),
+    body: Value,
+) -> (MoveSpec, bool, Result<ApiOut, RsmError>) {
+    use crate::membudget::ByteBudget;
+    let budget = ByteBudget::new("held", 64 << 20);
+    let held = budget.try_acquire(64 << 20).expect("all of it");
+    let reading = Arc::new(Mutex::new(None));
+    let begin = {
+        let (source, reading, budget) = (gs[from].clone(), reading.clone(), budget.clone());
+        move || {
+            let mut cx = ctx();
+            cx.answers = Some(crate::rsm::facade::pop_stream::Budget(budget));
+            let ask = ApiReq {
+                method: "POST".into(),
+                path: PATH.into(),
+                query: None,
+                body: body.to_string().into_bytes(),
+            };
+            let read = tokio::spawn(async move { source.api(cx, ask).await });
+            *reading.lock().unwrap() = Some(read);
+        }
+    };
+    let begin = Mutex::new(Some(begin));
+    let sp = spec(id, "billing", from, to);
+    let groups = groups_of(gs, from, to);
+    mover::run(&groups, sp.clone(), MoveOptions::default(), &|p| {
+        if p.step == "frozen" {
+            if let Some(begin) = begin.lock().unwrap().take() {
+                begin();
+                // It is judged, and waits.
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    let reading = reading.lock().unwrap().take().expect("begun when frozen");
+    let waited = !reading.is_finished();
+    drop(held);
+    (sp, waited, reading.await.expect("the read"))
+}
+
 /// A move ends in the middle of a read: after the read was found to be this
 /// group's, and before its rows were read. The queues sleep by then, and the
 /// page would be an empty one that is past all that the reader has not seen.
 /// Held there by the room its answer needs, which the test has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_that_ends_during_a_read_hides_nothing_from_it() {
-    use crate::membudget::ByteBudget;
     let dir = scratch("feed-move-in-read");
     let gs = open_groups(&dir, 50).await;
     two_logs(&gs, 50, 0).await;
@@ -387,60 +532,20 @@ async fn a_move_that_ends_during_a_read_hides_nothing_from_it() {
         reader.page(&router, 4).await;
         pushes(&router, first + 100, first + 105).await;
 
-        let budget = ByteBudget::new("held", 64 << 20);
-        let held = budget.try_acquire(64 << 20).expect("all of it");
-        let reading = Arc::new(Mutex::new(None));
-        let begin = {
-            let (source, reading, budget) = (gs[from].clone(), reading.clone(), budget.clone());
-            let body = json!({"namespace": "billing", "from": reader.at}).to_string();
-            move || {
-                let mut cx = ctx();
-                cx.answers = Some(crate::rsm::facade::pop_stream::Budget(budget));
-                let ask = ApiReq {
-                    method: "POST".into(),
-                    path: PATH.into(),
-                    query: None,
-                    body: body.into_bytes(),
-                };
-                let read = tokio::spawn(async move { source.api(cx, ask).await });
-                *reading.lock().unwrap() = Some(read);
-            }
-        };
-        let begin = Mutex::new(Some(begin));
-        let sp = spec(&format!("m-read-{i}"), "billing", from, to);
-        let groups = groups_of(&gs, from, to);
-        mover::run(&groups, sp.clone(), MoveOptions::default(), &|p| {
-            if p.step == "frozen" {
-                if let Some(begin) = begin.lock().unwrap().take() {
-                    begin();
-                    // It is judged, and waits.
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
-        let reading = reading.lock().unwrap().take().expect("begun when frozen");
-        let waited = !reading.is_finished();
-        drop(held);
-        match reading.await.expect("the read") {
+        let body = json!({"namespace": "billing", "from": reader.at});
+        let (sp, waited, answer) =
+            read_through_a_move(&gs, &format!("m-read-{i}"), (from, to), body).await;
+        match answer {
             Ok(out) => {
                 assert!(waited, "the test did not hold it: {}", out.body);
                 let b = parse(&out.body);
-                let seen: Vec<_> = b["entries"]
-                    .as_array()
-                    .expect("entries")
-                    .iter()
-                    .map(|e| e["payload"]["n"].as_u64().expect("n"))
-                    .collect();
                 let all: Vec<u64> = (first + 100..first + 105).collect();
-                assert_eq!((out.status, seen), (200, all), "{b}");
+                assert_eq!((out.status, numbers_of(&b)), (200, all), "{b}");
                 read += 1;
             }
             Err(RsmError::Overloaded { .. }) => {}
             Err(e) => panic!("the read: {e}"),
         }
-        drop(groups);
         // The router hears of the move, as it does long before a copy goes.
         pushes(&router, first + 200, first + 201).await;
         while !mover::cleanup(&*gs[from], &sp, 1000)
@@ -523,6 +628,350 @@ async fn a_feed_that_is_taken_back_refuses_the_positions_of_the_lost_group() {
         }
         other => panic!("a position of the lost group: {other:?}"),
     }
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `orders` and `letters` are in the tenant's home, `letters` in a namespace
+/// with a row of its own there; `invoices` is in `billing`, which is placed in
+/// another sub-cluster. A call that selects queues of both is refused, and the
+/// text names the queue that a page would leave out. One that selects queues
+/// of one sub-cluster is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feed_that_selects_a_queue_of_another_sub_cluster_is_refused() {
+    let dir = scratch("feed-outside");
+    let gs = open_groups(&dir, 50).await;
+    let router = router_of(&gs);
+    configure(&router, "letters", "post").await;
+    let here = CatalogOp::PlaceHere {
+        namespace: "post".into(),
+    };
+    let placed = until_answered(ctx(), |cx| gs[0].catalog_change(cx, here.clone())).await;
+    placed.expect("a row of its own");
+    pushes_to(&router, "orders", 0..3).await;
+    pushes_to(&router, "letters", 50..52).await;
+    let everything = json!({"from": "earliest"});
+    let (seen, _) = fed(&router, &everything).await.expect("one sub-cluster");
+    assert_eq!(seen, [0, 1, 2, 50, 51]);
+    // A namespace elsewhere has nothing to miss until it has a queue.
+    place(&router, "billing", 1).await;
+    let (seen, _) = fed(&router, &everything).await.expect("nothing elsewhere");
+    assert_eq!(seen, [0, 1, 2, 50, 51]);
+    configure(&router, "invoices", "billing").await;
+    crosses(&router, everything).await;
+
+    pushes_to(&router, "invoices", 100..103).await;
+    for queues in [
+        json!(null),
+        json!(["*"]),
+        json!(["inv*"]),
+        json!(["orders", "inv*"]),
+    ] {
+        for from in [json!("earliest"), json!(1)] {
+            let why = crosses(&router, json!({"from": from, "queues": queues})).await;
+            assert!(why.contains("queue invoices of namespace billing"), "{why}");
+            // Not every caller may see the numbers of the sub-clusters.
+            assert!(!why.contains(|c: char| c.is_ascii_digit()), "{why}");
+        }
+    }
+    // A name takes the call to where its queue is, a pattern is of the home.
+    let mixed = json!({"from": "earliest", "queues": ["invoices", "ord*"]});
+    let why = crosses(&router, mixed).await;
+    assert!(why.contains("a pattern without `namespace`"), "{why}");
+    assert!(!why.contains(|c: char| c.is_ascii_digit()), "{why}");
+
+    let billing = vec![100, 101, 102];
+    for (ask, all) in [
+        (json!({"queues": ["ord*"]}), vec![0, 1, 2]),
+        (json!({"queues": ["orders"]}), vec![0, 1, 2]),
+        (json!({"queues": ["orders", "let*"]}), vec![0, 1, 2, 50, 51]),
+        (json!({"queues": ["invoices"]}), billing.clone()),
+        (json!({"namespace": "billing"}), billing.clone()),
+        (json!({"namespace": "billing", "queues": ["i*"]}), billing),
+    ] {
+        let mut body = ask.clone();
+        body["from"] = json!("earliest");
+        let (seen, _) = fed(&router, &body).await.expect("one sub-cluster");
+        assert_eq!(seen, all, "{ask}");
+    }
+    // A stream of a 2.x SDK sends this when it starts, whatever it reads. It
+    // gets no message by it, and is refused at the first that would be missing.
+    let (seen, next) = fed(&router, &json!({"from": "now"}))
+        .await
+        .expect("a place");
+    assert_eq!(seen, [0; 0]);
+    crosses(&router, json!({"from": next})).await;
+    crosses(&router, json!({"from": "now", "maxWaitMs": 1})).await;
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reader of everything is in the middle of the messages of `billing` when
+/// that namespace leaves the tenant's home. It is told, and its position stays
+/// good: with the namespace it reads on from there, and so it does without one
+/// once `billing` is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_of_everything_is_told_when_a_namespace_leaves() {
+    let dir = scratch("feed-all-out");
+    let gs = open_groups(&dir, 50).await;
+    two_logs(&gs, 50, 0).await;
+    let router = router_of(&gs);
+    pushes(&router, 0, 10).await;
+    let mut all = Reader::asking(json!({}));
+    assert_eq!(all.page(&router, 4).await.0, [0, 1, 2, 3]);
+    let out = moves(&gs, "m-out", 0, 1).await;
+    let why = crosses(&router, json!({"from": all.at})).await;
+    assert!(why.contains("queue invoices of namespace billing"), "{why}");
+    let mut one = Reader::new(all.at.clone());
+    assert_eq!(one.all(&router).await, (4..10).collect::<Vec<_>>());
+
+    cleaned(&gs[0], &out).await;
+    crosses(&router, json!({"from": all.at})).await;
+    moves(&gs, "m-back", 1, 0).await;
+    // All of it comes back, in new entries of the home's log: what the reader has
+    // had can come again, and with the stamps it had, so that for `Reader` the
+    // clock would go back. Nothing is passed over.
+    let (mut seen, mut at) = (Vec::new(), all.at.clone());
+    loop {
+        let page = fed(&router, &json!({"from": at})).await;
+        let (got, next) = page.expect("all of it is in the home again");
+        if got.is_empty() {
+            break;
+        }
+        seen.extend(got);
+        at = json!(next);
+    }
+    let missed: Vec<u64> = (4..10).filter(|n| !seen.contains(n)).collect();
+    assert_eq!(missed, [0; 0], "of {seen:?}");
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `billing` leaves the home in the middle of a read of everything: after the
+/// call was found to be whole, and before its rows were read. The page would
+/// have none of what the reader has not seen, and be past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_that_ends_during_a_read_of_everything_is_told() {
+    let dir = scratch("feed-all-in-read");
+    let gs = open_groups(&dir, 50).await;
+    two_logs(&gs, 50, 0).await;
+    let router = router_of(&gs);
+    let mut told = 0;
+    // A read waits for 2 s: on a machine that needs longer to end the move,
+    // it is tried once more.
+    for i in 0..3 {
+        let first = i * 100;
+        pushes(&router, first, first + 5).await;
+        let (_, at) = fed(&router, &json!({"from": "now"}))
+            .await
+            .expect("a place");
+        pushes(&router, first + 50, first + 55).await;
+        let id = format!("m-all-{i}");
+        let (sp, waited, answer) = read_through_a_move(&gs, &id, (0, 1), json!({"from": at})).await;
+        match answer {
+            Err(RsmError::Rejected { code, message }) => {
+                assert!(waited, "the test did not hold it: {message}");
+                assert_eq!(code, CROSS_NAMESPACE, "{message}");
+                told += 1;
+            }
+            Err(RsmError::Overloaded { .. }) => {}
+            other => panic!("5 messages after {at} were passed over: {other:?}"),
+        }
+        cleaned(&gs[0], &sp).await;
+        let back = moves(&gs, &format!("{id}-back"), 1, 0).await;
+        cleaned(&gs[1], &back).await;
+    }
+    assert!(told > 0, "no move ended within a read's wait");
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A namespace that leaves and comes back while one page is read: the call is
+/// whole before the page and after it, and the page was read without it. So a
+/// call that is judged again is not where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_namespace_that_was_away_for_a_moment_is_noticed() {
+    let dir = scratch("feed-away-and-back");
+    let gs = open_groups(&dir, 50).await;
+    two_logs(&gs, 0, 0).await;
+    pushes(&*gs[0], 0, 3).await;
+    let judged = || gs[0].feed_judged_for_test(ctx(), json!({"from": 1}));
+    let before = judged().await;
+    assert!(before.starts_with("Ok("), "{before}");
+    assert_eq!(judged().await, before, "nothing happened");
+    let out = moves(&gs, "m-out", 0, 1).await;
+    cleaned(&gs[0], &out).await;
+    moves(&gs, "m-back", 1, 0).await;
+    let after = judged().await;
+    assert!(after.starts_with("Ok("), "{after}");
+    assert_ne!(after, before);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reader waits for a queue by a pattern, and one that it selects is made in
+/// another sub-cluster. The wait ends, and the next call says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_over_everything_ends_when_a_queue_is_made_elsewhere() {
+    let dir = scratch("feed-wait-outside");
+    let gs = open_groups(&dir, 50).await;
+    let router = Arc::new(router_of(&gs));
+    pushes_to(&*router, "orders", 0..2).await;
+    let waiting = {
+        let router = router.clone();
+        let ask = json!({"queues": ["inv*"], "from": "now", "maxWaitMs": 8000});
+        tokio::spawn(async move { fed(&*router, &ask).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "nothing to give yet");
+    place(&*router, "billing", 1).await;
+    configure(&*router, "invoices", "billing").await;
+    let made = Instant::now();
+    let answer = waiting.await.expect("the wait");
+    let (seen, next) = answer.expect("the empty page it had");
+    let after = made.elapsed();
+    assert!(after < Duration::from_secs(4), "it ended {after:?} later");
+    assert_eq!(seen, [0; 0]);
+    crosses(&*router, json!({"queues": ["inv*"], "from": next})).await;
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tenant's home moves away from `billing`, which has a row of its own in
+/// it and stays. A reader of everything that stands before the move is told by
+/// the new home, and by the copy that the old one keeps, which leaves `billing`
+/// out. With one call each it reads on from where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_that_moves_away_from_a_namespace_tells_a_reader_of_everything() {
+    let dir = scratch("feed-home-away");
+    let gs = open_groups(&dir, 50).await;
+    let router = router_of(&gs);
+    place(&router, "billing", 0).await;
+    configure(&router, "invoices", "billing").await;
+    pushes_to(&router, "orders", 0..6).await;
+    pushes(&router, 100, 106).await;
+    let mut all = Reader::asking(json!({}));
+    assert_eq!(all.page(&router, 4).await.0, [0, 1, 2, 3]);
+    moves_of(&gs, "m-home", "", 0, 1).await;
+    let at = all.at.clone();
+    let why = crosses(&router, json!({"from": at})).await;
+    assert!(why.contains("queue invoices of namespace billing"), "{why}");
+    let why = crosses(&*gs[0], json!({"from": at})).await;
+    let from_before = format!("position {at} is from before the tenant's home moved");
+    assert!(why.contains(&from_before), "{why}");
+    assert!(why.contains("queue invoices of namespace billing"), "{why}");
+
+    let mut orders = Reader::asking(json!({"queues": ["ord*"]}));
+    orders.at = at.clone();
+    assert_eq!(orders.all(&router).await, [4, 5]);
+    let mut billing = Reader::new(at);
+    let seen = billing.all(&router).await;
+    assert_eq!(seen, (100..106).collect::<Vec<_>>());
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `billing` leaves the home, and later the home moves to where it is. All of
+/// the tenant is in one sub-cluster again, and a reader from before is told all
+/// the same: what `billing` got there before the home came is before the place
+/// where the home's numbers begin, and in no copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_that_joins_a_namespace_tells_a_reader_from_before() {
+    let dir = scratch("feed-home-joins");
+    let gs = open_groups(&dir, 50).await;
+    two_logs(&gs, 50, 0).await;
+    let router = router_of(&gs);
+    pushes_to(&router, "orders", 0..6).await;
+    pushes(&router, 100, 106).await;
+    let mut all = Reader::asking(json!({}));
+    assert_eq!(all.page(&router, 4).await.0, [0, 1, 2, 3]);
+    let out = moves(&gs, "m-out", 0, 1).await;
+    cleaned(&gs[0], &out).await;
+    pushes(&router, 106, 110).await;
+    moves_of(&gs, "m-home", "", 0, 1).await;
+
+    let at = all.at.clone();
+    let why = crosses(&router, json!({"from": at})).await;
+    assert!(why.contains("queue invoices of namespace billing"), "{why}");
+    let mut orders = Reader::asking(json!({"queues": ["orders"]}));
+    orders.at = at.clone();
+    assert_eq!(orders.all(&router).await, [4, 5]);
+    let billing = json!({"namespace": "billing", "from": at});
+    match fed(&router, &billing).await {
+        Err((code, message)) => assert_eq!(code, FEED_GONE, "{message}"),
+        other => panic!("its copy is gone: {other:?}"),
+    }
+    let mut seen = Reader::asking(json!({})).all(&router).await;
+    seen.sort_unstable();
+    let whole: Vec<u64> = (0..6).chain(100..110).collect();
+    assert_eq!(seen, whole, "both live in one sub-cluster");
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name and a pattern over queues of the home, and the home moves: the copy
+/// it leaves is read by both. By the name alone, only the namespace of the
+/// named queue was read there, and what the pattern selects was passed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_and_a_pattern_read_the_whole_copy_of_a_home() {
+    let dir = scratch("feed-name-pattern");
+    let gs = open_groups(&dir, 50).await;
+    let router = router_of(&gs);
+    let in_turn = |numbers: Range<u64>| {
+        let router = &router;
+        async move {
+            for n in numbers {
+                let queue = ["orders", "payments"][n as usize % 2];
+                pushes_to(router, queue, n..n + 1).await;
+            }
+        }
+    };
+    in_turn(0..12).await;
+    let mut both = Reader::asking(json!({"queues": ["orders", "pay*"]}));
+    assert_eq!(both.page(&router, 4).await.0, [0, 1, 2, 3]);
+    moves_of(&gs, "m-home", "", 0, 1).await;
+    in_turn(12..18).await;
+    let seen = both.all(&router).await;
+    assert_eq!(seen, (4..18).collect::<Vec<_>>());
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `billing` was in group 1 and is back in the home. A position of `invoices`
+/// from there is asked with a pattern beside the name: the copy in group 1 has
+/// `billing` alone, and not what `orders` got in the home meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pattern_is_not_read_from_the_copy_of_a_namespace() {
+    let dir = scratch("feed-pattern-copy");
+    let gs = open_groups(&dir, 50).await;
+    two_logs(&gs, 20, 0).await;
+    let router = router_of(&gs);
+    pushes(&router, 0, 2).await;
+    let out = moves(&gs, "m-out", 0, 1).await;
+    cleaned(&gs[0], &out).await;
+    pushes(&router, 2, 4).await;
+    let mut there = Reader::new(json!("earliest"));
+    let mut seen = there.all(&router).await;
+    seen.sort_unstable();
+    assert_eq!(seen, [0, 1, 2, 3]);
+    pushes_to(&router, "orders", 10..13).await;
+    pushes(&router, 4, 6).await;
+    moves(&gs, "m-back", 1, 0).await;
+
+    let ask = json!({"queues": ["invoices", "ord*"], "from": there.at});
+    match fed(&router, &ask).await {
+        Err((code, message)) => assert_eq!(code, FEED_GONE, "{message}"),
+        other => panic!("10..13 were passed over: {other:?}"),
+    }
+    assert_eq!(there.all(&router).await, [4, 5], "the namespace reads on");
     drop(router);
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);
