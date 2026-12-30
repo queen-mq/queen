@@ -601,13 +601,26 @@ func TestApplyIgnoresAnEmptyDocument(t *testing.T) {
 // Without the queues as they are there is no diff and no refusal, so there is
 // no write either.
 func TestApplyWritesNothingWhenTheQueuesCannotBeRead(t *testing.T) {
-	for _, listing := range []string{`{"success":true}`, `not json`} {
-		b := newApplyBroker(t)
-		b.listing = listing
-		_, err := runApply(t, b, "name: orders\n")
-		wantCode(t, err, clierr.CodeServer)
-		wantWrites(t, b)
+	for _, listing := range []string{
+		`{"success":true}`, `not json`,
+		// Two sub-clusters, and the one that has the queue gave no answer.
+		`{"queues":[],"incomplete":true}`,
+	} {
+		for _, args := range [][]string{nil, {"--dry-run"}} {
+			b := newApplyBroker(t)
+			b.listing = listing
+			_, err := runApply(t, b, "name: orders\n", args...)
+			wantCode(t, err, clierr.CodeServer)
+			wantWrites(t, b)
+		}
 	}
+	// Every sub-cluster answered.
+	b := newApplyBroker(t)
+	b.listing = `{"queues":[],"incomplete":false}`
+	if _, err := runApply(t, b, "name: orders\n"); err != nil {
+		t.Fatal(err)
+	}
+	wantWrites(t, b, "configure orders")
 }
 
 // No call configures two queues in one commit, so a refusal in the middle

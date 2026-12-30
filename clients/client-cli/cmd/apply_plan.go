@@ -209,6 +209,11 @@ func queuesByName(ctx context.Context, a *queen.Admin) (map[string]map[string]an
 		// queue has nothing to weaken.
 		return nil, clierr.Server(errors.New("nothing was applied: the broker's queue listing has no queues array"))
 	}
+	if output.AsMap(data)["incomplete"] == true {
+		// So would a listing without the queues of a sub-cluster that gave no
+		// answer, and their options would go back to the defaults unseen.
+		return nil, clierr.Server(errors.New("nothing was applied: a sub-cluster did not answer, so the queue listing lacks its queues. Try again"))
+	}
 	rows := make(map[string]map[string]any, len(list))
 	for _, r := range list {
 		row := output.AsMap(r)
