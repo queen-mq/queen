@@ -137,6 +137,72 @@ impl RaftFacade {
         }
     }
 
+    /// The partitions of a source as committed now:
+    /// `(pid, name, first offset kept, next offset)`.
+    async fn source_partitions(
+        &self,
+        ctx: &ReqCtx,
+        source: &str,
+    ) -> Result<Vec<(u64, String, u64, u64)>, RsmError> {
+        let store = self.store.clone();
+        let (tenant, source) = (ctx.tenant.clone(), source.to_string());
+        tokio::task::spawn_blocking(move || {
+            store.read(|rd| {
+                let mut pids = Vec::new();
+                rd.scan_queue_partitions(&tenant, &source, None, usize::MAX, &mut |pid| {
+                    pids.push(pid);
+                    true
+                })?;
+                let mut out = Vec::with_capacity(pids.len());
+                for pid in pids {
+                    if let Some(p) = rd.partition(pid)? {
+                        out.push((
+                            pid,
+                            p.partition,
+                            p.log_start,
+                            (p.last_offset + 1).max(0) as u64,
+                        ));
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+        .map_err(|e| RsmError::Internal(format!("catch-up read task: {e}")))?
+        .map_err(|e| RsmError::Internal(format!("catch-up read: {e}")))
+    }
+
+    /// `cfg`, the new config of a queue that is still reading its sources'
+    /// history, adds sources without `start: "all"`: each is read from now on,
+    /// as one added to a queue that has finished is. No push is linked live
+    /// while the reading goes on, so what comes after this look is read by it.
+    pub(super) async fn start_added_sources_now(
+        &self,
+        ctx: &ReqCtx,
+        cfg: &mut QueueConfig,
+        old: Option<&QueueConfig>,
+    ) -> Result<(), RsmError> {
+        let Some(before) = old.and_then(QueueConfig::route).filter(|r| r.catching_up) else {
+            return Ok(());
+        };
+        let Some(r) = cfg.route.as_deref_mut().filter(|r| r.catching_up) else {
+            return Ok(());
+        };
+        let mut marks: HashMap<u64, u64> = r.marks.iter().copied().collect();
+        for s in &r.sources {
+            if before.sources.iter().any(|b| b.queue == s.queue) {
+                continue;
+            }
+            for (pid, _, _, head) in self.source_partitions(ctx, &s.queue).await? {
+                let mark = marks.entry(pid).or_insert(head);
+                *mark = (*mark).max(head);
+            }
+        }
+        r.marks = marks.into_iter().collect();
+        r.marks.sort_unstable();
+        Ok(())
+    }
+
     /// One reader config upsert, with its own request id.
     async fn submit_reader(
         &self,
@@ -179,34 +245,7 @@ impl RaftFacade {
         for source in r.sources.clone() {
             let conds = route::compiled(&source.where_json);
             let partition_by = r.partition_by.clone();
-            // The source's partitions as committed now: (pid, name, start, head).
-            let store = self.store.clone();
-            let tenant = ctx.tenant.clone();
-            let sq = source.queue.clone();
-            let parts: Vec<(u64, String, u64, u64)> = tokio::task::spawn_blocking(move || {
-                store.read(|rd| {
-                    let mut pids = Vec::new();
-                    rd.scan_queue_partitions(&tenant, &sq, None, usize::MAX, &mut |pid| {
-                        pids.push(pid);
-                        true
-                    })?;
-                    let mut out = Vec::with_capacity(pids.len());
-                    for pid in pids {
-                        if let Some(p) = rd.partition(pid)? {
-                            out.push((
-                                pid,
-                                p.partition,
-                                p.log_start,
-                                (p.last_offset + 1).max(0) as u64,
-                            ));
-                        }
-                    }
-                    Ok(out)
-                })
-            })
-            .await
-            .map_err(|e| RsmError::Internal(format!("catch-up read task: {e}")))?
-            .map_err(|e| RsmError::Internal(format!("catch-up read: {e}")))?;
+            let parts = self.source_partitions(ctx, &source.queue).await?;
             let qid = QLogReader::queue_id_of(&ctx.tenant, &source.queue);
             for (pid, name, log_start, head) in parts {
                 let mut off = marks.get(&pid).copied().unwrap_or(log_start).max(log_start);

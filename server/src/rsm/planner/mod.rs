@@ -3425,8 +3425,11 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         if effects.is_empty() {
             return Ok(Plan::Empty(Outcome::Empty));
         }
-        // Routing's other side of a catalog change (route.rs).
+        // Routing's other side of a catalog change (route.rs), and what it
+        // adds counts for the entry too: the marks of a reading are 16 bytes a
+        // source partition. Before anything folds.
         self.complete_routes(ov, &mut effects)?;
+        self.check_planned_size(&effects)?;
         if catalog_sync.is_empty() {
             ov.apply_effects(&effects);
         } else {

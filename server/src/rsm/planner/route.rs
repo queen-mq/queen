@@ -24,7 +24,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::frames::{pack_frames, unpack_frames_ref, FrameIn, LinkRef};
-use crate::rsm::effect::{Effect, Pid, QueueConfig};
+use crate::rsm::effect::{Effect, Pid, QueueConfig, RouteCfg};
 use crate::rsm::entry::{Outcome, PushVerdict};
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::route::{self, cond};
@@ -35,6 +35,12 @@ use super::{Overlay, Plan, Planner, PushCommand, PushItem, Refusal};
 /// The most partitions [`Planner::in_use`] looks at before it takes a queue
 /// to be in use.
 const UNUSED_PARTITIONS: usize = 1_024;
+
+/// The refusal of a configure that would end a reading whose queue has not
+/// read its sources to their heads ([`Planner::keep_place`]). Retryable:
+/// nothing was changed, and the same configure goes on from where the reading
+/// is.
+pub(crate) const CATCH_UP_BEHIND: &str = "catch_up_behind";
 
 /// Messages that met no reader's partition field (`partitionBy` named a field
 /// the message does not have): the `queen_route_unrouted_total` counter.
@@ -418,7 +424,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     ///   settings too, `route::follow_source`), and so do every reader's when
     ///   a source's settings change;
     /// - `readers` and `holders` are the planner's: an upsert never sets them,
-    ///   it keeps what the overlay holds.
+    ///   it keeps what the overlay holds;
+    /// - so is the place a reader has reached in the history of its sources
+    ///   ([`Self::keep_place`]).
     pub(super) fn complete_routes(
         &self,
         ov: &Overlay,
@@ -432,20 +440,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             match e {
                 Effect::QueueUpsert { tenant, queue, cfg } => {
                     let old = self.cfg_pending(ov, &pending, tenant, queue)?;
-                    // A catch-up's flip: every source partition read to its
-                    // head, or the reader keeps catching up.
-                    let was_catching = old
-                        .as_ref()
-                        .and_then(|c| c.route())
-                        .is_some_and(|r| r.catching_up);
-                    let flips = was_catching
-                        && cfg.route().is_some_and(|r| !r.catching_up && r.is_reader());
-                    if flips {
-                        self.check_flip(ov, tenant, cfg)?;
-                        if let Some(r) = cfg.route.as_deref_mut() {
-                            r.marks.clear();
-                        }
-                    }
+                    self.keep_place(ov, tenant, queue, old.as_ref(), cfg)?;
                     // The planner's own lists survive any upsert.
                     let (readers, holders) = old
                         .as_ref()
@@ -696,45 +691,153 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         Ok(false)
     }
 
+    /// Where a reading queue is in the history of its sources (`catching_up`
+    /// and `marks`), as `cfg`, a new config of `queue`, leaves it.
+    ///
+    /// The place is no option of the queue. An upsert asks, and this decides,
+    /// against the row as every entry in flight leaves it (`old`): whoever sent
+    /// the upsert may have read the row before another request moved it, or
+    /// have built the config from nothing (a configure with `mode: replace`).
+    /// One rule: the history of a source is read ONCE, when an upsert that asks
+    /// for it adds the source.
+    ///
+    /// - A reading under way goes on. Its marks only grow, whatever the upsert
+    ///   carries, and it ends when they cover every source
+    ///   ([`Self::check_flip`]).
+    /// - A reading that has ended is not opened again for the sources it read.
+    ///   Live pushes have been linked since, and a second reading would deliver
+    ///   everything twice.
+    /// - A source added to a reader that had read the others is read alone. The
+    ///   others stand at their heads as of this entry, up to which their pushes
+    ///   were linked live; from this entry on none is until the reading ends
+    ///   ([`Self::plan_routes`]), so their marks start here. A configure is
+    ///   planned with every entry before it in view, so none is missed and none
+    ///   taken twice.
+    ///
+    /// Until 2026-12-30 the place was taken as sent (GH#167). A replacing
+    /// configure had none: with `start: "all"` it read everything again each
+    /// time, and without, during a reading, it was refused for ever. A merge
+    /// that changed the list of sources read all of them again.
+    fn keep_place(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+        old: Option<&QueueConfig>,
+        cfg: &mut QueueConfig,
+    ) -> Result<(), Refusal> {
+        // A queue deleted since and made again holds none of the links that
+        // marks for the old one speak of.
+        let same_queue = old.is_some_and(|o| o.id == cfg.id);
+        let Some(r) = cfg.route.as_deref_mut() else {
+            return Ok(());
+        };
+        let asked = std::mem::take(&mut r.marks);
+        if !r.is_reader() {
+            r.catching_up = false;
+            return Ok(());
+        }
+        let Some(before) = old.and_then(QueueConfig::route).filter(|b| b.is_reader()) else {
+            // It read nothing until now: every source is read whole, or from
+            // now on, as asked.
+            return Ok(());
+        };
+        let mut marks: BTreeMap<u64, u64> = BTreeMap::new();
+        if same_queue {
+            marks.extend(asked);
+        }
+        let mut raise = |pid: Pid, to: u64| {
+            let mark = marks.entry(pid).or_insert(to);
+            *mark = (*mark).max(to);
+        };
+        if before.catching_up {
+            for (pid, to) in &before.marks {
+                raise(*pid, *to);
+            }
+            r.marks = marks.into_iter().collect();
+            if !r.catching_up {
+                self.check_flip(ov, tenant, queue, r)?;
+                r.marks.clear();
+            }
+            return Ok(());
+        }
+        let had = |q: &str| before.sources.iter().any(|b| b.queue == q);
+        if !r.catching_up || r.sources.iter().all(|s| had(&s.queue)) {
+            r.catching_up = false;
+            return Ok(());
+        }
+        for s in r.sources.iter().filter(|s| had(&s.queue)) {
+            self.each_head(ov, tenant, &s.queue, &mut |pid, head| {
+                raise(pid, head);
+                Ok(())
+            })?;
+        }
+        r.marks = marks.into_iter().collect();
+        Ok(())
+    }
+
     /// Whether a catch-up may stop: every partition of every source, committed
     /// or created in flight, read to its head (`marks`). Refused retryable
     /// otherwise, with what is left; the catch-up reads it and asks again.
-    fn check_flip(&self, ov: &Overlay, tenant: &str, cfg: &QueueConfig) -> Result<(), Refusal> {
-        use crate::rsm::store::TypedReads;
-        let Some(r) = cfg.route() else {
-            return Ok(());
-        };
+    fn check_flip(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+        r: &RouteCfg,
+    ) -> Result<(), Refusal> {
         let marks: std::collections::HashMap<u64, u64> = r.marks.iter().copied().collect();
         for s in &r.sources {
-            let mut pids: Vec<Pid> = Vec::new();
-            self.reads()
-                .scan_queue_partitions(tenant, &s.queue, None, usize::MAX, &mut |pid| {
-                    pids.push(pid);
-                    true
-                })
-                .map_err(super::store_err)?;
-            for ((t, q, _), pid) in ov.names_in_flight() {
-                if t == tenant && q == s.queue && !pids.contains(&pid) {
-                    pids.push(pid);
-                }
-            }
-            for pid in pids {
-                let Some(part) = self.partition(ov, pid)? else {
-                    continue;
-                };
-                let head = (part.last_offset + 1).max(0) as u64;
+            self.each_head(ov, tenant, &s.queue, &mut |pid, head| {
                 let read_to = marks.get(&pid).copied().unwrap_or(0);
-                if head > read_to {
-                    return Err(Refusal::retry(
-                        "catch_up_behind",
-                        format!(
-                            "{} has messages past the catch-up in {} (partition {pid}: {} of {head})",
-                            route::shown_name(&cfg_name_hint(cfg)),
-                            s.queue,
-                            read_to
-                        ),
-                    ));
+                if head <= read_to {
+                    return Ok(());
                 }
+                let reader = match route::split_hidden(queue) {
+                    Some((q, group)) => format!("consumer group {group} of {q}"),
+                    None => queue.to_string(),
+                };
+                Err(Refusal::retry(
+                    CATCH_UP_BEHIND,
+                    format!(
+                        "{reader} has not finished reading the history of {} (partition {pid} \
+                         is read up to message {read_to} of {head}). Nothing was changed: send \
+                         the same configure again",
+                        s.queue
+                    ),
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Every partition of queue `source`, committed or created in flight, with
+    /// the offset its next message takes once every entry in flight is applied.
+    fn each_head(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        source: &str,
+        f: &mut dyn FnMut(Pid, u64) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        use crate::rsm::store::TypedReads;
+        let mut pids: Vec<Pid> = Vec::new();
+        self.reads()
+            .scan_queue_partitions(tenant, source, None, usize::MAX, &mut |pid| {
+                pids.push(pid);
+                true
+            })
+            .map_err(super::store_err)?;
+        // In pid order, as they are scanned.
+        let committed = pids.len();
+        for ((t, q, _), pid) in ov.names_in_flight() {
+            if t == tenant && q == source && pids[..committed].binary_search(&pid).is_err() {
+                pids.push(pid);
+            }
+        }
+        for pid in pids {
+            if let Some(part) = self.partition(ov, pid)? {
+                f(pid, (part.last_offset + 1).max(0) as u64)?;
             }
         }
         Ok(())
@@ -781,18 +884,5 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             }
         }
         Ok(false)
-    }
-}
-
-/// A reader's display name for a refusal: its hidden group's source, or the
-/// first source it reads (the effect, not the config, carries the name).
-fn cfg_name_hint(cfg: &QueueConfig) -> String {
-    match cfg.route() {
-        Some(r) if !r.hidden_group.is_empty() => r
-            .sources
-            .first()
-            .map(|s| format!("{}/{}", s.queue, r.hidden_group))
-            .unwrap_or_default(),
-        _ => "the reading queue".to_string(),
     }
 }

@@ -561,7 +561,9 @@ pub struct RouteCfg {
     /// While `catching_up`: where the catch-up has read each source
     /// partition to, `(pid, next offset)`. Sent with the flip (`catching_up`
     /// off), when the planner checks every source partition's head against
-    /// it and refuses a flip that would leave a message behind.
+    /// it and refuses a flip that would leave a message behind. The planner has
+    /// the last word on them (`planner/route.rs`, `keep_place`): when a source
+    /// is added to a queue that had read its others, those start at their heads.
     pub marks: Vec<(u64, u64)>,
 }
 

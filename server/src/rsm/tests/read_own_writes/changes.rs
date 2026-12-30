@@ -420,16 +420,21 @@ async fn a_first_pop_with_another_where(c: &Cluster) -> Judged {
 async fn a_catch_up_from_a_new_start(c: &Cluster) -> Judged {
     c.push("dated", 0..1).await;
     c.filter("dated", "dated").await;
-    // Its catch-up is not over, as one that ran out of its time leaves it.
+    // Its catch-up is not over, as one that ran out of its time leaves it. The
+    // planner opens none for a source that was read (`keep_place`), so the
+    // queue stops reading, and starts again.
     let hidden = hidden_queue("dated", "dated");
     let cfg = c.leader.queue_config_of(TENANT, &hidden).await;
     let mut cfg = cfg.expect("a read").expect("the group's queue");
     cfg.route_mut().catching_up = true;
-    let open = vec![Effect::QueueUpsert {
+    let mut none = cfg.clone();
+    none.route_mut().sources.clear();
+    let upsert = |cfg| Effect::QueueUpsert {
         tenant: TENANT.into(),
         queue: hidden.clone(),
         cfg,
-    }];
+    };
+    let open = vec![upsert(none), upsert(cfg)];
     let leader = &c.leader;
     let send = |cx: ReqCtx| {
         let open = open.clone();

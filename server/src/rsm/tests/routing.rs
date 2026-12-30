@@ -18,6 +18,7 @@ use crate::rsm::facade::{
 };
 
 mod dlq_encrypted;
+mod history_once;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 

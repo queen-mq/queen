@@ -242,12 +242,20 @@ impl RaftFacade {
     }
 
     async fn submit_effects(&self, ctx: &ReqCtx, effects: Vec<Effect>) -> Result<(), RsmError> {
+        Self::effects_answer(self.send_effects(ctx, effects).await?)
+    }
+
+    async fn send_effects(&self, ctx: &ReqCtx, effects: Vec<Effect>) -> Result<Reply, RsmError> {
         let cmd = Command::Effects(EffectsCommand {
             request_id: ctx.request_id,
             tenant: ctx.tenant.clone(),
             effects,
         });
-        match self.submit(ctx, cmd).await? {
+        self.submit(ctx, cmd).await
+    }
+
+    fn effects_answer(reply: Reply) -> Result<(), RsmError> {
+        match reply {
             Reply::Done { .. } => Ok(()),
             Reply::Refused(r) if r.code == crate::rsm::link::STANDBY_CODE => Err(RsmError::Standby),
             Reply::Refused(r) if r.retryable => Err(RsmError::Retry { leader_hint: None }),
@@ -387,15 +395,24 @@ impl RaftFacade {
             return Err(super::headers_need_version_8());
         }
         let start_all = apply_route_options(&mut cfg, &opts, old.as_ref(), queue)?;
-        self.submit_effects(
-            &ctx,
-            vec![Effect::QueueUpsert {
-                tenant: ctx.tenant.clone(),
-                queue: queue.to_string(),
-                cfg: cfg.clone(),
-            }],
-        )
-        .await?;
+        if !start_all {
+            self.start_added_sources_now(&ctx, &mut cfg, old.as_ref())
+                .await?;
+        }
+        let reply = self
+            .send_effects(
+                &ctx,
+                vec![Effect::QueueUpsert {
+                    tenant: ctx.tenant.clone(),
+                    queue: queue.to_string(),
+                    cfg: cfg.clone(),
+                }],
+            )
+            .await?;
+        if let Some(out) = still_reading(&reply) {
+            return Ok(out);
+        }
+        Self::effects_answer(reply)?;
         // The committed config: the planner completes a reader's settings
         // from its sources (planner/route.rs).
         let cfg = self
@@ -1796,8 +1813,8 @@ const READER_KEEPS: [&str; 9] = [
 ];
 
 /// A reading queue's options (`from`, `where`, `partitionBy`, `start`) into
-/// `cfg`'s route. `Ok(true)` when it starts with history (`start: "all"`):
-/// the catch-up fills it before it takes live links.
+/// `cfg`'s route. `Ok(true)` when a source is added with its history
+/// (`start: "all"`): the catch-up reads it before the queue takes live links.
 fn apply_route_options(
     cfg: &mut QueueConfig,
     o: &Map<String, Value>,
@@ -1806,10 +1823,10 @@ fn apply_route_options(
 ) -> Result<bool, RsmError> {
     use crate::rsm::route::cond;
     let from = o.get("from");
-    let was_reader = old.is_some_and(QueueConfig::is_reader);
     let Some(from) = from else {
         if o.contains_key("where") || o.contains_key("partitionBy") || o.contains_key("start") {
-            if !was_reader {
+            // Not one, or replaced by a config that names no source.
+            if !cfg.is_reader() {
                 return Err(reject(
                     "bad_request",
                     "where, partitionBy and start belong to a reading queue: name its sources with from",
@@ -1969,21 +1986,38 @@ fn apply_route_options(
             ))
         }
     };
-    let sources_changed = cfg
-        .route()
-        .map(|r| r.sources.iter().map(|s| &s.queue).collect::<Vec<_>>())
-        != Some(sources.iter().map(|s| &s.queue).collect::<Vec<_>>());
-    // History is read for a new reader, or one whose sources change; a
-    // change of `where` applies from the next push.
-    let start_all = start_all && (!was_reader || sources_changed);
+    // The history of a source is read once, when a call with `start: "all"`
+    // adds it; a change of `where` applies from the next push.
+    let before = old.and_then(QueueConfig::route).filter(|r| r.is_reader());
+    let start_all = start_all && sources.iter().any(|s| !reads(before, &s.queue));
     let r = cfg.route_mut();
     r.sources = sources;
     r.partition_by = partition_by;
     r.hidden_group.clear();
-    if start_all {
-        r.catching_up = true;
-    }
+    // Where the queue is in that history is no option: a `replace` keeps it as
+    // a merge does. The leader decides, against the row as it is by then
+    // (`planner/route.rs`, `keep_place`).
+    r.catching_up = start_all || before.is_some_and(|b| b.catching_up);
+    r.marks = before.map(|b| b.marks.clone()).unwrap_or_default();
     Ok(start_all)
+}
+
+/// Whether `route` is a reader's that reads queue `source`.
+fn reads(route: Option<&crate::rsm::effect::RouteCfg>, source: &str) -> bool {
+    route.is_some_and(|r| r.sources.iter().any(|s| s.queue == source))
+}
+
+/// The answer to a configure that would have ended a reading before its end
+/// (`planner/route.rs`, `keep_place`): another configure began it between this
+/// one's read of the queue and its entry, or a node of an earlier release sent
+/// this one. `None` for any other reply.
+fn still_reading(reply: &Reply) -> Option<ApiOut> {
+    match reply {
+        Reply::Refused(r) if r.code == crate::rsm::planner::route::CATCH_UP_BEHIND => Some(
+            ApiOut::json(503, json!({"error": r.message, "code": r.code}).to_string()),
+        ),
+        _ => None,
+    }
 }
 
 fn reader_sources(c: &QueueConfig) -> Vec<String> {
@@ -2762,6 +2796,24 @@ mod configure_tests {
 
     fn opts(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap_or_default()
+    }
+
+    /// A configure that would end a reading before its end is told so, with a
+    /// 503 (send it again). It read as a lost leader lease until 2026-12-30
+    /// (GH#167), and so does any other refusal that is worth a retry.
+    #[test]
+    fn an_unfinished_reading_is_answered_with_its_own_code() {
+        use crate::rsm::planner::{route::CATCH_UP_BEHIND, Refusal};
+        let behind = Reply::Refused(Refusal::retry(CATCH_UP_BEHIND, "rd reads src"));
+        let out = still_reading(&behind).expect("an answer of its own");
+        assert_eq!(out.status, 503);
+        let body: Value = serde_json::from_str(&out.body).expect("json");
+        assert_eq!(
+            body,
+            json!({"error":"rd reads src","code":"catch_up_behind"})
+        );
+        let other = Reply::Refused(Refusal::retry("unavailable", "a move"));
+        assert!(still_reading(&other).is_none());
     }
 
     /// A queue a push created stores no sink-hold ceiling; merging options into
