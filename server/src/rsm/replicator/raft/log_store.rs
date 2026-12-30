@@ -165,8 +165,50 @@ struct Mem {
     start: u64,
     last_log_id: Option<LogId>,
     purged: Option<LogId>,
+    /// How many times the end of the log was cut back
+    /// ([`RaftLogStorage::truncate_after`]): a read that a cut overtook knows
+    /// it by this.
+    cuts: u64,
     vote: Option<Vote>,
     committed: Option<LogId>,
+}
+
+/// What a read of the log takes, settled under one lock.
+struct ReadPlan {
+    start: u64,
+    /// The entries below it come from the queue logs.
+    disk_end: u64,
+    from_cache: Vec<REntry>,
+    /// [`Mem::cuts`] at that moment.
+    cuts: u64,
+}
+
+/// Why a replication stream's read has no answer. openraft stops this node's
+/// raft on it, whatever became of the stream.
+#[derive(Debug)]
+enum NoRead {
+    /// Entries that openraft had this node purge while it still asks for them:
+    /// a state of this run only, and a start clears it.
+    Purged(String),
+    Failed(io::Error),
+}
+
+impl NoRead {
+    /// The error for openraft. In a broker, what a start cures ends the process
+    /// here ([`crate::rsm::fatal`]).
+    fn stop(self) -> io::Error {
+        use crate::rsm::fatal;
+        match self {
+            NoRead::Purged(why) => {
+                fatal::stopped_to_restart("raft log", &why);
+                io::Error::other(why)
+            }
+            NoRead::Failed(e) => {
+                fatal::read_stopped("raft log", &e.to_string(), fatal::io_environmental(&e));
+                e
+            }
+        }
+    }
 }
 
 impl Mem {
@@ -259,17 +301,24 @@ impl HeartbeatGate {
 
 /// A test's hold on the replication streams' reads
 /// ([`RaftLogReader::limited_get_log_entries`]): armed at an openraft index,
-/// a read that starts at or below it waits until the test opens the gate.
+/// a read that starts at or below it waits until the test opens the gate. And
+/// a test can make every read wait a moment ([`ReadGate::slow`]).
 #[cfg(test)]
 pub(crate) struct ReadGate(tokio::sync::watch::Sender<GateState>);
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct GateState {
     armed: Option<u64>,
     /// Where the first held read starts.
     held: Option<u64>,
+    /// What the first held read got: its first entry and how many, or why none.
+    got: Option<Result<(u64, usize), String>>,
     open: bool,
+    /// What every read waits before it looks.
+    slow: Option<std::time::Duration>,
+    /// The reads that got entries.
+    reads: u64,
 }
 
 #[cfg(test)]
@@ -282,16 +331,33 @@ impl ReadGate {
     pub(crate) fn arm(&self, at: u64) {
         self.0.send_replace(GateState {
             armed: Some(at),
-            held: None,
-            open: false,
+            ..GateState::default()
         });
+    }
+
+    /// Every read waits `each` between the choice of its range and its look at
+    /// the log.
+    pub(crate) fn slow(&self, each: std::time::Duration) {
+        self.0.send_modify(|s| s.slow = Some(each));
+    }
+
+    /// How many reads got entries.
+    pub(crate) fn reads(&self) -> u64 {
+        self.0.borrow().reads
     }
 
     /// Where the first held read starts, once one is held.
     pub(crate) async fn held(&self) -> u64 {
         let mut rx = self.0.subscribe();
-        let s = *rx.wait_for(|s| s.held.is_some()).await.expect("gate");
+        let s = rx.wait_for(|s| s.held.is_some()).await.expect("gate");
         s.held.expect("held")
+    }
+
+    /// What the first held read got, once it went on.
+    pub(crate) async fn got(&self) -> Result<(u64, usize), String> {
+        let mut rx = self.0.subscribe();
+        let s = rx.wait_for(|s| s.got.is_some()).await.expect("gate");
+        s.got.clone().expect("got")
     }
 
     /// Let every read through, from now on.
@@ -299,16 +365,36 @@ impl ReadGate {
         self.0.send_modify(|s| s.open = true);
     }
 
-    async fn pass(&self, start: u64) {
+    /// Whether this read is the first one held.
+    async fn pass(&self, start: u64) -> bool {
         let holds = move |s: &GateState| !s.open && s.armed.is_some_and(|at| start <= at);
         let mut rx = self.0.subscribe();
-        if !holds(&rx.borrow_and_update()) {
-            return;
+        let slow = rx.borrow_and_update().slow;
+        if let Some(each) = slow {
+            tokio::time::sleep(each).await;
         }
+        if !holds(&rx.borrow_and_update()) {
+            return false;
+        }
+        let mut first = false;
         self.0.send_modify(|s| {
+            first = s.held.is_none();
             s.held.get_or_insert(start);
         });
         let _ = rx.wait_for(|s| !holds(s)).await;
+        first
+    }
+
+    fn note(&self, held: bool, got: &io::Result<Vec<REntry>>) {
+        self.0.send_modify(|s| {
+            s.reads += u64::from(got.as_ref().is_ok_and(|es| !es.is_empty()));
+            if held {
+                s.got = Some(match got {
+                    Ok(es) => Ok((es.first().map_or(0, |e| e.log_id.index), es.len())),
+                    Err(e) => Err(e.to_string()),
+                });
+            }
+        });
     }
 }
 
@@ -643,6 +729,7 @@ impl LogStore {
             start,
             last_log_id,
             purged,
+            cuts: 0,
             vote: persisted.vote,
             committed,
         };
@@ -863,52 +950,62 @@ impl LogStore {
     }
 
     /// What a replication stream reads ([`RaftLogReader::limited_get_log_entries`]):
-    /// the entries of `[start, end)` from exactly `start`, or none.
+    /// the entries of `[start, end)` the log holds, from exactly `start`.
     ///
-    /// openraft sends what this returns after the entry before `start` (the
-    /// request's `prev_log_id`), whatever entry comes first. And a stream can
-    /// ask for entries purged since it chose its range: openraft keeps the
-    /// log a member's stream reads only while it counts that stream in
-    /// flight, and a heartbeat that finds the member's log gone (a member back
-    /// with an empty data directory, after `allow_next_revert`) makes it
-    /// forget the member's stream — which goes on, while the purge it held
-    /// back passes it. Read as [`Self::read_range`] reads, `start` moved up
-    /// to the purge point and openraft sent entries that do not follow
-    /// `prev_log_id`: its debug assertion stopped the replication to that
-    /// member for good (test builds), and a member holding `prev_log_id` but
-    /// not the purged entries would refuse the hole as a storage error and
-    /// stop. Nothing comes back instead, and openraft sends a heartbeat at
-    /// `prev_log_id`. A member still empty answers it with a conflict that
-    /// ends the stale stream, and openraft ignores that conflict (it counts
-    /// another request in flight for that member by then: the snapshot it
-    /// planned). A member already back on that snapshot holds `prev_log_id`
-    /// and answers with success, and openraft would send that heartbeat
-    /// again without end: the transport ends such a session at its second
-    /// request ([`super::network`], `end_stale_session`).
-    fn read_for_replication(&self, start: u64, end: u64) -> io::Result<Vec<REntry>> {
-        let first = || self.inner.mem.lock().expect("log mem").first();
-        let read = if start < first() {
-            None
-        } else {
-            match self.read_range(start, end) {
-                // Purged between the look and the read.
-                Ok(got) if got.first().is_some_and(|e| e.log_id.index != start) => None,
-                Ok(got) => Some(got),
-                // The purge took the files the read was in.
-                Err(_) if start < first() => None,
-                Err(e) => return Err(e),
-            }
+    /// Anything else would not do: openraft sends what it gets after the entry
+    /// before `start`, whatever comes first, so a later beginning would be a
+    /// hole in a member's log; and it takes nothing for a heartbeat, at the same
+    /// place again and again, so the member would wait for good. An entry that
+    /// was purged is an error then, and stops this node's raft. No stream asks
+    /// for one: openraft purges nothing that one may read. Until 0.10.2 it did (a
+    /// member back with an empty data directory made it forget a stream that
+    /// went on reading), and this read answered nothing then.
+    ///
+    /// Nothing is the answer only when nothing was asked for, and to a stream of
+    /// a leader that is none any more: the next leader has this node cut off what
+    /// was not committed, and openraft does not wait for the closed stream there.
+    /// It drops what such a stream reads.
+    fn read_for_replication(&self, start: u64, end: u64) -> Result<Vec<REntry>, NoRead> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let plan = self.plan_read(start, end);
+        let cuts = plan.cuts;
+        let got = self.fetch(plan);
+        self.stream_answer(start, end, cuts, got)
+    }
+
+    /// What `got` is to the stream that asked for `[start, end)` when the log
+    /// had been cut `cuts` times.
+    fn stream_answer(
+        &self,
+        start: u64,
+        end: u64,
+        cuts: u64,
+        got: io::Result<Vec<REntry>>,
+    ) -> Result<Vec<REntry>, NoRead> {
+        let failed = match got {
+            Ok(es) if es.first().is_some_and(|e| e.log_id.index == start) => return Ok(es),
+            Ok(_) => None,
+            Err(e) => Some(e),
         };
-        Ok(read.unwrap_or_else(|| {
-            tracing::warn!(
-                target: "rsm",
-                start,
-                first = first(),
-                "raft: a replication stream asked for entries purged since it chose them; \
-                 it sends a heartbeat instead",
-            );
-            Vec::new()
-        }))
+        let m = self.inner.mem.lock().expect("log mem");
+        if m.purged.is_some_and(|p| p.index >= start) {
+            return Err(NoRead::Purged(format!(
+                "a replication stream asked for the raft log entries {start}..{end}, and the \
+                 log is purged below {}",
+                m.first()
+            )));
+        }
+        if m.cuts != cuts || m.last_log_id.is_none_or(|l| l.index < start) {
+            return Ok(Vec::new());
+        }
+        Err(NoRead::Failed(failed.unwrap_or_else(|| {
+            io::Error::other(format!(
+                "raft log entry {start} was not read: the log begins at {}",
+                m.first()
+            ))
+        })))
     }
 
     /// Every entry with an openraft index in `[start, end)` the log holds, in
@@ -918,23 +1015,33 @@ impl LogStore {
     /// index it gets (a replication stream reads with
     /// [`Self::read_for_replication`]).
     pub(crate) fn read_range(&self, start: u64, end: u64) -> io::Result<Vec<REntry>> {
-        let (disk_end, from_cache, start) = {
-            let m = self.inner.mem.lock().expect("log mem");
-            let first = m.first();
-            let last_excl = m.last_log_id.map_or(0, |l| l.index + 1);
-            let start = start.max(first);
-            let end = end.min(last_excl);
-            if start >= end {
-                return Ok(Vec::new());
-            }
-            let cache_start = m.cache.keys().next().copied().unwrap_or(end).min(end);
-            let from_cache: Vec<REntry> = m
+        self.fetch(self.plan_read(start, end))
+    }
+
+    fn plan_read(&self, start: u64, end: u64) -> ReadPlan {
+        let m = self.inner.mem.lock().expect("log mem");
+        let start = start.max(m.first());
+        let end = end.min(m.last_log_id.map_or(0, |l| l.index + 1)).max(start);
+        let cache_start = m.cache.keys().next().copied().unwrap_or(end).min(end);
+        ReadPlan {
+            start,
+            disk_end: cache_start,
+            from_cache: m
                 .cache
                 .range(start.max(cache_start)..end)
                 .map(|(_, e)| e.clone())
-                .collect();
-            (cache_start, from_cache, start)
-        };
+                .collect(),
+            cuts: m.cuts,
+        }
+    }
+
+    fn fetch(&self, plan: ReadPlan) -> io::Result<Vec<REntry>> {
+        let ReadPlan {
+            start,
+            disk_end,
+            from_cache,
+            ..
+        } = plan;
         // Entries recovered at open above the applied index sit in the cache in
         // their payload-free form: enough to apply, not to replicate. A leader
         // that restarts with an uncommitted entry and wins the next election must
@@ -1264,8 +1371,11 @@ impl RaftLogReader<TypeConfig> for LogStore {
         end: u64,
     ) -> Result<Vec<REntry>, io::Error> {
         #[cfg(test)]
-        self.inner.read_gate.pass(start).await;
-        self.read_for_replication(start, end)
+        let held = self.inner.read_gate.pass(start).await;
+        let got = self.read_for_replication(start, end).map_err(NoRead::stop);
+        #[cfg(test)]
+        self.inner.read_gate.note(held, &got);
+        got
     }
 }
 
@@ -1385,6 +1495,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             let freed: usize = removed.values().map(entry_mem).sum();
             m.cache_bytes = m.cache_bytes.saturating_sub(freed);
             m.last_log_id = max_log_id(last_log_id, m.purged);
+            m.cuts += 1;
             // A partition created by an entry that is being thrown away must not
             // keep routing its pid (a new leader may give that pid to another
             // queue).
@@ -2161,22 +2272,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A replication stream chose `(4, 12]` (it sends after entry 4), then the
-    /// log was purged up to entry 9. Its read gets nothing, never 10..=12
-    /// (openraft would send them after entry 4: a hole). Other readers still
-    /// get what the log holds of their range, from memory or from disk.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_replication_read_the_purge_passed_gets_nothing() {
+    /// Append `entries` and wait until they are on disk.
+    async fn append_and_wait(log: &mut LogStore, entries: Vec<REntry>) {
         use openraft::type_config::TypeConfigExt;
-        let dir = scratch("repl-read");
-        let opened = open(&dir, 0);
-        let mut log = opened.store.clone();
-        let entries: Vec<REntry> = (0..20)
-            .map(|i| REntry {
-                log_id: log_id(1, i),
-                payload: EntryPayload::Blank,
-            })
-            .collect();
         let (tx, rx) = TypeConfig::oneshot();
         log.append(entries, IOFlushed::signal(tx)).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(20), rx)
@@ -2184,7 +2282,31 @@ mod tests {
             .expect("flushed within 20 s")
             .unwrap()
             .unwrap();
-        let indexes = |es: Vec<REntry>| es.iter().map(|e| e.log_id.index).collect::<Vec<_>>();
+    }
+
+    /// A log with the entries `0..20`, on disk.
+    async fn twenty(tag: &str) -> (PathBuf, Opened) {
+        let dir = scratch(tag);
+        let opened = open(&dir, 0);
+        append_and_wait(&mut opened.store.clone(), blanks(0, 20)).await;
+        (dir, opened)
+    }
+
+    fn indexes(es: Vec<REntry>) -> Vec<u64> {
+        es.iter().map(|e| e.log_id.index).collect()
+    }
+
+    /// A replication stream that asks for a purged entry is refused, never
+    /// answered with the entries after it (openraft would send them after the
+    /// entry before the first one it asked for: a hole) nor with nothing
+    /// (openraft would send a heartbeat instead, and again). Other readers
+    /// still get what the log holds of their range, from memory or from disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replication_read_of_a_purged_entry_is_an_error() {
+        crate::rsm::fatal::act_as_binary_for_test(true);
+        let _ = crate::rsm::fatal::take_exit_for_test();
+        let (dir, opened) = twenty("repl-read").await;
+        let mut log = opened.store.clone();
         assert_eq!(
             indexes(log.limited_get_log_entries(5, 13).await.unwrap()),
             (5..13).collect::<Vec<_>>()
@@ -2197,11 +2319,16 @@ mod tests {
                 log.evict(19, 19);
                 assert_eq!(log.cached().0, 0);
             }
-            assert!(
-                log.limited_get_log_entries(5, 13).await.unwrap().is_empty(),
-                "from disk: {from_disk}"
-            );
-            assert!(log.limited_get_log_entries(9, 13).await.unwrap().is_empty());
+            for (start, end) in [(5, 13), (9, 13), (5, 9), (0, 1)] {
+                let refused = log.limited_get_log_entries(start, end).await;
+                let why = refused.expect_err("a purged entry").to_string();
+                assert!(
+                    why.contains(&format!("{start}..{end}")) && why.contains("purged below 10"),
+                    "from disk: {from_disk}: {why}"
+                );
+                // openraft stops this node's raft on it: a broker starts again.
+                assert_eq!(crate::rsm::fatal::take_exit_for_test(), Some(75));
+            }
             assert_eq!(
                 indexes(log.limited_get_log_entries(10, 13).await.unwrap()),
                 vec![10, 11, 12],
@@ -2216,6 +2343,7 @@ mod tests {
                 indexes(log.try_get_log_entries(5..13).await.unwrap()),
                 vec![10, 11, 12]
             );
+            assert_eq!(crate::rsm::fatal::take_exit_for_test(), None);
         }
         log.close();
         drop(log);
@@ -2223,10 +2351,115 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Nothing is an answer, not an error, when nothing was asked for, and to a
+    /// stream of a leader that is none any more: the next leader had this node
+    /// drop the end of its log, which that stream was about to read. An error
+    /// would stop the node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replication_read_beyond_the_logs_end_gets_what_is_there() {
+        crate::rsm::fatal::act_as_binary_for_test(true);
+        let _ = crate::rsm::fatal::take_exit_for_test();
+        let (dir, opened) = twenty("repl-read-end").await;
+        let mut log = opened.store.clone();
+        log.purge(log_id(1, 9)).await.expect("purge");
+        for at in [0, 5, 12, 40] {
+            let none = log.limited_get_log_entries(at, at).await.unwrap();
+            assert!(none.is_empty(), "nothing asked for at {at}");
+        }
+        log.truncate_after(Some(log_id(1, 14)))
+            .await
+            .expect("truncate");
+        for start in [15, 17, 20] {
+            let gone = log.limited_get_log_entries(start, 25).await.unwrap();
+            assert!(gone.is_empty(), "from {start}");
+        }
+        assert_eq!(
+            indexes(log.limited_get_log_entries(13, 20).await.unwrap()),
+            vec![13, 14]
+        );
+        assert_eq!(crate::rsm::fatal::take_exit_for_test(), None);
+        log.close();
+        drop(log);
+        drop(opened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The end of the log is cut under a read that has begun: what a node that
+    /// led reads for a stream openraft has closed, while the next leader has it
+    /// drop those entries. After a restart they are in memory without their
+    /// payloads, which are in the queue logs the cut takes them from. The read
+    /// has nothing then, also once the next leader's entries are in their
+    /// place; an error would stop a healthy node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replication_read_that_a_cut_overtook_is_no_error() {
+        let (dir, opened) = twenty("repl-read-cut").await;
+        let mut log = opened.store.clone();
+        log.inner.mem.lock().unwrap().cache.insert(
+            15,
+            REntry {
+                log_id: log_id(1, 15),
+                payload: EntryPayload::Normal(AppEntry::recovered(Arc::new(Entry::noop()))),
+            },
+        );
+        let plan = log.plan_read(15, 20);
+        let cuts = plan.cuts;
+        log.truncate_after(Some(log_id(1, 14)))
+            .await
+            .expect("truncate");
+        let why = log.fetch(plan).expect_err("entry 15 is gone").to_string();
+        assert!(why.contains("payload-free"), "{why}");
+        let nothing = |log: &LogStore| {
+            let read = Err(io::Error::other(why.clone()));
+            let got = log.stream_answer(15, 20, cuts, read);
+            assert!(matches!(&got, Ok(es) if es.is_empty()), "{got:?}");
+        };
+        nothing(&log);
+        append_and_wait(&mut log, blanks_of(2, 15, 25)).await;
+        nothing(&log);
+        log.close();
+        drop(log);
+        drop(opened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An entry the log should hold and does not is an error, not a purged one
+    /// and never an empty answer. What the operating system refused is an error
+    /// a broker starts again on, as for a write.
+    #[test]
+    fn a_replication_read_that_failed_is_an_error() {
+        crate::rsm::fatal::act_as_binary_for_test(true);
+        let _ = crate::rsm::fatal::take_exit_for_test();
+        for (errno, code) in [(libc::EMFILE, Some(75)), (libc::ENOENT, None)] {
+            let e = NoRead::Failed(io::Error::from_raw_os_error(errno)).stop();
+            assert_eq!(e.raw_os_error(), Some(errno));
+            assert_eq!(crate::rsm::fatal::take_exit_for_test(), code, "{e}");
+        }
+        let dir = scratch("repl-read-hole");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let opened = open(&dir, 0);
+            let mut log = opened.store.clone();
+            append_and_wait(&mut log, blanks(10, 20)).await;
+            let e = log.limited_get_log_entries(5, 13).await;
+            let why = e.expect_err("entry 5 is not in the log").to_string();
+            assert!(!why.contains("purged"), "{why}");
+            log.close();
+        });
+        assert_eq!(crate::rsm::fatal::take_exit_for_test(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn blanks(from: u64, to: u64) -> Vec<REntry> {
+        blanks_of(1, from, to)
+    }
+
+    fn blanks_of(term: u64, from: u64, to: u64) -> Vec<REntry> {
         (from..to)
             .map(|i| REntry {
-                log_id: log_id(1, i),
+                log_id: log_id(term, i),
                 payload: EntryPayload::Blank,
             })
             .collect()

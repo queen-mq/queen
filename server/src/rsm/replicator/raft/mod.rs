@@ -2006,7 +2006,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                 c.token.clone(),
                 snap.clone(),
                 shared.members.clone(),
-                log.clone(),
+                &log,
                 c.group,
             )),
             _ => Net::None(NoNetwork),
@@ -2994,6 +2994,24 @@ impl<S: Store + 'static> RaftReplicator<S> {
         rsm_index(written.expect("a blank entry").log_id.index)
     }
 
+    /// openraft itself, for a test that decides who leads.
+    #[cfg(test)]
+    pub(crate) fn raft_for_test(&self) -> &RaftHandle<S> {
+        self.raft.as_ref().expect("raft")
+    }
+
+    /// The openraft index openraft has purged up to by its own account: that
+    /// moves when it issues a purge, and the log's own
+    /// ([`Self::purged_index`]) when the purge runs. The answer comes after
+    /// every call made before this one.
+    #[cfg(test)]
+    pub(crate) async fn purge_issued_for_test(&self) -> Option<u64> {
+        self.raft_for_test()
+            .with_raft_state(|st| st.log_ids.purged().map(|l| l.index))
+            .await
+            .expect("raft")
+    }
+
     /// openraft's metrics as they are now.
     #[cfg(test)]
     pub(crate) fn raft_metrics_for_test(&self) -> Option<openraft::RaftMetrics<TypeConfig>> {
@@ -3007,6 +3025,17 @@ impl<S: Store + 'static> RaftReplicator<S> {
         self.snapshot_for_test(upto).await;
         let raft = self.raft.as_ref().expect("raft");
         raft.trigger().purge_log(upto).await.expect("purge");
+    }
+
+    /// Ask openraft for a new snapshot, and to purge all that the one it has
+    /// covers, whatever its streams still read: it is openraft that must wait
+    /// for them. Only on a node that has built a snapshot already
+    /// ([`Self::snapshot_for_test`]).
+    #[cfg(test)]
+    pub(crate) async fn purge_all_for_test(&self) {
+        let raft = self.raft.as_ref().expect("raft");
+        let _ = raft.trigger().snapshot().await;
+        let _ = raft.trigger().purge_log(u64::MAX - 1).await;
     }
 
     /// Build a snapshot at openraft index `at_least` or later, and purge

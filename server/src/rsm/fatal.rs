@@ -10,7 +10,7 @@
 //! `tcpSocket`): a full outage until someone restarted them by hand. A full
 //! disk takes the same road.
 //!
-//! Two kinds of stop:
+//! Three kinds of stop:
 //! - ENVIRONMENTAL: the operating system refused a write (no space, no file
 //!   descriptor, an I/O error, a failed fsync). Nothing of the node's state
 //!   is wrong: the raft log is the write-ahead log, and a restart replays from
@@ -23,6 +23,9 @@
 //!   does not fit). A restart replays the same entry and stops on it again,
 //!   so the node stays stopped, visible in `/health`, as in 2.11; the way out
 //!   is `QUEEN_RAFT_APPLY_SKIP` or a code change.
+//! - OF THIS RUN: raft stopped on a state that is only in memory and should not
+//!   be ([`stopped_to_restart`]). Nothing on the disk is wrong and a start
+//!   clears it: the process exits like the first kind.
 //!
 //! The exit is the broker binary's default (`main.rs` marks it); the embedded
 //! library (`queen::Broker`) keeps the node stopped, as in 2.11, so a storage
@@ -120,8 +123,9 @@ fn is_broker_binary() -> bool {
 }
 
 /// `QUEEN_EXIT_ON_STORAGE_ERROR` (default: on for the broker binary, off for
-/// the embedded library): whether an environmental storage error ends the
-/// process (exit 75) so that the supervisor starts it again. Off, the node
+/// the embedded library): whether an environmental storage error, or a stop
+/// that a start clears ([`stopped_to_restart`]), ends the process (exit 75) so
+/// that the supervisor starts it again. Off, the node
 /// stays up and stopped, as in 2.11, until someone restarts it (in an
 /// embedding host: until the host restarts the broker).
 pub fn exit_on_storage_error() -> bool {
@@ -156,6 +160,18 @@ fn remedy(why: &str) -> &'static str {
 /// node stays stopped. Returns whether the process exits (in a unit test: is
 /// recorded as exiting, [`take_exit_for_test`]).
 pub fn storage_stopped(source: &str, why: &str, environmental: bool) -> bool {
+    let then = "Nothing of the node's state is lost, the restart replays the raft log";
+    refused("a write", then, source, why, environmental)
+}
+
+/// [`storage_stopped`] for a read: openraft stops a node whose raft log cannot
+/// be read, as it does on a write that failed.
+pub fn read_stopped(source: &str, why: &str, environmental: bool) -> bool {
+    let then = "This node could not read its own log";
+    refused("a read", then, source, why, environmental)
+}
+
+fn refused(what: &str, then: &str, source: &str, why: &str, environmental: bool) -> bool {
     if !environmental {
         return false;
     }
@@ -174,10 +190,36 @@ pub fn storage_stopped(source: &str, why: &str, environmental: bool) -> bool {
         why,
         remedy = remedy(why),
         exit_code = RESTART_EXIT_CODE,
-        "STORAGE ERROR: the operating system refused a write of the {source} ({why}). Nothing \
-         of the node's state is lost: the process exits {RESTART_EXIT_CODE} to be started again, \
-         and the restart replays the raft log. To do: {}",
+        "STORAGE ERROR: the operating system refused {what} of the {source} ({why}). {then}: \
+         the process exits {RESTART_EXIT_CODE} to be started again. To do: {}",
         remedy(why),
+    );
+    exit_process(RESTART_EXIT_CODE);
+    true
+}
+
+/// Raft of this node stops on a state of this run that should not be (`why`),
+/// with nothing wrong on its disk. A start clears it, and another node leads
+/// meanwhile: ends the process as [`storage_stopped`] does, under the same
+/// setting, and returns as it does.
+pub fn stopped_to_restart(source: &str, why: &str) -> bool {
+    if !exit_on_storage_error() {
+        tracing::error!(
+            target: "rsm",
+            source,
+            why,
+            "RAFT STOPPED: this node stays up, stopped (the embedded library, or QUEEN_EXIT_ON_STORAGE_ERROR=0). Nothing on its disk is wrong: restart it"
+        );
+        return false;
+    }
+    tracing::error!(
+        target: "rsm",
+        source,
+        why,
+        exit_code = RESTART_EXIT_CODE,
+        "RAFT STOPPED ({why}). Nothing on this node's disk is wrong: the process exits \
+         {RESTART_EXIT_CODE} to be started again. This should not happen: please report it with \
+         this line",
     );
     exit_process(RESTART_EXIT_CODE);
     true
@@ -522,5 +564,17 @@ mod tests {
         let why = "apply: entry: unknown effect kind 99";
         assert!(!storage_stopped("apply", why, text_environmental(why)));
         assert_eq!(take_exit_for_test(), None);
+    }
+
+    /// A state of this run ends a broker, which a start brings back, and never
+    /// the host of the embedded library.
+    #[test]
+    fn a_stop_that_a_start_clears_exits_75_in_the_broker_only() {
+        let _ = take_exit_for_test();
+        for (broker, code) in [(true, Some(RESTART_EXIT_CODE)), (false, None)] {
+            act_as_binary_for_test(broker);
+            assert_eq!(stopped_to_restart("raft log", "purged"), broker);
+            assert_eq!(take_exit_for_test(), code);
+        }
     }
 }
