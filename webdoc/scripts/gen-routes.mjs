@@ -99,7 +99,15 @@ const AUTH = "server/src/auth.rs";
 // Rust evaluates it: `POST /api/v1/feed` (every push of the tenant's queues in
 // log order) is read-only, right after the fetch arm whose records it reads,
 // and outside the `m === "GET"` block for the same reason (a body request).
-const ACCESS_FINGERPRINT = "52ced24484907d2d";
+// 2026-12-30: re-read for a broker with auth on. The cluster's own routes
+// (`/api/v1/cluster`, every verb) and every write under `/api/v1/namespaces`
+// are ADMIN, in the admin block after the connectors: they were read-write by
+// the fallthrough, so any service's token could move another service's
+// namespace. In the GET block, first: the routing map (`GET
+// /api/v1/namespaces`) is `any-role`, a level of its own, because a client
+// with a write-only token must read it to know where to push; one namespace's
+// row is read-only.
+const ACCESS_FINGERPRINT = "b03492f1a5801da6";
 
 /** PLAN_PG_CONNECTORS.md — the connectors config surface (feature `pg`). */
 function isConnectorsPath(path) {
@@ -130,8 +138,16 @@ function accessLevel(method, path) {
   // The Postgres connectors: every verb but GET is admin (see the GET arm for
   // the reads).
   if (isConnectorsPath(path) && m !== "GET") return "admin";
+  // The cluster itself, reads included, and every write of where a namespace
+  // lives: the operator's.
+  if (path === "/api/v1/cluster" || path.startsWith("/api/v1/cluster/")) return "admin";
+  if (path.startsWith("/api/v1/namespaces") && m !== "GET") return "admin";
 
   if (m === "GET") {
+    // The map clients route by: a token of any role. One namespace's row is a
+    // read.
+    if (path.replace(/\/+$/, "") === "/api/v1/namespaces") return "any-role";
+    if (path.startsWith("/api/v1/namespaces")) return "read-only";
     // The connectors' reads (redacted; the admin arm above takes the writes).
     if (isConnectorsPath(path)) return "read-only";
     if (path === "/status") return "read-only";
@@ -331,7 +347,7 @@ function main() {
   lines.push(
     `QueenMQ's broker serves **${routes.length} method + path pairs**. ` +
       `Every row below is read out of the router, the group router and the generic adapter behind it, and the ` +
-      `authorization table at build time.`,
+      `authorization table at build time. \`any-role\` takes a token of any of the four roles, a write-only one too.`,
     "",
   );
 

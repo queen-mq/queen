@@ -7836,7 +7836,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -7889,7 +7889,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -7942,7 +7942,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8004,7 +8004,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8068,7 +8068,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8130,7 +8130,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": true,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8203,7 +8203,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8265,7 +8265,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8338,7 +8338,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8411,7 +8411,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8484,7 +8484,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8548,7 +8548,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8612,7 +8612,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": true,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8676,7 +8676,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8740,7 +8740,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8802,7 +8802,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8875,7 +8875,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": false,
         "x-queen-handler": "server/src/rsm/facade/groups/cluster.rs::cluster_route",
         "x-queen-query-params": "adapter",
@@ -8950,7 +8950,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "any-role",
         "x-queen-tenant-scoped": true,
         "x-queen-handler": "server/src/rsm/facade/groups/nsroute.rs::namespaces_api",
         "x-queen-query-params": "adapter",
@@ -9022,7 +9022,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "read-only",
         "x-queen-tenant-scoped": true,
         "x-queen-handler": "server/src/rsm/facade/groups/nsroute.rs::namespaces_api",
         "x-queen-query-params": "adapter",
@@ -9092,7 +9092,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": true,
         "x-queen-handler": "server/src/rsm/facade/groups/nsroute.rs::namespaces_api",
         "x-queen-query-params": "adapter",
@@ -9175,7 +9175,7 @@
             }
           }
         },
-        "x-queen-access-level": "read-write",
+        "x-queen-access-level": "admin",
         "x-queen-tenant-scoped": true,
         "x-queen-handler": "server/src/rsm/facade/groups/nsroute.rs::namespaces_api",
         "x-queen-query-params": "adapter",

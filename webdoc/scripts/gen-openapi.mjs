@@ -456,6 +456,8 @@ function parseRouterChain(block) {
  * and the connectors writes are the DANGEROUS direction of the gap above — the
  * Rust makes them admin, so a spec that left them read-write would tell an SDK
  * author a destructive operator route needs only a read-write token.
+ * 2026-12-30: the cluster's own routes and the writes of a namespace's place are
+ * admin (the dangerous direction again), and the routing map is `any-role`.
  */
 function isConnectorsPath(path) {
   return path === "/api/v1/connectors" || path.startsWith("/api/v1/connectors/");
@@ -476,7 +478,14 @@ function accessLevel(method, path) {
   if (path === "/api/v1/resources/tenant" || path === "/api/v1/resources/quota") return "admin";
   // The Postgres connectors: every verb but GET is admin.
   if (isConnectorsPath(path) && m !== "GET") return "admin";
+  // The cluster itself, reads included, and every write of where a namespace
+  // lives: the operator's (see gen-routes.mjs).
+  if (path === "/api/v1/cluster" || path.startsWith("/api/v1/cluster/")) return "admin";
+  if (path.startsWith("/api/v1/namespaces") && m !== "GET") return "admin";
   if (m === "GET") {
+    // The map clients route by: a token of any role.
+    if (path.replace(/\/+$/, "") === "/api/v1/namespaces") return "any-role";
+    if (path.startsWith("/api/v1/namespaces")) return "read-only";
     // The connectors' reads (the admin arm above takes the writes).
     if (isConnectorsPath(path)) return "read-only";
     if (path === "/status") return "read-only";

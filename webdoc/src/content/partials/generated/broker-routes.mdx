@@ -15,7 +15,7 @@ description: "Every HTTP route the broker registers, with its access level and w
       - server/src/handlers/*.rs (Tenant extension)
 */}
 
-QueenMQ's broker serves **141 method + path pairs**. Every row below is read out of the router, the group router and the generic adapter behind it, and the authorization table at build time.
+QueenMQ's broker serves **141 method + path pairs**. Every row below is read out of the router, the group router and the generic adapter behind it, and the authorization table at build time. `any-role` takes a token of any of the four roles, a write-only one too.
 
 ### Message plane
 
@@ -155,32 +155,32 @@ QueenMQ's broker serves **141 method + path pairs**. Every row below is read out
 
 | Method | Path | Access level | Tenant-scoped |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/cluster` | read-write | no |
-| `GET` | `/api/v1/cluster/advice` | read-write | no |
-| `POST` | `/api/v1/cluster/advice/:id/dismiss` | read-write | no |
-| `POST` | `/api/v1/cluster/advice/:id/start` | read-write | no |
-| `GET` | `/api/v1/cluster/history` | read-write | no |
-| `GET` | `/api/v1/cluster/homes` | read-write | no |
-| `PUT` | `/api/v1/cluster/homes/default` | read-write | no |
-| `POST` | `/api/v1/cluster/homes/move` | read-write | yes |
-| `GET` | `/api/v1/cluster/moves` | read-write | no |
-| `POST` | `/api/v1/cluster/moves` | read-write | yes |
-| `GET` | `/api/v1/cluster/moves/:id` | read-write | no |
-| `POST` | `/api/v1/cluster/moves/:id/cancel` | read-write | no |
-| `POST` | `/api/v1/cluster/moves/:id/release` | read-write | no |
-| `POST` | `/api/v1/cluster/moves/:id/take-back` | read-write | no |
-| `POST` | `/api/v1/cluster/moves/:id/undo` | read-write | no |
-| `GET` | `/api/v1/cluster/sub-clusters` | read-write | no |
-| `POST` | `/api/v1/cluster/sub-clusters/:subCluster/retire` | read-write | no |
+| `GET` | `/api/v1/cluster` | admin | no |
+| `GET` | `/api/v1/cluster/advice` | admin | no |
+| `POST` | `/api/v1/cluster/advice/:id/dismiss` | admin | no |
+| `POST` | `/api/v1/cluster/advice/:id/start` | admin | no |
+| `GET` | `/api/v1/cluster/history` | admin | no |
+| `GET` | `/api/v1/cluster/homes` | admin | no |
+| `PUT` | `/api/v1/cluster/homes/default` | admin | no |
+| `POST` | `/api/v1/cluster/homes/move` | admin | yes |
+| `GET` | `/api/v1/cluster/moves` | admin | no |
+| `POST` | `/api/v1/cluster/moves` | admin | yes |
+| `GET` | `/api/v1/cluster/moves/:id` | admin | no |
+| `POST` | `/api/v1/cluster/moves/:id/cancel` | admin | no |
+| `POST` | `/api/v1/cluster/moves/:id/release` | admin | no |
+| `POST` | `/api/v1/cluster/moves/:id/take-back` | admin | no |
+| `POST` | `/api/v1/cluster/moves/:id/undo` | admin | no |
+| `GET` | `/api/v1/cluster/sub-clusters` | admin | no |
+| `POST` | `/api/v1/cluster/sub-clusters/:subCluster/retire` | admin | no |
 
 ### Namespaces
 
 | Method | Path | Access level | Tenant-scoped |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/namespaces` | read-write | yes |
-| `GET` | `/api/v1/namespaces/:namespace` | read-write | yes |
-| `PUT` | `/api/v1/namespaces/:namespace` | read-write | yes |
-| `PUT` | `/api/v1/namespaces/:namespace/aliases` | read-write | yes |
+| `GET` | `/api/v1/namespaces` | any-role | yes |
+| `GET` | `/api/v1/namespaces/:namespace` | read-only | yes |
+| `PUT` | `/api/v1/namespaces/:namespace` | admin | yes |
+| `PUT` | `/api/v1/namespaces/:namespace/aliases` | admin | yes |
 
 ### Operator surfaces
 

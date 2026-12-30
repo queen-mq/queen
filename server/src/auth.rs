@@ -13,7 +13,9 @@
 //! Access levels (PUBLIC < READ_ONLY < WRITE_ONLY < READ_WRITE < ADMIN) are NOT
 //! a strict ladder: WRITE_ONLY is non-hierarchical (a produce-only role passes
 //! `push` but is rejected on any read/consume route — issue #31), so the checks
-//! are role-set membership tests, not numeric comparisons.
+//! are role-set membership tests, not numeric comparisons. ANY_ROLE is the one
+//! level both a read-only and a write-only token pass: the map of the
+//! namespaces, which a client of either needs to find its broker.
 
 use crate::config::AuthConfig;
 use axum::extract::{Request, State};
@@ -38,6 +40,8 @@ pub struct AuthedSub(pub Option<String>);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AccessLevel {
     Public,
+    /// A token with any of the four roles.
+    AnyRole,
     ReadOnly,
     WriteOnly,
     ReadWrite,
@@ -165,6 +169,7 @@ impl Authenticator {
     fn allows(&self, c: &Claims, level: AccessLevel) -> bool {
         match level {
             AccessLevel::Public => true,
+            AccessLevel::AnyRole => self.is_read_only(c) || self.is_write_only(c),
             AccessLevel::ReadOnly => self.is_read_only(c),
             AccessLevel::WriteOnly => self.is_write_only(c),
             AccessLevel::ReadWrite => self.is_read_write(c),
@@ -451,9 +456,31 @@ pub fn route_access_level(method: &Method, path: &str) -> AccessLevel {
     if is_connectors_path(path) && m != "GET" {
         return Admin;
     }
+    // The cluster itself (`rsm/facade/groups/cluster.rs`): its sub-clusters,
+    // the moves between them, the homes, the advice. The operator's on every
+    // verb: a move or a retirement is for every service of the cluster at
+    // once, and the reads name every node, tenant and namespace of it.
+    if path == "/api/v1/cluster" || path.starts_with("/api/v1/cluster/") {
+        return Admin;
+    }
+    // Where a namespace lives, and what moves with it: the operator's to
+    // write. As loose a match as the router's own (`nsroute::ns_api`), which
+    // takes `/api/v1/namespacesbilling` for `billing`.
+    if path.starts_with("/api/v1/namespaces") && m != "GET" {
+        return Admin;
+    }
 
     // -------- READ_ONLY (GET status / info endpoints) --------
     if m == "GET" {
+        // The map a 3.0 client routes by, read with that client's own token:
+        // a service that only pushes must learn where to push.
+        if path.trim_end_matches('/') == "/api/v1/namespaces" {
+            return AnyRole;
+        }
+        // One namespace's row.
+        if path.starts_with("/api/v1/namespaces") {
+            return ReadOnly;
+        }
         // The connectors' reads (see the Admin arm above).
         if is_connectors_path(path) {
             return ReadOnly;
@@ -1347,6 +1374,103 @@ mod tests {
             );
         }
     }
+
+    /// HS256 with the secret of [`signed`], and no other key.
+    fn hs256() -> AuthConfig {
+        let mut cfg = cfg_with_alg("HS256");
+        cfg.public_key = String::new();
+        cfg.jwks_url = String::new();
+        cfg
+    }
+
+    /// A token of `role` that [`hs256`] accepts.
+    fn signed(role: &str) -> String {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &serde_json::json!({"sub": format!("t-{role}"), "role": role}),
+            &jsonwebtoken::EncodingKey::from_secret(b"secret"),
+        )
+        .expect("sign")
+    }
+
+    /// The routes of the cluster itself (`rsm/facade/groups/cluster.rs`).
+    const CLUSTER_ROUTES: [(Method, &str); 17] = [
+        (Method::GET, "/api/v1/cluster"),
+        (Method::GET, "/api/v1/cluster/advice"),
+        (Method::POST, "/api/v1/cluster/advice/a1/dismiss"),
+        (Method::POST, "/api/v1/cluster/advice/a1/start"),
+        (Method::GET, "/api/v1/cluster/history"),
+        (Method::GET, "/api/v1/cluster/homes"),
+        (Method::PUT, "/api/v1/cluster/homes/default"),
+        (Method::POST, "/api/v1/cluster/homes/move"),
+        (Method::GET, "/api/v1/cluster/moves"),
+        (Method::POST, "/api/v1/cluster/moves"),
+        (Method::GET, "/api/v1/cluster/moves/m1"),
+        (Method::POST, "/api/v1/cluster/moves/m1/cancel"),
+        (Method::POST, "/api/v1/cluster/moves/m1/release"),
+        (Method::POST, "/api/v1/cluster/moves/m1/take-back"),
+        (Method::POST, "/api/v1/cluster/moves/m1/undo"),
+        (Method::GET, "/api/v1/cluster/sub-clusters"),
+        (Method::POST, "/api/v1/cluster/sub-clusters/1/retire"),
+    ];
+
+    /// The cluster itself is its operator's: every route under
+    /// `/api/v1/cluster`, the reads too, and every write of where a namespace
+    /// lives. Until 2026-12-30 all of it was read-write by the fallthrough, so
+    /// with auth on any service's token could move another service's namespace
+    /// or retire a sub-cluster.
+    #[test]
+    fn only_an_admin_token_changes_the_cluster() {
+        let auth = Authenticator::new(hs256());
+        let may = |role: &str, method: &Method, path: &str| {
+            let claims = auth.parse_claims(&serde_json::json!({ "role": role }));
+            auth.allows(&claims, route_access_level(method, path))
+        };
+        let writes = [
+            (Method::PUT, "/api/v1/namespaces/billing"),
+            (Method::PUT, "/api/v1/namespaces/billing/aliases"),
+            (Method::POST, "/api/v1/namespaces/billing"),
+            (Method::DELETE, "/api/v1/namespaces/billing"),
+            // The router takes the name without the slash as well
+            // (`nsroute::ns_api`): this one places `billing` too.
+            (Method::PUT, "/api/v1/namespacesbilling"),
+        ];
+        for (method, path) in CLUSTER_ROUTES.iter().chain(&writes) {
+            for role in ["read-only", "write-only", "read-write"] {
+                assert!(!may(role, method, path), "{method} {path} as {role}");
+            }
+            assert!(may("admin", method, path), "{method} {path} as admin");
+        }
+        // Paths that merely start with the same letters are not the cluster's.
+        assert_eq!(
+            route_access_level(&Method::POST, "/api/v1/clusters"),
+            AccessLevel::ReadWrite
+        );
+    }
+
+    /// The map of the namespaces is what a 3.0 client routes by, and it reads
+    /// it with its own token, whatever that token may do: one that only pushes
+    /// must learn where to push. One namespace's row is a read like any other.
+    #[test]
+    fn every_role_reads_the_map_that_clients_route_by() {
+        let auth = Authenticator::new(hs256());
+        let may = |role: &str, path: &str| {
+            let claims = auth.parse_claims(&serde_json::json!({ "role": role }));
+            auth.allows(&claims, route_access_level(&Method::GET, path))
+        };
+        for path in ["/api/v1/namespaces", "/api/v1/namespaces/"] {
+            for role in ["read-only", "write-only", "read-write", "admin"] {
+                assert!(may(role, path), "{path} as {role}");
+            }
+            // A token the broker can verify, whose role it does not know.
+            assert!(!may("auditor", path), "{path} as a role nobody defined");
+        }
+        for role in ["read-only", "read-write", "admin"] {
+            assert!(may(role, "/api/v1/namespaces/billing"), "{role}");
+        }
+        assert!(!may("write-only", "/api/v1/namespaces/billing"));
+    }
+
     /// Every request's state holds `validate()`'s, for as long as the request
     /// lives (a waiting pop: its whole wait). With the JWKS download awaited
     /// in place it was 10,328 B, of which the download's HTTP request was
