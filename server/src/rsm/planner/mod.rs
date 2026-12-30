@@ -356,8 +356,9 @@ pub enum Plan {
     Empty(Outcome),
     /// Refused for the state it read, which may be that of entries still in
     /// flight: neither logged nor recorded, and answered as `Empty` is, once
-    /// they are committed. An `Err` is answered at once. Only a step's prepare
-    /// returns it ([`cross`]).
+    /// they are committed. An `Err` is answered at once. A step's prepare
+    /// returns it ([`cross`]), and a configure made from an older copy of a
+    /// reading queue ([`route::CATCH_UP_BEHIND`]).
     Refused(Refusal),
 }
 
@@ -3453,7 +3454,15 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // adds counts for the entry too: the marks of a reading are 16 bytes a
         // source partition. So does what a dead letter grew by when it was
         // encrypted. Before anything folds.
-        self.complete_routes(ov, &mut effects)?;
+        if let Err(r) = self.complete_routes(ov, &mut effects) {
+            // Whoever sent it reads the queue again and makes another. It has
+            // to find there what this one was judged on.
+            return if r.code == route::CATCH_UP_BEHIND {
+                Ok(Plan::Refused(r))
+            } else {
+                Err(r)
+            };
+        }
         self.check_planned_size(&effects)?;
         if catalog_sync.is_empty() {
             ov.apply_effects(&effects);

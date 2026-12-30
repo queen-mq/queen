@@ -975,7 +975,8 @@ fn plan_group<R: Reads + ?Sized>(
                     Ok(Plan::Empty(o)) => Out::Empty(o),
                     // Answered at once. No command planned here returns a
                     // `Plan::Refused`, which waits for the entries it read: a
-                    // step's prepare is planned late ([`Class::Late`]).
+                    // step's prepare is planned late ([`Class::Late`]), and a
+                    // configure on its own ([`Class::Alone`]).
                     Ok(Plan::Refused(r)) | Err(r) => Out::Refused(r),
                 };
                 if let Some(t0) = t0 {

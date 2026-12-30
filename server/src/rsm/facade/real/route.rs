@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use super::{Prebuilt, PushInput, RaftFacade};
 use crate::frames::{pack_frames, unpack_frames_ref, FrameIn, LinkRef};
-use crate::rsm::effect::{Effect, QueueConfig};
+use crate::rsm::effect::{Effect, QueueConfig, RouteCfg};
 use crate::rsm::facade::{ReqCtx, RsmError};
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::route::{self, cond};
@@ -43,6 +43,41 @@ const CATCH_UP_BATCH: usize = 1_000;
 /// refused one reads only what came since the last.
 const CATCH_UP_FLIPS: usize = 64;
 
+/// What one request has read of a reader's sources, beyond the marks of the
+/// reader's row. By source partition: its source, the mark its reading began
+/// from (`None`: none, so it began at the partition's first message), and
+/// where it got to.
+#[derive(Default)]
+struct ReadHere(HashMap<u64, (String, Option<u64>, u64)>);
+
+impl ReadHere {
+    /// Where each source partition is read to: the marks of the row, and what
+    /// this request has read since. Another request may have changed the
+    /// sources meanwhile. A source that is out has no place; and one whose mark
+    /// is gone from under this reading was taken out and is new again: what the
+    /// row says goes.
+    fn marks(&mut self, route: &RouteCfg) -> HashMap<u64, u64> {
+        let mut marks: HashMap<u64, u64> = route.marks.iter().copied().collect();
+        self.0.retain(|pid, (source, began, _)| {
+            route.sources.iter().any(|s| s.queue == *source)
+                && (began.is_none() || marks.get(pid) >= began.as_ref())
+        });
+        for (pid, (_, _, to)) in &self.0 {
+            let mark = marks.entry(*pid).or_insert(*to);
+            *mark = (*mark).max(*to);
+        }
+        marks
+    }
+
+    /// Partition `pid` of `source` is read to `to`, from `began` on.
+    fn at(&mut self, source: &str, pid: u64, began: Option<u64>, to: u64) {
+        self.0
+            .entry(pid)
+            .or_insert_with(|| (source.to_string(), began, to))
+            .2 = to;
+    }
+}
+
 /// A link waiting to be pushed: its reader partition, transaction id, id and
 /// frame.
 struct Pending {
@@ -53,12 +88,13 @@ struct Pending {
 }
 
 impl RaftFacade {
-    /// Catch reader `queue` up within `budget`. `Ok(true)`: it takes live
-    /// links now (or never was catching up); `Ok(false)`: the budget ran out,
-    /// its marks are recorded, and a later call goes on. `from_us`: a filtered
+    /// Catch reader `queue` up within `budget`, and within half of what the
+    /// call has left: the rest is for its answer. `Ok(true)`: it takes live
+    /// links now (or never was catching up); `Ok(false)`: the time ran out, its
+    /// marks are recorded, and a later call goes on. `from_us`: a filtered
     /// group that starts at an instant (`subscriptionFrom`) is linked nothing
     /// pushed before it.
-    pub(super) async fn catch_up(
+    pub(crate) async fn catch_up(
         &self,
         ctx: &ReqCtx,
         queue: &str,
@@ -66,22 +102,21 @@ impl RaftFacade {
         from_us: Option<i64>,
     ) -> Result<bool, RsmError> {
         let started = Instant::now();
+        let budget = budget.min(ctx.deadline.remaining() / 2);
         let ql = self.reader.clone();
+        let mut here = ReadHere::default();
         let mut flips = 0usize;
         loop {
             let Some(cfg) = self.queue_config_of(&ctx.tenant, queue).await? else {
                 return Ok(true);
             };
-            let Some(r) = cfg.route() else {
-                return Ok(true);
-            };
-            if !r.catching_up {
+            if !cfg.route().is_some_and(|r| r.catching_up) {
                 return Ok(true);
             }
-            let mut marks: HashMap<u64, u64> = r.marks.iter().copied().collect();
-            let finished = self
-                .catch_up_pass(ctx, queue, &cfg, &ql, &mut marks, started, budget, from_us)
-                .await?;
+            let finished = flips < CATCH_UP_FLIPS
+                && self
+                    .catch_up_pass(ctx, queue, &cfg, &ql, &mut here, started, budget, from_us)
+                    .await?;
             // A pass can take the whole budget, and a config is written back
             // whole: it is read again, as the cluster has it now. Until
             // 2026-12-23 the copy from before the pass was written. It undid
@@ -100,38 +135,21 @@ impl RaftFacade {
                 return Ok(false);
             }
             let nr = next.route_mut();
-            // Another request may have read further in some partition.
-            for (pid, to) in &nr.marks {
-                let mark = marks.entry(*pid).or_insert(*to);
-                *mark = (*mark).max(*to);
-            }
-            let mut m: Vec<(u64, u64)> = marks.into_iter().collect();
-            m.sort_unstable();
-            nr.marks = m;
+            nr.marks = here.marks(nr).into_iter().collect();
+            nr.marks.sort_unstable();
             if !finished {
                 // Out of time: keep the marks, go on next time.
                 self.submit_reader(ctx, queue, next).await?;
                 return Ok(false);
             }
             nr.catching_up = false;
-            match self.submit_reader(ctx, queue, next.clone()).await {
+            match self.submit_reader(ctx, queue, next).await {
                 Ok(()) => return Ok(true),
-                // Behind: messages came since the pass read the heads.
-                Err(RsmError::Retry { .. })
-                    if flips + 1 < CATCH_UP_FLIPS && started.elapsed() < budget =>
-                {
-                    flips += 1;
-                    // Record where this pass got to, still catching up, and read on.
-                    let mut keep = next;
-                    keep.route_mut().catching_up = true;
-                    self.submit_reader(ctx, queue, keep).await?;
-                }
-                Err(RsmError::Retry { .. }) => {
-                    let mut keep = next;
-                    keep.route_mut().catching_up = true;
-                    self.submit_reader(ctx, queue, keep).await?;
-                    return Ok(false);
-                }
+                // Behind: messages came since the pass read the heads, or
+                // another request changed the sources. Until 2026-12-30 this
+                // copy was written once more, to record the marks, and undid
+                // that change after its 200.
+                Err(RsmError::Retry { .. }) => flips += 1,
                 Err(e) => return Err(e),
             }
         }
@@ -226,7 +244,7 @@ impl RaftFacade {
 
     /// Read every source partition from its mark to its committed head and
     /// push the links the reader takes. `Ok(false)` when the budget ran out
-    /// first (the marks say how far it got).
+    /// first (`here` says how far it got).
     #[allow(clippy::too_many_arguments)]
     async fn catch_up_pass(
         &self,
@@ -234,7 +252,7 @@ impl RaftFacade {
         queue: &str,
         cfg: &QueueConfig,
         ql: &QLogReader,
-        marks: &mut HashMap<u64, u64>,
+        here: &mut ReadHere,
         started: Instant,
         budget: Duration,
         from_us: Option<i64>,
@@ -242,15 +260,26 @@ impl RaftFacade {
         let Some(r) = cfg.route() else {
             return Ok(true);
         };
+        let marks = here.marks(r);
         for source in r.sources.clone() {
             let conds = route::compiled(&source.where_json);
             let partition_by = r.partition_by.clone();
             let parts = self.source_partitions(ctx, &source.queue).await?;
             let qid = QLogReader::queue_id_of(&ctx.tenant, &source.queue);
             for (pid, name, log_start, head) in parts {
-                let mut off = marks.get(&pid).copied().unwrap_or(log_start).max(log_start);
+                let began = marks.get(&pid).copied();
+                let mut off = began.unwrap_or(log_start).max(log_start);
                 let mut pending: Vec<Pending> = Vec::new();
                 while off < head {
+                    // Before every record: a `where` that takes few messages
+                    // walks far between two links.
+                    if pending.len() >= CATCH_UP_BATCH || started.elapsed() >= budget {
+                        self.push_links(ctx, queue, &mut pending).await?;
+                        here.at(&source.queue, pid, began, off);
+                        if started.elapsed() >= budget {
+                            return Ok(false);
+                        }
+                    }
                     let ql2 = ql.clone();
                     let rec = tokio::task::spawn_blocking(move || ql2.read_owned(qid, pid, off))
                         .await
@@ -372,16 +401,9 @@ impl RaftFacade {
                         });
                     }
                     off = (rec.base_offset + u64::from(rec.count)).max(off + 1);
-                    if pending.len() >= CATCH_UP_BATCH {
-                        self.push_links(ctx, queue, &mut pending).await?;
-                        marks.insert(pid, off.min(head));
-                        if started.elapsed() >= budget {
-                            return Ok(false);
-                        }
-                    }
                 }
                 self.push_links(ctx, queue, &mut pending).await?;
-                marks.insert(pid, head);
+                here.at(&source.queue, pid, began, head);
                 if started.elapsed() >= budget {
                     return Ok(false);
                 }
@@ -746,5 +768,49 @@ impl RaftFacade {
                 leader_hint: hint.map(|h| h.to_string()),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReadHere;
+    use crate::rsm::effect::{RouteCfg, SourceRule};
+
+    /// What one request has read of the sources counts with what the row says,
+    /// and yields to it where another request changed the sources meanwhile.
+    #[test]
+    fn what_one_request_has_read_yields_to_a_changed_row() {
+        let row = |sources: &[&str], marks: &[(u64, u64)]| RouteCfg {
+            sources: sources
+                .iter()
+                .map(|q| SourceRule {
+                    queue: q.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            marks: marks.to_vec(),
+            catching_up: true,
+            ..Default::default()
+        };
+        let mut here = ReadHere::default();
+        let marks = |here: &mut ReadHere, sources: &[&str], marks: &[(u64, u64)]| {
+            let mut m: Vec<(u64, u64)> = here.marks(&row(sources, marks)).into_iter().collect();
+            m.sort_unstable();
+            m
+        };
+        here.at("a", 1, Some(5), 7);
+        here.at("a", 1, Some(7), 8);
+        here.at("b", 2, None, 3);
+        let both = ["a", "b"];
+        assert_eq!(marks(&mut here, &both, &[(1, 5)]), [(1, 8), (2, 3)]);
+        // Somebody else read `a` further, and `b` not as far.
+        let further = [(1, 10), (2, 1)];
+        assert_eq!(marks(&mut here, &both, &further), [(1, 10), (2, 3)]);
+        // `b` is out. In again, it is new.
+        assert_eq!(marks(&mut here, &["a"], &[(1, 5)]), [(1, 8)]);
+        assert_eq!(marks(&mut here, &both, &[(1, 5)]), [(1, 8)]);
+        // `a` was out and is in again, whole.
+        assert_eq!(marks(&mut here, &both, &[]), []);
+        assert_eq!(marks(&mut here, &both, &[(1, 5)]), [(1, 5)]);
     }
 }

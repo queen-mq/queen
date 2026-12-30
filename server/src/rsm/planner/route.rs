@@ -18,7 +18,7 @@
 //! ordinary queue (a transaction's `link`) makes it a HOLDER of the source,
 //! recorded on the source's route, so retention waits for it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -37,10 +37,18 @@ use super::{Overlay, Plan, Planner, PushCommand, PushItem, Refusal};
 const UNUSED_PARTITIONS: usize = 1_024;
 
 /// The refusal of a configure that would end a reading whose queue has not
-/// read its sources to their heads ([`Planner::keep_place`]). Retryable:
-/// nothing was changed, and the same configure goes on from where the reading
-/// is.
+/// read its sources to their heads, or whose sources are others by now
+/// ([`Planner::keep_place`]). Retryable: nothing was changed, and the same
+/// configure goes on from where the reading is.
 pub(crate) const CATCH_UP_BEHIND: &str = "catch_up_behind";
+
+/// Who reads through queue `name`, as a person knows it.
+fn shown_reader(name: &str) -> String {
+    match route::split_hidden(name) {
+        Some((q, group)) => format!("consumer group {group} of {q}"),
+        None => name.to_string(),
+    }
+}
 
 /// Messages that met no reader's partition field (`partitionBy` named a field
 /// the message does not have): the `queen_route_unrouted_total` counter.
@@ -440,7 +448,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             match e {
                 Effect::QueueUpsert { tenant, queue, cfg } => {
                     let old = self.cfg_pending(ov, &pending, tenant, queue)?;
-                    self.keep_place(ov, tenant, queue, old.as_ref(), cfg)?;
+                    self.keep_place(ov, &pending, tenant, queue, old.as_ref(), cfg)?;
                     // The planner's own lists survive any upsert.
                     let (readers, holders) = old
                         .as_ref()
@@ -550,10 +558,15 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                             });
                         }
                     }
-                    for s in new_sources.iter().filter(|s| !old_sources.contains(s)) {
+                    for s in &new_sources {
                         let Some(mut sc) = self.cfg_pending(ov, &pending, tenant, s)? else {
                             continue;
                         };
+                        // Also a source it had: one that was deleted and made
+                        // again lists nobody, and its pushes go nowhere else.
+                        if route::lists_reader(&sc, queue) {
+                            continue;
+                        }
                         let r = sc.route_mut();
                         if r.readers.len() >= route::max_readers_per_queue() {
                             return Err(Refusal::client(
@@ -564,9 +577,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                                 ),
                             ));
                         }
-                        if !r.readers.contains(queue) {
-                            r.readers.push(queue.clone());
-                        }
+                        r.readers.push(queue.clone());
                         pending.insert((tenant.clone(), s.clone()), Some(sc.clone()));
                         extra.push(Effect::QueueUpsert {
                             tenant: tenant.clone(),
@@ -713,6 +724,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     ///   ([`Self::plan_routes`]), so their marks start here. A configure is
     ///   planned with every entry before it in view, so none is missed and none
     ///   taken twice.
+    /// - A source that comes back is new, whether the queue stopped reading it
+    ///   or it was deleted and made again: what the queue had read of it does
+    ///   not count.
     ///
     /// Until 2026-12-30 the place was taken as sent (GH#167). A replacing
     /// configure had none: with `start: "all"` it read everything again each
@@ -721,6 +735,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     fn keep_place(
         &self,
         ov: &Overlay,
+        pending: &BTreeMap<(String, String), Option<QueueConfig>>,
         tenant: &str,
         queue: &str,
         old: Option<&QueueConfig>,
@@ -750,24 +765,63 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             let mark = marks.entry(pid).or_insert(to);
             *mark = (*mark).max(to);
         };
+        let names = |r: &RouteCfg| -> BTreeSet<String> {
+            r.sources.iter().map(|s| s.queue.clone()).collect()
+        };
+        let (had, has) = (names(before), names(r));
         if before.catching_up {
             for (pid, to) in &before.marks {
                 raise(*pid, *to);
             }
-            r.marks = marks.into_iter().collect();
             if !r.catching_up {
+                // Whoever ends a reading, or knows of none, does not change the
+                // sources too: this was made from the row as it was before they
+                // changed. Taken as it is, it would drop a source that somebody
+                // else has just been told is read.
+                if had != has {
+                    return Err(Refusal::retry(
+                        CATCH_UP_BEHIND,
+                        format!(
+                            "the sources of {} were changed by another call at the same moment. \
+                             Nothing was changed by this one: send it again",
+                            shown_reader(queue)
+                        ),
+                    ));
+                }
+                r.marks = marks.into_iter().collect();
                 self.check_flip(ov, tenant, queue, r)?;
                 r.marks.clear();
+                return Ok(());
             }
+            if !had.is_subset(&has) {
+                // A mark can also say "from now on": the place of a source goes
+                // with it.
+                let mut left: BTreeSet<Pid> = BTreeSet::new();
+                for q in &has {
+                    self.each_head(ov, tenant, q, &mut |pid, _| {
+                        left.insert(pid);
+                        Ok(())
+                    })?;
+                }
+                marks.retain(|pid, _| left.contains(pid));
+            }
+            r.marks = marks.into_iter().collect();
             return Ok(());
         }
-        let had = |q: &str| before.sources.iter().any(|b| b.queue == q);
-        if !r.catching_up || r.sources.iter().all(|s| had(&s.queue)) {
+        // Read before: named by this queue, and by the source as its reader.
+        let mut read: Vec<&String> = Vec::new();
+        for q in has.intersection(&had) {
+            let source = self.cfg_pending(ov, pending, tenant, q)?;
+            if source.is_some_and(|c| route::lists_reader(&c, queue)) {
+                read.push(q);
+            }
+        }
+        if !r.catching_up || read.len() == has.len() {
             r.catching_up = false;
             return Ok(());
         }
-        for s in r.sources.iter().filter(|s| had(&s.queue)) {
-            self.each_head(ov, tenant, &s.queue, &mut |pid, head| {
+        for q in read {
+            self.each_head(ov, tenant, q, &mut |pid, head| {
                 raise(pid, head);
                 Ok(())
             })?;
@@ -793,16 +847,13 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 if head <= read_to {
                     return Ok(());
                 }
-                let reader = match route::split_hidden(queue) {
-                    Some((q, group)) => format!("consumer group {group} of {q}"),
-                    None => queue.to_string(),
-                };
                 Err(Refusal::retry(
                     CATCH_UP_BEHIND,
                     format!(
-                        "{reader} has not finished reading the history of {} (partition {pid} \
-                         is read up to message {read_to} of {head}). Nothing was changed: send \
-                         the same configure again",
+                        "{} has not finished reading the history of {} (partition {pid} is read \
+                         up to message {read_to} of {head}). Nothing was changed: send the same \
+                         configure again",
+                        shown_reader(queue),
                         s.queue
                     ),
                 ))

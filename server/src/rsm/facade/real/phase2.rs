@@ -82,6 +82,19 @@ pub(super) fn next_command(ctx: &ReqCtx) -> ReqCtx {
     }
 }
 
+/// How often a configure is made again from the queue as it is by then, when
+/// another call began or changed a reading between its read and its entry
+/// ([`still_reading`]).
+const CONFIGURE_AGAIN: usize = 3;
+
+/// A configure that was sent, and what came back.
+struct SentConfigure {
+    reply: Reply,
+    cfg: QueueConfig,
+    /// It adds a source with its history.
+    start_all: bool,
+}
+
 impl RaftFacade {
     /// A route's answer. That of a list which other groups have parts of says
     /// what this part has ([`ApiOut::lives`]).
@@ -362,63 +375,26 @@ impl RaftFacade {
             }
         }
 
-        self.linearizable(&ctx).await?;
-        let store = self.store.clone();
-        let tenant = ctx.tenant.clone();
-        let q = queue.to_string();
-        let old = tokio::task::spawn_blocking(move || store.read(|r| r.queue(&tenant, &q)))
-            .await
-            .map_err(|e| RsmError::Internal(format!("configure read: {e}")))?
-            .map_err(read_error)?;
-        let now = super::wall_micros();
-        let mut cfg = if !replace {
-            old.clone().unwrap_or_else(|| configured_defaults(now))
-        } else {
-            configured_defaults(now)
-        };
-        if let Some(old) = &old {
-            cfg.id = old.id;
-            cfg.created_at_us = old.created_at_us;
-        }
-        apply_config_options(&mut cfg, &opts)?;
-        // Routing (PLAN_ROUTING.md §5): a reading queue's sources.
-        if crate::rsm::route::is_hidden(queue) {
-            return Err(reject(
-                "bad_request",
-                "a queue name may not contain U+0001 (the separator of filtered groups)",
-            ));
-        }
-        let reading = ["from", "where", "partitionBy", "start"]
-            .iter()
-            .any(|k| opts.contains_key(*k));
-        if reading && !self.cluster_allows(crate::rsm::effect::VERSION_8) {
-            return Err(super::headers_need_version_8());
-        }
-        let start_all = apply_route_options(&mut cfg, &opts, old.as_ref(), queue)?;
-        if !start_all {
-            self.start_added_sources_now(&ctx, &mut cfg, old.as_ref())
+        let mut sent = self.send_configure(&ctx, queue, &opts, replace).await?;
+        for _ in 0..CONFIGURE_AGAIN {
+            if still_reading(&sent.reply).is_none() {
+                break;
+            }
+            sent = self
+                .send_configure(&next_command(&ctx), queue, &opts, replace)
                 .await?;
         }
-        let reply = self
-            .send_effects(
-                &ctx,
-                vec![Effect::QueueUpsert {
-                    tenant: ctx.tenant.clone(),
-                    queue: queue.to_string(),
-                    cfg: cfg.clone(),
-                }],
-            )
-            .await?;
-        if let Some(out) = still_reading(&reply) {
+        if let Some(out) = still_reading(&sent.reply) {
             return Ok(out);
         }
-        Self::effects_answer(reply)?;
+        Self::effects_answer(sent.reply)?;
+        let start_all = sent.start_all;
         // The committed config: the planner completes a reader's settings
         // from its sources (planner/route.rs).
         let cfg = self
             .queue_config_of(&ctx.tenant, queue)
             .await?
-            .unwrap_or(cfg);
+            .unwrap_or(sent.cfg);
         // A reader still catching up (started now, or before and not done)
         // goes on within this request's budget.
         let catching = cfg.route().is_some_and(|r| r.catching_up);
@@ -440,6 +416,85 @@ impl RaftFacade {
             answer["catchingUp"] = Value::Bool(!caught_up);
         }
         Ok(ApiOut::json(200, answer.to_string()))
+    }
+
+    /// Put `opts` on `queue` as it is now (`replace`: on the defaults) and send
+    /// it.
+    async fn send_configure(
+        &self,
+        ctx: &ReqCtx,
+        queue: &str,
+        opts: &Map<String, Value>,
+        replace: bool,
+    ) -> Result<SentConfigure, RsmError> {
+        self.linearizable(ctx).await?;
+        let store = self.store.clone();
+        let tenant = ctx.tenant.clone();
+        let q = queue.to_string();
+        let (old, reads) = tokio::task::spawn_blocking(move || {
+            store.read(|r| {
+                let old = r.queue(&tenant, &q)?;
+                let mut reads = Vec::new();
+                for s in old
+                    .iter()
+                    .filter_map(|c| c.route())
+                    .flat_map(|r| &r.sources)
+                {
+                    let source = r.queue(&tenant, &s.queue)?;
+                    if source.is_some_and(|c| crate::rsm::route::lists_reader(&c, &q)) {
+                        reads.push(s.queue.clone());
+                    }
+                }
+                Ok((old, reads))
+            })
+        })
+        .await
+        .map_err(|e| RsmError::Internal(format!("configure read: {e}")))?
+        .map_err(read_error)?;
+        let now = super::wall_micros();
+        let mut cfg = if !replace {
+            old.clone().unwrap_or_else(|| configured_defaults(now))
+        } else {
+            configured_defaults(now)
+        };
+        if let Some(old) = &old {
+            cfg.id = old.id;
+            cfg.created_at_us = old.created_at_us;
+        }
+        apply_config_options(&mut cfg, opts)?;
+        // Routing (PLAN_ROUTING.md §5): a reading queue's sources.
+        if crate::rsm::route::is_hidden(queue) {
+            return Err(reject(
+                "bad_request",
+                "a queue name may not contain U+0001 (the separator of filtered groups)",
+            ));
+        }
+        let reading = ["from", "where", "partitionBy", "start"]
+            .iter()
+            .any(|k| opts.contains_key(*k));
+        if reading && !self.cluster_allows(crate::rsm::effect::VERSION_8) {
+            return Err(super::headers_need_version_8());
+        }
+        let start_all = apply_route_options(&mut cfg, opts, old.as_ref(), &reads, queue)?;
+        if !start_all {
+            self.start_added_sources_now(ctx, &mut cfg, old.as_ref())
+                .await?;
+        }
+        let reply = self
+            .send_effects(
+                ctx,
+                vec![Effect::QueueUpsert {
+                    tenant: ctx.tenant.clone(),
+                    queue: queue.to_string(),
+                    cfg: cfg.clone(),
+                }],
+            )
+            .await?;
+        Ok(SentConfigure {
+            reply,
+            cfg,
+            start_all,
+        })
     }
 
     /// `DELETE /api/v1/resources/queues/:queue` with routing's rules
@@ -1813,12 +1868,14 @@ const READER_KEEPS: [&str; 9] = [
 ];
 
 /// A reading queue's options (`from`, `where`, `partitionBy`, `start`) into
-/// `cfg`'s route. `Ok(true)` when a source is added with its history
-/// (`start: "all"`): the catch-up reads it before the queue takes live links.
+/// `cfg`'s route. `reads`: the sources it reads already. `Ok(true)` when a
+/// source is added with its history (`start: "all"`): the catch-up reads it
+/// before the queue takes live links.
 fn apply_route_options(
     cfg: &mut QueueConfig,
     o: &Map<String, Value>,
     old: Option<&QueueConfig>,
+    reads: &[String],
     queue: &str,
 ) -> Result<bool, RsmError> {
     use crate::rsm::route::cond;
@@ -1848,29 +1905,22 @@ fn apply_route_options(
             }
             return Ok(false);
         }
-        // A reader's where/partitionBy changed, with its sources as they are.
-        return apply_route_options(
-            cfg,
-            &{
-                let mut m = o.clone();
-                m.insert(
-                    "from".into(),
-                    Value::Array(
-                        cfg.route()
-                            .map(|r| {
-                                r.sources
-                                    .iter()
-                                    .map(|s| Value::String(s.queue.clone()))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                    ),
-                );
-                m
-            },
-            old,
-            queue,
-        );
+        // The sources as they are, each with its own `where` unless the call
+        // has one for all of them.
+        let own_where = o.get("where").is_none_or(Value::is_null);
+        let source = |s: &crate::rsm::effect::SourceRule| {
+            let mut from = json!({"queue": s.queue});
+            if own_where {
+                from["where"] = serde_json::from_str(&s.where_json).unwrap_or(Value::Null);
+            }
+            from
+        };
+        let from = cfg
+            .route()
+            .map(|r| r.sources.iter().map(source).collect::<Vec<_>>());
+        let mut o = o.clone();
+        o.insert("from".into(), Value::Array(from.unwrap_or_default()));
+        return apply_route_options(cfg, &o, old, reads, queue);
     };
     if from.is_null() {
         // No longer a reader: what it holds stays readable.
@@ -1989,7 +2039,7 @@ fn apply_route_options(
     // The history of a source is read once, when a call with `start: "all"`
     // adds it; a change of `where` applies from the next push.
     let before = old.and_then(QueueConfig::route).filter(|r| r.is_reader());
-    let start_all = start_all && sources.iter().any(|s| !reads(before, &s.queue));
+    let start_all = start_all && sources.iter().any(|s| !reads.contains(&s.queue));
     let r = cfg.route_mut();
     r.sources = sources;
     r.partition_by = partition_by;
@@ -2002,15 +2052,10 @@ fn apply_route_options(
     Ok(start_all)
 }
 
-/// Whether `route` is a reader's that reads queue `source`.
-fn reads(route: Option<&crate::rsm::effect::RouteCfg>, source: &str) -> bool {
-    route.is_some_and(|r| r.sources.iter().any(|s| s.queue == source))
-}
-
 /// The answer to a configure that would have ended a reading before its end
-/// (`planner/route.rs`, `keep_place`): another configure began it between this
-/// one's read of the queue and its entry, or a node of an earlier release sent
-/// this one. `None` for any other reply.
+/// (`planner/route.rs`, `keep_place`): another configure began or changed it
+/// between this one's read of the queue and its entry. `None` for any other
+/// reply.
 fn still_reading(reply: &Reply) -> Option<ApiOut> {
     match reply {
         Reply::Refused(r) if r.code == crate::rsm::planner::route::CATCH_UP_BEHIND => Some(
@@ -2062,7 +2107,9 @@ pub(crate) fn route_json(c: &QueueConfig) -> Value {
 }
 
 /// [`route_json`] of `name`, each reader with the `where` it reads `name` by
-/// (a filtered group's included): what the queue list and page show. With
+/// (a filtered group's included), and `linked: false` on a source whose
+/// messages do not come here ([`crate::rsm::route::lists_reader`]) until the
+/// next configure: what the queue list and page show. With
 /// `detail` (one queue's page) each reader and holder also says how old the
 /// oldest message it still keeps is (`oldestUnconsumedAt`, a holder's
 /// `holdsRetention`), and a catch-up how far it got (`catchUp`): reads of
@@ -2094,6 +2141,15 @@ pub(crate) fn route_json_read<R: Reads + ?Sized>(
         Ok(at)
     };
     let age = |at: Option<i64>| at.map_or(Value::Null, |us| json!(reads::iso_ms(us)));
+    if let Some(rows) = v.get_mut("from").and_then(Value::as_array_mut) {
+        // Not a source any more, though named: deleted, and maybe made again.
+        for (row, s) in rows.iter_mut().zip(&rt.sources) {
+            let source = r.queue(tenant, &s.queue)?;
+            if !source.is_some_and(|c| crate::rsm::route::lists_reader(&c, name)) {
+                row["linked"] = Value::Bool(false);
+            }
+        }
+    }
     if let Some(rows) = v.get_mut("readers").and_then(Value::as_array_mut) {
         for (row, reader) in rows.iter_mut().zip(&rt.readers) {
             let Some(rc) = r.queue(tenant, reader)? else {

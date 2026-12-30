@@ -63,6 +63,15 @@ pub fn shown_name(name: &str) -> &str {
     split_hidden(name).map_or(name, |(q, _)| q)
 }
 
+/// Whether `source` passes its messages on to `reader`. A queue that names a
+/// source is not always one of its readers: a source that was deleted (`force`)
+/// and made again is a new queue, and lists nobody.
+pub fn lists_reader(source: &QueueConfig, reader: &str) -> bool {
+    source
+        .route()
+        .is_some_and(|r| r.readers.iter().any(|q| q == reader))
+}
+
 /// Every queue of `tenant` a client can see, in name order, into `cb`, and
 /// how many it saw. A filtered group's hidden queue is part of its group,
 /// never a queue of its own: a listing, a count or a walk over "every queue"
