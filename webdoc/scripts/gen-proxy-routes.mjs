@@ -148,7 +148,12 @@ const PROXY_ROUTES = "proxy/src/routes.rs";
 // shape-exact (`is_cluster_route` and `is_namespaces_route`): every registered
 // read and write is `RouteClass::Operator`, and every other spelling under
 // either prefix fails closed as `Blocked`. `is_operator_route` is untouched.
-const CLASSIFY_FINGERPRINT = "6fe21ab31dc0e264";
+// 2026-12-30: the reads at the end of `classify` are bounded by method, as the
+// messages family beside them was: GET, HEAD and `POST /api/v1/resources/kv/list`.
+// Any other method there is `Blocked`, where it was `Read`. No route the broker
+// has changes its class. The gateway also spells the path plainly before it asks
+// for the class (`plain_path`), which no published path needs.
+const CLASSIFY_FINGERPRINT = "0b4136e5962b54ad";
 const OPERATOR_FINGERPRINT = "0eca43d77dc8c6f2";
 // 2026-12-29: the two shapes `classify` asks about sub-clusters have their own
 // fingerprints. `is_cluster_route` gained `take-back` on 2026-12-23, `classify`
@@ -375,13 +380,14 @@ function classify(m, p) {
     return "blocked";
   }
 
-  // The messages family is METHOD-BOUNDED, and it is the only read prefix that
-  // is: it contains writes (the DELETE and the retry POST, both classified
-  // above), and a method-agnostic `Read` in front of a family that writes is
-  // exactly what published the replay route as a read. GET — and the HEAD axum
-  // answers from it — is the read; everything else fails closed.
+  // Every read family is METHOD-BOUNDED. The messages family contains writes
+  // (the DELETE and the retry POST, both classified above), and a
+  // method-agnostic `Read` in front of a family that writes is exactly what
+  // published the replay route as a read. GET — and the HEAD axum answers from
+  // it — is the read; everything else fails closed.
+  const reads = m === "GET" || m === "HEAD";
   if (p === "/api/v1/messages" || p.startsWith("/api/v1/messages/")) {
-    return m === "GET" || m === "HEAD" ? "read" : "blocked";
+    return reads ? "read" : "blocked";
   }
   if (
     p.startsWith("/api/v1/resources") ||
@@ -391,7 +397,7 @@ function classify(m, p) {
     p === "/api/v1/dlq" ||
     p.startsWith("/api/v1/traces")
   ) {
-    return "read";
+    return reads || (m === "POST" && p === "/api/v1/resources/kv/list") ? "read" : "blocked";
   }
 
   if (p.startsWith("/api/")) return "blocked";

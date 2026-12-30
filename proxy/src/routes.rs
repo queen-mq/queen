@@ -194,7 +194,40 @@ fn is_connectors_route(m: &axum::http::Method, p: &str) -> bool {
     }
 }
 
-/// Classify a broker-bound request. `path` is the URL path only (no query).
+/// `path` with nothing escaped that needs no escape: a letter, a digit, `-`,
+/// `.`, `_` or `~` stands for itself, so `%71` is one more spelling of `q`
+/// (RFC 3986, 6.2.2.2). The broker decodes a segment before it matches it
+/// (`server/src/rsm/facade/real/phase2/reads.rs`, `api_dynamic`), so the
+/// gateway spells the path plainly before anything reads it: what it checks is
+/// the route that answers. What stays escaped is part of a name. No route has
+/// such a character, and a `%2F` ends no segment, here or at the broker.
+pub fn plain_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.contains('%') {
+        return path.into();
+    }
+    let hex = |c: u8| (c as char).to_digit(16);
+    let mut out: Vec<u8> = Vec::with_capacity(path.len());
+    for c in path.bytes() {
+        out.push(c);
+        // `while`: a character can complete an escape begun before it
+        // (`%%37%31` is `%71`), and none is to be left for the broker.
+        while let [.., b'%', hi, lo] = out[..] {
+            let c = match (hex(hi), hex(lo)) {
+                (Some(hi), Some(lo)) => (hi * 16 + lo) as u8,
+                _ => break,
+            };
+            if !c.is_ascii_alphanumeric() && !b"-._~".contains(&c) {
+                break;
+            }
+            out.truncate(out.len() - 3);
+            out.push(c);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned().into()
+}
+
+/// Classify a broker-bound request. `path` is the URL path only (no query),
+/// spelled plainly ([`plain_path`]).
 pub fn classify(method: &axum::http::Method, path: &str) -> RouteClass {
     use axum::http::Method;
     let m = method;
@@ -677,8 +710,8 @@ pub fn classify(method: &axum::http::Method, path: &str) -> RouteClass {
 
     // --- reads ---
     //
-    // The messages family is METHOD-BOUNDED, and it is the only one below that
-    // is. This is the root of the P0 the replay arms above fix (§1.4): a
+    // Every family here is METHOD-BOUNDED. For the messages family this is the
+    // root of the P0 the replay arms above fix (§1.4): a
     // method-agnostic `Read` prefix in front of a family that contains WRITES
     // hands write authority out by path shape, so the one route of the family
     // that pushed a message and deleted a dead-letter row wore the class every
@@ -693,10 +726,12 @@ pub fn classify(method: &axum::http::Method, path: &str) -> RouteClass {
     // HEAD rides with GET because axum answers one from the other on a `get`
     // route, so blocking it would refuse a request the broker serves.
     //
-    // The prefixes below stay method-agnostic on purpose: they are read
-    // families with no write member, and one of them takes a POST that MUST be
-    // `Read` — the KV browser's `POST /api/v1/resources/kv/list`, whose cursor
-    // is a key and therefore cannot travel in a query string (§2.5, pinned by
+    // The prefixes below had no method until 2026-12-30, as read families with
+    // no write member: a write whose arm above missed it was a `Read`, and that
+    // is how a queue's `DELETE` with one letter escaped passed for one. One
+    // POST under them MUST be `Read` — the KV browser's
+    // `POST /api/v1/resources/kv/list`, whose cursor is a key and therefore
+    // cannot travel in a query string (§2.5, pinned by
     // `the_kv_browser_routes_fall_through_to_read_on_purpose` below). The
     // generator that publishes this table guards that choice from the other
     // side: `webdoc/scripts/gen-proxy-routes.mjs` refuses to run when a broker
@@ -715,7 +750,14 @@ pub fn classify(method: &axum::http::Method, path: &str) -> RouteClass {
         || p == "/api/v1/dlq"
         || p.starts_with("/api/v1/traces")
     {
-        return RouteClass::Read;
+        let reads = *m == Method::GET
+            || *m == Method::HEAD
+            || (*m == Method::POST && p == "/api/v1/resources/kv/list");
+        return if reads {
+            RouteClass::Read
+        } else {
+            RouteClass::Blocked
+        };
     }
 
     // Unknown API-shaped path: fail closed. Anything else is the SPA/static
@@ -760,6 +802,69 @@ pub fn poll_timeout_ms(query: Option<&str>) -> Option<u64> {
 mod tests {
     use super::*;
     use axum::http::Method;
+
+    /// Each letter of a route escaped, in either case, is the route itself.
+    #[test]
+    fn a_path_has_one_spelling() {
+        for plain in [
+            "/api/v1/resources/queues/orders",
+            "/api/v1/consumer-groups/billing/queues/orders/seek",
+            "/api/v1/messages/p1/t1/retry",
+            "/api/v1/analytics/system-metrics",
+        ] {
+            assert!(matches!(plain_path(plain), std::borrow::Cow::Borrowed(p) if p == plain));
+            for (i, c) in plain.char_indices().filter(|(_, c)| *c != '/') {
+                for escape in [format!("%{:02X}", c as u32), format!("%{:02x}", c as u32)] {
+                    let spelled = format!("{}{escape}{}", &plain[..i], &plain[i + 1..]);
+                    assert_eq!(plain_path(&spelled), plain, "{spelled}");
+                }
+            }
+        }
+        // An escape that another one completes leaves none behind.
+        assert_eq!(plain_path("/a/%%37%31ueues"), "/a/queues");
+        assert_eq!(plain_path("/a/%2%35%371"), "/a/%2571");
+        // A name keeps the escapes it needs, and a `%` that is no escape.
+        for name in [
+            "/a/b%2Fc",
+            "/a/50%25",
+            "/a/%C3%A9t%C3%A9",
+            "/a/x%20y%3Az",
+            "/a/100%",
+            "/a/%zz%4",
+        ] {
+            assert_eq!(plain_path(name), name);
+        }
+        assert_eq!(plain_path("/a/%2571"), "/a/%2571", "the name `%71`");
+    }
+
+    /// `Read` is what every role has: under `/api/` no method that writes gets
+    /// it, whatever the path, but for the one listing that is a POST.
+    #[test]
+    fn nothing_that_writes_is_a_read() {
+        for prefix in [
+            "/api/v1/resources",
+            "/api/v1/status",
+            "/api/v1/analytics",
+            "/api/v1/consumer-groups",
+            "/api/v1/messages",
+            "/api/v1/dlq",
+            "/api/v1/traces",
+        ] {
+            for path in [
+                prefix.to_string(),
+                format!("{prefix}/a"),
+                format!("{prefix}/a/b"),
+            ] {
+                for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+                    assert_ne!(
+                        classify(&method, &path),
+                        RouteClass::Read,
+                        "{method} {path}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn classes() {
