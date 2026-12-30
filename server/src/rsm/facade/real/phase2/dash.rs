@@ -267,8 +267,8 @@ fn window(f: &Map<String, Value>, now: i64) -> (i64, i64) {
 }
 
 impl RaftFacade {
-    /// `GET /api/v1/analytics/system-metrics` — `get_system_metrics_v1`
-    /// over every node's system rows.
+    /// `GET /api/v1/analytics/system-metrics` — `get_system_metrics_v1`:
+    /// every node makes the points of its own system rows.
     pub(super) async fn api_system_metrics(
         &self,
         ctx: ReqCtx,
@@ -279,7 +279,8 @@ impl RaftFacade {
             Ok(fold) => fold,
             Err(e) => return Ok(bad_filter(&e)),
         };
-        let view = View::of(&ctx, &["system"], fold.span());
+        let mut view = View::of(&ctx, &["system"], fold.span());
+        view.ask.points = Some(fold.points());
         self.read_view(&ctx, view, || ready(Ok(fold.clone()))).await
     }
 

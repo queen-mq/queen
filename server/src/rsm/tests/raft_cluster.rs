@@ -3770,7 +3770,8 @@ async fn a_week_of_three_nodes_is_read_in_slices() {
     let week = format!("{}&hostname={host}", window(-7 * 24 * 3_600, 0));
     let soon = window(0, 3_600);
     let read = |facade: Arc<RaftFacade>, path: &'static str, query: String| async move {
-        let budget = ByteBudget::new("t", 64 << 20);
+        // As a broker of 1 GiB has, and less.
+        let budget = ByteBudget::new("t", 8 << 20);
         let paid = ReqCtx {
             answers: Some(pop_stream::Budget(budget.clone())),
             ..ctx()

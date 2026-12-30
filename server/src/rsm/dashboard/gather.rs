@@ -25,18 +25,23 @@
 //! * **Slices end at whole minutes.** Rows that are merged or that replace
 //!   each other have the same minute, so no number depends on where the
 //!   window was cut.
+//! * **The points of the Cluster page** are made by the node that has the
+//!   rows ([`Ask::points`]): a week of one node is 10,080 rows of 3 KB and 169
+//!   points of 4 KB. They need whole buckets, so a slice inside a bucket
+//!   brings rows, as every slice of an older release's node does.
 
 use std::future::Future;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use super::model::{
     trunc_us, BacklogRow, ChurnRow, ParkedRow, QueueRow, SystemRow, WorkerRow, US_PER_MIN,
 };
-use super::node_views::bucket_start;
+use super::node_views::{bucket_start, points_of};
 use super::store::DashStore;
 use crate::membudget::{ByteBudget, Permit};
 use crate::rsm::facade::{answer_permit, pop_stream, RsmError};
@@ -78,6 +83,50 @@ pub struct Ask {
     /// The longest text the asker has room for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+    /// Points made of the system rows, instead of rows. The slice is of whole
+    /// buckets then, and nothing else is asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<PointsAsk>,
+}
+
+/// Which points of the Cluster page are asked for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointsAsk {
+    pub bucket_minutes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+}
+
+impl PointsAsk {
+    pub fn takes(&self, hostname: &str, worker_id: &str) -> bool {
+        self.hostname.as_deref().is_none_or(|h| h == hostname)
+            && self.worker_id.as_deref().is_none_or(|w| w == worker_id)
+    }
+}
+
+/// One point of a replica `(hostname, port, workerId)`: what its rows of one
+/// bucket make.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Point {
+    pub hostname: String,
+    pub port: i32,
+    pub worker_id: String,
+    pub bucket_us: i64,
+    /// How many rows it is made of.
+    pub rows: u32,
+    /// The element of the answer, passed on as it is written here.
+    pub json: Box<RawValue>,
+}
+
+impl Point {
+    /// The most it takes as text in a [`Rows`].
+    pub fn text_cost(&self) -> u64 {
+        (110 + self.hostname.len() + self.worker_id.len() + self.json.get().len()) as u64
+    }
 }
 
 fn to_the_end() -> i64 {
@@ -96,6 +145,7 @@ impl Ask {
             tenant: None,
             queue: None,
             max_bytes: None,
+            points: None,
         }
     }
 
@@ -150,6 +200,9 @@ pub struct Rows {
     pub parked: Vec<ParkedRow>,
     #[serde(default)]
     pub backlog: Vec<BacklogRow>,
+    /// Instead of `system`, for an ask with [`Ask::points`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<Point>,
     /// The rows would take about this many bytes, more than the ask allows:
     /// the lists are empty.
     #[serde(default, rename = "tooLarge", skip_serializing_if = "Option::is_none")]
@@ -168,6 +221,7 @@ impl Rows {
             + self.queue.iter().map(QueueRow::text_cost).sum::<u64>()
             + self.parked.iter().map(ParkedRow::text_cost).sum::<u64>()
             + self.backlog.iter().map(BacklogRow::text_cost).sum::<u64>()
+            + self.points.iter().map(Point::text_cost).sum::<u64>()
     }
 
     /// Only what was asked for: a node of an older release sends the rows of
@@ -191,6 +245,17 @@ impl Rows {
     }
 }
 
+/// The rows of an ask that has a limit, or the points made of them.
+fn rows_of(store: &DashStore, ask: &Ask, most: u64) -> Rows {
+    match &ask.points {
+        Some(of) => points_of(store, ask, of, most),
+        None => store.rows(&Ask {
+            max_bytes: Some(most),
+            ..ask.clone()
+        }),
+    }
+}
+
 /// What this node answers to `POST /raft/v1/local` with `"kind":"rows"`.
 ///
 /// An ask with a limit needs no room here: its asker paid for it, and a node
@@ -208,8 +273,8 @@ pub fn local_answer(
     let Some(store) = store else {
         return Rows::default().json(Rows::EMPTY_TEXT).map(Bytes::from);
     };
-    if ask.max_bytes.is_some() {
-        let rows = store.rows(ask);
+    if let Some(most) = ask.max_bytes {
+        let rows = rows_of(store, ask, most);
         return rows.json(rows.text_cost()).map(Bytes::from);
     }
     // Counted before a row is copied: nothing fits in no bytes at all.
@@ -252,10 +317,7 @@ pub fn own_rows(store: Option<&DashStore>, churn: Option<&LocalMetrics>, ask: &A
     }
     let churn_cost: u64 = churn_rows.iter().map(ChurnRow::text_cost).sum();
     let rows = store.map_or_else(Rows::default, |s| {
-        s.rows(&Ask {
-            max_bytes: Some(most.saturating_sub(churn_cost)),
-            ..ask.clone()
-        })
+        rows_of(s, ask, most.saturating_sub(churn_cost))
     });
     match rows.too_large {
         Some(cost) => NodeAnswer::TooLarge(cost.saturating_add(churn_cost)),
@@ -523,7 +585,8 @@ pub trait Nodes: Sync {
 
 /// One read: what to ask for, and what it may take.
 pub struct Plan {
-    /// The whole window. `totals` go to the first slice only.
+    /// The whole window. `totals` go to the first slice only, `points` to the
+    /// slices of whole buckets.
     pub ask: Ask,
     pub bucket_minutes: i64,
     pub budget: ByteBudget,
@@ -658,13 +721,14 @@ where
     while lo < to {
         in_time(plan)?;
         let first = lo == from;
-        let hi = cut(lo, to, len, plan.bucket_minutes, first);
+        let (hi, whole) = cut(lo, to, len, plan.bucket_minutes, first);
         room.cover(price(asked.len(), most).saturating_add(2 * fold.held()))?;
         stats.most_paid = stats.most_paid.max(room.permit.bytes());
         let ask = Ask {
             from_us: lo,
             to_us: hi,
             totals: plan.ask.totals && first,
+            points: plan.ask.points.clone().filter(|_| whole),
             max_bytes: Some(most),
             ..plan.ask.clone()
         };
@@ -868,19 +932,22 @@ fn finish<F: Fold>(
 /// The end of the slice that begins at `lo`: about `len` later, at the last
 /// bucket that ends by then; when that is none, at a whole minute and never
 /// past the end of the bucket. `first`: `lo` is the beginning of the window,
-/// where the first bucket begins too, whatever the minute.
-fn cut(lo: i64, to: i64, len: i64, bucket_minutes: i64, first: bool) -> i64 {
+/// where the first bucket begins too, whatever the minute. With it, whether the
+/// slice is of whole buckets: all that the window has of each bucket in it.
+fn cut(lo: i64, to: i64, len: i64, bucket_minutes: i64, first: bool) -> (i64, bool) {
     let target = lo.saturating_add(len);
-    if target >= to {
-        return to;
-    }
     let bucket = bucket_start(lo, bucket_minutes);
-    let last = bucket_start(target, bucket_minutes);
+    let (last, minute) = if target < to {
+        let last = bucket_start(target, bucket_minutes);
+        (last, trunc_us(target, US_PER_MIN))
+    } else {
+        (to, to)
+    };
     if (first || bucket == lo) && last > lo {
-        return last;
+        return (last, true);
     }
     let bucket_end = bucket + bucket_minutes.clamp(1, 60) * US_PER_MIN;
-    trunc_us(target, US_PER_MIN).min(bucket_end)
+    (minute.min(bucket_end), false)
 }
 
 /// The next length to try when a node had `bytes` in `took` and may send
@@ -1191,9 +1258,13 @@ mod tests {
         };
         let catalog = || Catalog::new(queue_list());
         match view {
-            "system-metrics" => {
+            "system-metrics" | "system-metrics of rows" => {
                 let fold = SystemMetricsFold::new(window, now()).expect("filters");
-                let plan = terms.plan(of(&["system"], fold.span(), None), fold.span());
+                let ask = Ask {
+                    points: (view == "system-metrics").then(|| fold.points()),
+                    ..of(&["system"], fold.span(), None)
+                };
+                let plan = terms.plan(ask, fold.span());
                 read_in_slices(nodes, &plan, || ready(Ok(fold.clone()))).await
             }
             "worker-metrics" => {
@@ -1486,10 +1557,16 @@ mod tests {
                     let window = window(from, to);
                     for view in VIEWS {
                         let mut nodes = Fake::new(stores.clone(), Some(churn.clone()));
-                        let whole = read(view, &nodes, &window, &Terms::whole())
+                        let terms = Terms::whole();
+                        let whole = read(view, &nodes, &window, &terms)
                             .await
                             .unwrap_or_else(|e| panic!("{view}: {e}"));
                         assert_eq!(whole.stats.slices, 1, "{view}: one slice");
+                        if view == "system-metrics" {
+                            let rows = read("system-metrics of rows", &nodes, &window, &terms);
+                            let rows = rows.await.expect("the rows themselves");
+                            same(&whole.text, &rows.text, "points, and the rows themselves");
+                        }
                         for _ in 0..2 {
                             let first = rng.of(&[1, 7, 61, 300, 4_000]) * US_PER_MIN;
                             let most = 6_000 + rng.below(150_000) as u64;
@@ -1533,19 +1610,18 @@ mod tests {
                 continue;
             }
             let len = US_PER_MIN + rng.below(3 * DAY);
-            let hi = cut(lo, to, len, bucket_minutes, first);
+            let (hi, whole) = cut(lo, to, len, bucket_minutes, first);
             let what = format!("{lo} + {len} of {to}, {bucket_minutes}, first {first}: {hi}");
             assert!(lo < hi && hi <= to, "it goes on: {what}");
             assert!(hi - lo <= len, "no longer than asked: {what}");
+            // All that the window has of a bucket is in one slice, or the slice
+            // is inside it. Points are asked for in the first case only.
+            let begins = first || lo % width == 0;
+            let ends = hi == to || hi % width == 0;
+            assert_eq!(whole, begins && ends, "whole buckets: {what}");
+            assert!(whole || hi <= lo - lo % width + width, "one bucket: {what}");
             if hi < to {
                 assert_eq!(hi % US_PER_MIN, 0, "a whole minute: {what}");
-                // A bucket's rows are in one slice, or the slice is inside it.
-                let begins = first || lo % width == 0;
-                let ends = hi % width == 0;
-                assert!(
-                    (begins && ends) || hi <= lo - lo % width + width,
-                    "whole buckets, or a part of one: {what}"
-                );
             }
         }
     }
@@ -1923,6 +1999,17 @@ mod tests {
                                 });
                                 rows.worker[i].text_cost()
                             }
+                            "points" => {
+                                rows.points.push(Point {
+                                    hostname,
+                                    port: 1,
+                                    worker_id: "w".into(),
+                                    bucket_us: minute(i),
+                                    rows: 1,
+                                    json: RawValue::from_string("{}".into()).expect("json"),
+                                });
+                                rows.points[i].text_cost()
+                            }
                             "queue" => {
                                 rows.queue.push(QueueRow {
                                     bucket_us: at,
@@ -2035,11 +2122,12 @@ mod tests {
         }
         let (system, worker) = (texts("system", &mut rng), texts("worker", &mut rng));
         let (queue, parked) = (texts("queue", &mut rng), texts("parked", &mut rng));
-        let backlog = texts("backlog", &mut rng);
+        let (backlog, points) = (texts("backlog", &mut rng), texts("points", &mut rng));
         for (span, w) in [("an hour", &hour), ("a week", &week)] {
             let of = |view: &str| format!("{view}, {span}");
             let system_metrics = || SystemMetricsFold::new(w, now()).expect("filters");
             measure(&of("system-metrics"), system_metrics, &system);
+            measure(&of("system-metrics, points"), system_metrics, &points);
             let worker_metrics = || WorkerMetricsFold::new(w, now()).expect("filters");
             measure(&of("worker-metrics"), worker_metrics, &worker);
             measure(&of("worker-metrics, queues"), worker_metrics, &queue);
@@ -2067,6 +2155,137 @@ mod tests {
             measure(&of("queue-lag"), lag, &queue);
             let park = || ParkedFold::new(QueueFilters::of(w, now()).expect("filters"));
             measure(&of("parked"), park, &parked);
+        }
+    }
+
+    /// A sample of the replica "n1": `user` is all it says.
+    fn sample(at_us: i64, user: f64) -> SystemRow {
+        let user = json!({"avg": user, "min": user, "max": user, "last": user});
+        SystemRow {
+            at_us,
+            hostname: "n1".into(),
+            port: 6632,
+            worker_id: "worker-0".into(),
+            sample_count: 1,
+            metrics_json: json!({"cpu": {"user_us": user}}).to_string(),
+        }
+    }
+
+    /// The points of the Cluster page are made on the node that has the rows,
+    /// as far as its answer stays below the size that the asker gives and the
+    /// rows are not too many for one ask.
+    #[test]
+    fn a_node_sends_the_points_of_its_rows() {
+        const MIB: u64 = 1 << 20;
+        let dir = Dir::new();
+        let store = dir.store("n1");
+        let end = trunc_us(now(), HOUR);
+        let every = 20 * US_PER_MIN;
+        let week = |i: i64| sample(end - 7 * DAY + i * every, i as f64);
+        append(
+            &store,
+            Flush {
+                system: (0..7 * DAY / every).map(week).collect(),
+                ..node_rows(&mut Rng::new(17), "n1")
+            },
+        );
+        let ask = |from: i64, to: i64, bytes: u64, host: Option<&str>| {
+            let ask = Ask {
+                points: Some(PointsAsk {
+                    bucket_minutes: 60,
+                    hostname: host.map(str::to_string),
+                    worker_id: None,
+                }),
+                max_bytes: Some(bytes),
+                ..Ask::of(&["system"], from, to)
+            };
+            // As it goes to another node and comes back.
+            let ask = serde_json::from_slice(&serde_json::to_vec(&ask).expect("json"));
+            let budget = ByteBudget::new("answers", 64 * MIB);
+            let text = local_answer(Some(&store), &budget, &ask.expect("an ask"), Duration::ZERO);
+            let text = text.expect("an answer");
+            assert!(text.len() as u64 <= bytes, "{} of {bytes}", text.len());
+            serde_json::from_slice::<Rows>(&text).expect("rows")
+        };
+        let of_week = |bytes: u64, host: Option<&str>| ask(end - 7 * DAY, end, bytes, host);
+        let no_rows = |r: &Rows| r.system.is_empty() && r.worker.is_empty() && r.queue.is_empty();
+
+        let got = of_week(2 * MIB, Some("n1"));
+        assert!(no_rows(&got) && got.too_large.is_none(), "points alone");
+        assert_eq!(got.points.len(), 168);
+        for (hour, p) in got.points.iter().enumerate() {
+            let text: Value = serde_json::from_str(p.json.get()).expect("a point");
+            assert_eq!(p.rows, 3);
+            assert_eq!(p.bucket_us, end - 7 * DAY + hour as i64 * HOUR);
+            let middle = 3.0 * hour as f64 + 1.0;
+            assert_eq!(text["metrics"]["cpu"]["user_us"]["avg"], middle, "{text}");
+        }
+        assert!(of_week(2 * MIB, Some("n2")).points.is_empty());
+
+        // More than the asker has room for: how large it is, and nothing else.
+        let got = of_week(64 << 10, None);
+        assert!(no_rows(&got) && got.points.is_empty());
+        assert!(got.too_large > Some(64 << 10), "{:?}", got.too_large);
+
+        // More rows than a node goes through for one ask, in the last hour. The
+        // days before it are read as before.
+        let many = |i: i64| sample(end - HOUR + i * 1_000, 1.0);
+        append(
+            &store,
+            Flush {
+                system: (0..4_097).map(many).collect(),
+                ..Default::default()
+            },
+        );
+        let got = ask(end - HOUR, end, 2 * MIB, None);
+        assert!(no_rows(&got) && got.points.is_empty());
+        assert!(got.too_large > Some(2 * MIB), "{:?}", got.too_large);
+        assert_eq!(ask(end - DAY, end - HOUR, 2 * MIB, None).points.len(), 23);
+    }
+
+    /// A node that got the data directory of another one has samples of the
+    /// other's replica. In each bucket the point made of more rows counts,
+    /// whoever sends rows and whoever points; of two alike the later node's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn of_two_points_of_a_replica_the_one_of_more_rows_counts() {
+        let dir = Dir::new();
+        let hour = trunc_us(now(), HOUR);
+        let at = |minute: i64, second: i64| hour - HOUR + minute * US_PER_MIN + second * US_PER_SEC;
+        let node = |name: &str, samples: &[(i64, i64, f64)]| {
+            let store = dir.store(name);
+            let row = |(m, s, user): &(i64, i64, f64)| sample(at(*m, *s), *user);
+            append(
+                &store,
+                Flush {
+                    system: samples.iter().map(row).collect(),
+                    ..Default::default()
+                },
+            );
+            store
+        };
+        let more = node("more", &[(0, 0, 1.0), (0, 30, 3.0), (1, 0, 5.0)]);
+        let fewer = node("fewer", &[(0, 0, 9.0), (1, 0, 7.0)]);
+        let last = node("last", &[(1, 0, 8.0)]);
+        let window = window(hour - HOUR, hour);
+        for (stores, want) in [
+            (vec![more.clone(), fewer.clone()], [2.0, 7.0]),
+            (vec![fewer.clone(), more.clone()], [2.0, 5.0]),
+            // Rows of the second one make a point after the last one's is here.
+            (vec![more, fewer, last], [2.0, 8.0]),
+        ] {
+            for older in [vec![], vec![2]] {
+                for terms in [Terms::whole(), Terms::slices(US_PER_MIN, 16 << 10)] {
+                    let mut nodes = Fake::new(stores.clone(), None);
+                    nodes.older = older.clone();
+                    let got = read("system-metrics", &nodes, &window, &terms).await;
+                    let got: Value =
+                        serde_json::from_str(&got.expect("a read").text).expect("json");
+                    let points = got["replicas"][0]["timeSeries"].as_array().expect("points");
+                    let user = |p: &Value| p["metrics"]["cpu"]["user_us"]["avg"].as_f64();
+                    let users: Vec<Option<f64>> = points.iter().map(user).collect();
+                    assert_eq!(users, want.map(Some), "older: {older:?}");
+                }
+            }
         }
     }
 

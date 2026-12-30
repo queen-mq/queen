@@ -60,10 +60,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use serde_json::value::{to_raw_value, RawValue};
 use serde_json::{json, Map, Number, Value};
 
-use super::gather::{open_object, tree_bytes, write_list, Fold, Out, Slice, Span, Stop};
+use super::gather::{
+    open_object, tree_bytes, write_list, Ask, Fold, Out, Point, PointsAsk, Rows, Slice, Span, Stop,
+};
 use super::model::*;
+use super::store::DashStore;
 
 /// Query keys `GET /api/v1/analytics/system-metrics` turns into the filter
 /// object (handlers/analytics.rs:88).
@@ -232,51 +236,136 @@ pub struct DlqErrorCount {
 /// space reads `last` or `max`, since `avg` counts a row without the leaf in
 /// its denominator (the bucket a node was upgraded in reads low). Replicas are
 /// ordered by `(hostname, port, workerId)`, points by time ascending.
+///
+/// Each node makes the points of its own rows ([`points_of`]). A node of an
+/// older release sends rows, and so does every node for a slice inside a
+/// bucket: those are added up here, with the same sums.
 #[derive(Clone)]
 pub struct SystemMetricsFold {
     range: Range,
-    hostname: Option<String>,
-    worker_id: Option<String>,
-    /// By `(hostname, port, workerId)`.
-    replicas: BTreeMap<(String, i32, String), Replica>,
+    of: PointsAsk,
+    replicas: BTreeMap<ReplicaKey, Replica>,
+    /// The rows of each node, by its place in a slice.
+    open: Vec<OpenPoints>,
 }
+
+/// `(hostname, port, workerId)`.
+type ReplicaKey = (String, i32, String);
 
 /// The points of one replica.
 #[derive(Clone, Default)]
 struct Replica {
-    /// The finished ones by bucket, as their text.
-    points: BTreeMap<i64, Box<str>>,
+    /// By bucket: of how many rows the point is made, the place of its node in
+    /// a slice, and its text.
+    points: BTreeMap<i64, (u32, usize, Box<RawValue>)>,
     texts: u64,
-    /// The bucket that the latest rows are in, and their sums.
-    open: Option<(i64, PointAcc)>,
 }
 
-impl Replica {
-    /// Add a row of `bucket`: rows come oldest first.
-    fn add(&mut self, bucket: i64, row: &SystemRow) {
-        if self.open.as_ref().is_some_and(|(b, _)| *b != bucket) {
-            self.close();
-        }
-        let (_, acc) = self.open.get_or_insert_with(|| (bucket, PointAcc::new()));
+/// Rows on their way into points: the bucket of each replica that its latest
+/// rows are in.
+#[derive(Clone, Default)]
+struct OpenPoints(BTreeMap<ReplicaKey, (i64, PointAcc)>);
+
+impl OpenPoints {
+    /// Add a row of `bucket`. Rows come oldest first: one of a later bucket
+    /// ends the point before it, which is given back.
+    fn add(&mut self, bucket: i64, row: &SystemRow) -> Option<Point> {
+        let key = (row.hostname.clone(), row.port, row.worker_id.clone());
+        let ended = match self.0.get(&key) {
+            Some((open, _)) if *open != bucket => self.0.remove_entry(&key),
+            _ => None,
+        };
+        let (_, acc) = self
+            .0
+            .entry(key)
+            .or_insert_with(|| (bucket, PointAcc::new()));
         acc.add(row);
+        ended.map(|(key, (bucket, acc))| acc.point(key, bucket))
     }
 
-    fn close(&mut self) {
-        if let Some((bucket, acc)) = self.open.take() {
-            let text = acc.json(bucket).to_string().into_boxed_str();
-            self.texts += text.len() as u64;
-            self.points.insert(bucket, text);
+    fn end(&mut self) -> impl Iterator<Item = Point> {
+        std::mem::take(&mut self.0)
+            .into_iter()
+            .map(|(key, (bucket, acc))| acc.point(key, bucket))
+    }
+
+    fn bytes(&self) -> u64 {
+        let strings: usize = self
+            .0
+            .keys()
+            .map(|(h, _, w)| h.capacity() + w.capacity())
+            .sum();
+        tree_bytes::<ReplicaKey, (i64, PointAcc)>(self.0.len())
+            + (strings + self.0.len() * std::mem::size_of_val(gauges())) as u64
+    }
+}
+
+/// The most system rows that one ask makes into points: about a tenth of a
+/// second of work, while the asker waits.
+const MOST_ROWS: u64 = 4_096;
+
+/// The points of this node's system rows in a slice of whole buckets, or how
+/// large they would be when that is more than `most` bytes. The rows are read a
+/// minute at a time and parsed one at a time.
+pub fn points_of(store: &DashStore, ask: &Ask, of: &PointsAsk, most: u64) -> Rows {
+    let too_large = |bytes: i128| Rows {
+        too_large: Some(
+            u64::try_from(bytes)
+                .unwrap_or(u64::MAX)
+                .max(most.saturating_add(1)),
+        ),
+        ..Default::default()
+    };
+    let count = store.system_count(ask.from_us, ask.to_us);
+    if count > MOST_ROWS {
+        return too_large(i128::from(most) * i128::from(count) / i128::from(MOST_ROWS));
+    }
+    let mut open = OpenPoints::default();
+    let mut points: Vec<Point> = Vec::new();
+    let mut text = Rows::EMPTY_TEXT;
+    let mut at = ask.from_us;
+    while let Some((rows, next)) = store.system_minute(at, ask.to_us) {
+        for row in dedup_systems(&rows) {
+            if of.takes(&row.hostname, &row.worker_id) {
+                let ended = open.add(bucket_start(row.at_us, of.bucket_minutes), row);
+                text += ended.as_ref().map_or(0, Point::text_cost);
+                points.extend(ended);
+            }
+        }
+        at = next;
+        if text > most {
+            // The rest of the slice is taken for as full as this part of it.
+            let (all, read) = (span(ask.from_us, ask.to_us), span(ask.from_us, at));
+            return too_large(i128::from(text) * all / read.max(1));
         }
     }
+    points.extend(open.end());
+    let rows = Rows {
+        points,
+        ..Default::default()
+    };
+    match rows.text_cost() {
+        cost if cost > most => too_large(i128::from(cost)),
+        _ => rows,
+    }
+}
+
+fn span(from_us: i64, to_us: i64) -> i128 {
+    i128::from(to_us) - i128::from(from_us)
 }
 
 impl SystemMetricsFold {
     pub fn new(filters: &Map<String, Value>, now_us: i64) -> Result<SystemMetricsFold, String> {
+        let range = Range::resolve(filters, now_us)?;
         Ok(SystemMetricsFold {
-            range: Range::resolve(filters, now_us)?,
-            hostname: filter_text(filters, "hostname"),
-            worker_id: filter_text(filters, "workerId"),
+            range,
+            of: PointsAsk {
+                bucket_minutes: range.bucket_minutes,
+                hostname: filter_text(filters, "hostname"),
+                worker_id: filter_text(filters, "workerId"),
+            },
             replicas: BTreeMap::new(),
+            open: Vec::new(),
         })
     }
 
@@ -284,40 +373,72 @@ impl SystemMetricsFold {
     pub fn span(&self) -> Span {
         self.range.span()
     }
+
+    /// The points it takes instead of rows.
+    pub fn points(&self) -> PointsAsk {
+        self.of.clone()
+    }
+
+    /// Two nodes have a point of the same replica when one has the data
+    /// directory of the other: the point made of more rows counts, and of two
+    /// alike the later node's, whichever is ready first.
+    fn put(&mut self, node: usize, p: Point) {
+        let r = self
+            .replicas
+            .entry((p.hostname, p.port, p.worker_id))
+            .or_default();
+        if r.points
+            .get(&p.bucket_us)
+            .is_some_and(|(rows, of, _)| (*rows, *of) > (p.rows, node))
+        {
+            return;
+        }
+        r.texts += p.json.get().len() as u64;
+        if let Some((_, _, old)) = r.points.insert(p.bucket_us, (p.rows, node, p.json)) {
+            r.texts -= old.get().len() as u64;
+        }
+    }
 }
 
 impl Fold for SystemMetricsFold {
     fn add(&mut self, slice: Slice) {
-        for row in dedup_systems(slice.nodes.iter().flat_map(|n| &n.system)) {
-            if self.range.contains(row.at_us)
-                && self.hostname.as_ref().is_none_or(|h| *h == row.hostname)
-                && self.worker_id.as_ref().is_none_or(|w| *w == row.worker_id)
-            {
-                self.replicas
-                    .entry((row.hostname.clone(), row.port, row.worker_id.clone()))
-                    .or_default()
-                    .add(self.range.bucket(row.at_us), row);
+        if self.open.len() < slice.nodes.len() {
+            self.open
+                .resize_with(slice.nodes.len(), OpenPoints::default);
+        }
+        for (node, rows) in slice.nodes.into_iter().enumerate() {
+            for p in rows.points {
+                self.put(node, p);
+            }
+            for row in dedup_systems(&rows.system) {
+                if self.range.contains(row.at_us) && self.of.takes(&row.hostname, &row.worker_id) {
+                    let bucket = self.range.bucket(row.at_us);
+                    if let Some(ended) = self.open[node].add(bucket, row) {
+                        self.put(node, ended);
+                    }
+                }
             }
         }
     }
 
     fn end(&mut self) {
-        self.replicas.values_mut().for_each(Replica::close);
+        for (node, mut open) in std::mem::take(&mut self.open).into_iter().enumerate() {
+            for p in open.end() {
+                self.put(node, p);
+            }
+        }
     }
 
     fn held(&self) -> u64 {
-        let open = std::mem::size_of_val(gauges()) as u64;
-        tree_bytes::<(String, i32, String), Replica>(self.replicas.len())
-            + self
-                .replicas
-                .iter()
-                .map(|((host, _, worker), r)| {
-                    (host.capacity() + worker.capacity()) as u64
-                        + tree_bytes::<i64, Box<str>>(r.points.len())
-                        + r.texts
-                        + r.open.as_ref().map_or(0, |_| open)
-                })
-                .sum::<u64>()
+        let replicas = self.replicas.iter().map(|((host, _, worker), r)| {
+            (host.capacity() + worker.capacity()) as u64
+                + tree_bytes::<i64, (u32, usize, Box<RawValue>)>(r.points.len())
+                + r.texts
+        });
+        tree_bytes::<ReplicaKey, Replica>(self.replicas.len())
+            + replicas.sum::<u64>()
+            + (self.open.capacity() * std::mem::size_of::<OpenPoints>()) as u64
+            + self.open.iter().map(OpenPoints::bytes).sum::<u64>()
     }
 
     fn write(&self, missing: &[u64], out: &mut Out) -> Result<(), Stop> {
@@ -340,7 +461,11 @@ impl Fold for SystemMetricsFold {
                 out,
                 &json!({"hostname": host, "port": port, "workerId": worker}),
             )?;
-            write_list(out, "timeSeries", r.points.values())?;
+            write_list(
+                out,
+                "timeSeries",
+                r.points.values().map(|(_, _, p)| p.get()),
+            )?;
             out("}")?;
         }
         out("]}")
@@ -535,6 +660,7 @@ fn gauges() -> &'static [(Vec<&'static str>, Leaf)] {
 /// which come oldest first and once each.
 #[derive(Clone)]
 struct PointAcc {
+    rows: u32,
     /// `Σ sample_count`.
     weight: i64,
     /// In the order of [`gauges`].
@@ -544,6 +670,7 @@ struct PointAcc {
 impl PointAcc {
     fn new() -> PointAcc {
         PointAcc {
+            rows: 0,
             weight: 0,
             leaves: gauges().iter().map(|(_, leaf)| leaf.clone()).collect(),
         }
@@ -555,6 +682,7 @@ impl PointAcc {
     fn add(&mut self, row: &SystemRow) {
         let metrics: Value = serde_json::from_str(&row.metrics_json).unwrap_or(Value::Null);
         let samples = i64::from(row.sample_count);
+        self.rows += 1;
         self.weight += samples;
         for ((path, _), leaf) in gauges().iter().zip(&mut self.leaves) {
             leaf.add(at(&metrics, path), samples);
@@ -572,6 +700,17 @@ impl PointAcc {
             "sampleCount": self.weight,
             "metrics": metrics,
         })
+    }
+
+    fn point(self, (hostname, port, worker_id): ReplicaKey, bucket_us: i64) -> Point {
+        Point {
+            hostname,
+            port,
+            worker_id,
+            bucket_us,
+            rows: self.rows,
+            json: to_raw_value(&self.json(bucket_us)).unwrap_or_default(),
+        }
     }
 }
 

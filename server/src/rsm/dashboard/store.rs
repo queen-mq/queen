@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::gather::Ask;
-use super::model::{BacklogRow, ParkedRow, QueueRow, SystemRow, WorkerRow, US_PER_SEC};
+use super::model::{
+    trunc_us, BacklogRow, ParkedRow, QueueRow, SystemRow, WorkerRow, US_PER_MIN, US_PER_SEC,
+};
 
 const MAGIC: &[u8; 8] = b"QNDASH1\0";
 const MAX_RECORD: usize = 16 << 20;
@@ -324,8 +326,24 @@ impl DashStore {
             queue: queue().cloned().collect(),
             parked: parked().cloned().collect(),
             backlog: backlog().cloned().collect(),
-            too_large: None,
+            ..Default::default()
         }
+    }
+
+    /// How many system rows are stamped in `[from_us, to_us)`.
+    pub fn system_count(&self, from_us: i64, to_us: i64) -> u64 {
+        let win = self.win.lock().unwrap_or_else(|p| p.into_inner());
+        between(&win.system, from_us, to_us, |r| r.at_us).len() as u64
+    }
+
+    /// The system rows of the first minute in `[from_us, to_us)` that has any,
+    /// and the end of that minute: where the next one is asked for.
+    pub fn system_minute(&self, from_us: i64, to_us: i64) -> Option<(Vec<SystemRow>, i64)> {
+        let win = self.win.lock().unwrap_or_else(|p| p.into_inner());
+        let first = between(&win.system, from_us, to_us, |r| r.at_us).next()?;
+        let end = (trunc_us(first.at_us, US_PER_MIN) + US_PER_MIN).min(to_us);
+        let rows = between(&win.system, from_us, end, |r| r.at_us);
+        Some((rows.cloned().collect(), end))
     }
 
     /// Show `f` every queue row stamped in `[from_us, to_us)`. No row is
