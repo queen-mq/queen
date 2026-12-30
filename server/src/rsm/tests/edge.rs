@@ -29,11 +29,14 @@ use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{AckReq, Deadline, PopReq, PushReq, ReqCtx, Rsm};
 use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{NoWaker, OpenConfig};
-use crate::rsm::replicator::raft::{snapshot, ClusterConfig, Landed, RaftOpts, RaftReplicator};
+use crate::rsm::replicator::raft::{
+    snapshot, ClusterConfig, Landed, RaftOpts, RaftReplicator, ReadPoint,
+};
 use crate::rsm::replicator::{AppliedAt, ProposeError, Replicator, Role};
 use crate::rsm::store::HeedStore;
 
 use super::apply::{cfg, store_opts, Workload};
+use super::apply_held::ApplyHeld;
 use super::ports::free_ports;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -154,7 +157,12 @@ async fn three_nodes(tag: &str) -> (Vec<RaftReplicator<HeedStore>>, Vec<PathBuf>
 
 /// Propose `n` workload entries on the leader; the last one's `(index, term)`.
 async fn propose(leader: &RaftReplicator<HeedStore>, seed: u64, n: usize) -> AppliedAt {
-    let mut w = Workload::new(seed);
+    propose_from(leader, &mut Workload::new(seed), n).await
+}
+
+/// The next `n` entries of `w`: a cluster takes one workload, whose entries
+/// follow from one another.
+async fn propose_from(leader: &RaftReplicator<HeedStore>, w: &mut Workload, n: usize) -> AppliedAt {
     let mut last = None;
     for _ in 0..n {
         let e = bytes::Bytes::from(encode_entry(&w.next().entry).expect("encode"));
@@ -256,6 +264,210 @@ async fn concurrent_read_barriers_on_a_follower_share_their_calls() {
         (1..=60).contains(&calls),
         "300 barriers, {calls} read-index calls"
     );
+    let nodes = Arc::try_unwrap(nodes).unwrap_or_else(|_| panic!("still shared"));
+    close_all(nodes, dirs);
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < end, "{what}: not within 20 s");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// What a follower's read waits for is a whole log id: the entry the leader
+/// named, or any entry of a later term, and never the index alone (GH#172).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_waits_for_the_log_id_the_leader_named() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, l) = three_nodes("read-point").await;
+    let (f, next) = ((l + 1) % 3, (l + 2) % 3);
+    let AppliedAt { index, term } = propose(&nodes[l], 0x5EAD, 20).await;
+    let within = |s| Instant::now() + Duration::from_secs(s);
+
+    let told = nodes[f].leader_read_index(Duration::from_secs(10)).await;
+    let told = told.expect("the leader's answer");
+    assert_eq!(told.term, Some(term), "the leader's own term");
+    assert!(told.index >= index, "{told:?} after a write at {index}");
+    assert!(nodes[f].wait_read_for_test(told, within(10)).await);
+    assert!(nodes[f].applied_index() >= index);
+
+    // An entry that a later leader's shorter log has no place for; and one whose
+    // index is reached here, with an entry of an earlier term.
+    let replaced = ReadPoint {
+        index: index + 1000,
+        term: Some(term),
+    };
+    let not_yet = ReadPoint {
+        index,
+        term: Some(term + 1),
+    };
+    let nodes = Arc::new(nodes);
+    let waits: Vec<_> = [replaced, not_yet]
+        .into_iter()
+        .map(|at| {
+            let nodes = nodes.clone();
+            tokio::spawn(async move { nodes[f].wait_read_for_test(at, within(20)).await })
+        })
+        .collect();
+    let by_index = ReadPoint {
+        term: None,
+        ..replaced
+    };
+    let t0 = Instant::now();
+    let soon = t0 + Duration::from_millis(500);
+    assert!(!nodes[f].wait_read_for_test(by_index, soon).await);
+    assert!(!nodes[f].wait_read_for_test(not_yet, soon).await);
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "the deadline ends it"
+    );
+    assert!(waits.iter().all(|w| !w.is_finished()), "nothing moved yet");
+
+    nodes[l]
+        .transfer_leadership(Some(next as u64 + 1), within(5))
+        .await
+        .expect("transfer");
+    let t0 = Instant::now();
+    for w in waits {
+        assert!(w.await.expect("wait"), "the next leader's entry covers it");
+    }
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    let nodes = Arc::try_unwrap(nodes).unwrap_or_else(|_| panic!("still shared"));
+    close_all(nodes, dirs);
+}
+
+/// A follower that is behind serves no read until it has applied what the
+/// leader named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_on_a_follower_that_is_behind_waits() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, l) = three_nodes("behind").await;
+    let f = (l + 1) % 3;
+    let mut w = Workload::new(0xBE41);
+    let before = propose_from(&nodes[l], &mut w, 5).await;
+    let soon = || Instant::now() + Duration::from_secs(10);
+    assert!(nodes[f].wait_applied(before.index, soon()).await);
+
+    let held = ApplyHeld::of(nodes[f].store_for_test());
+    let last = propose_from(&nodes[l], &mut w, 50).await;
+    let nodes = Arc::new(nodes);
+    let read = tokio::spawn({
+        let nodes = nodes.clone();
+        async move {
+            nodes[f]
+                .read_barrier(soon() + Duration::from_secs(20))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!read.is_finished(), "a read before its state is there");
+    assert!(nodes[f].applied_index() < last.index);
+    drop(held);
+    let index = read.await.expect("read").expect("the read is served");
+    assert!(index >= last.index, "{index} after a write at {last:?}");
+    let nodes = Arc::try_unwrap(nodes).unwrap_or_else(|_| panic!("still shared"));
+    close_all(nodes, dirs);
+}
+
+/// A read asks a leader whose first entry is never committed: it was elected
+/// with entries that nobody else has, and the next leader puts its own in their
+/// place, at smaller indexes. The read ends with that leader's entry, on a
+/// cluster nobody writes to. By the index alone it waited out its deadline
+/// (GH#172).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_follower_read_ends_when_the_leader_it_asked_is_replaced() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, a) = three_nodes("replaced").await;
+    let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+    let last = propose(&nodes[a], 0x4E91, 20).await;
+    for n in &nodes {
+        let applied = n.wait_applied(last.index, Instant::now() + Duration::from_secs(10));
+        assert!(applied.await);
+        n.raft_for_test().runtime_config().elect(false);
+    }
+    let nodes = Arc::new(nodes);
+    let term = |i: usize| nodes[i].metrics().term;
+    let leads = |i: usize| {
+        let m = nodes[i].raft_metrics_for_test().expect("metrics");
+        m.state == openraft::ServerState::Leader
+    };
+    let log_end = |i: usize| nodes[i].log_for_test().last_log_id();
+    let end_of_log = |i: usize| log_end(i).map_or(0, |l| l.index);
+    let shared = end_of_log(a);
+
+    // Entries that only node a has.
+    let entries_of_a = nodes[a].log_for_test().read_gate();
+    entries_of_a.arm(u64::MAX);
+    let alone: Vec<_> = (0..5)
+        .map(|i| {
+            let nodes = nodes.clone();
+            tokio::spawn(async move {
+                let mut w = Workload::new(0x4E92 + i);
+                let e = bytes::Bytes::from(encode_entry(&w.next().entry).expect("encode"));
+                let by = Instant::now() + Duration::from_secs(5);
+                let _ = nodes[a].propose(e, by).await;
+            })
+        })
+        .collect();
+    until("a logs five more", || end_of_log(a) == shared + 5).await;
+
+    // It loses the leadership and wins it back: its first entry in the new
+    // term comes after those, and reaches nobody either.
+    let was = term(a);
+    let elect = |i: usize| {
+        let nodes = nodes.clone();
+        async move { nodes[i].raft_for_test().trigger().elect(false).await }
+    };
+    elect(b).await.expect("elect b");
+    until("a steps down", || !leads(a)).await;
+    elect(a).await.expect("elect a");
+    until("a leads again", || leads(a) && term(a) > was).await;
+    let again = term(a);
+    until("c follows a", || {
+        term(c) == again && nodes[c].metrics().leader == Some(a as u64 + 1)
+    })
+    .await;
+    assert_eq!(end_of_log(a), shared + 6);
+
+    let asked = nodes[c].read_index_calls_for_test();
+    let read = tokio::spawn({
+        let nodes = nodes.clone();
+        async move {
+            let by = Instant::now() + Duration::from_secs(20);
+            nodes[c].read_barrier(by).await
+        }
+    });
+    until("c asks a", || nodes[c].read_index_calls_for_test() > asked).await;
+    until("c waits for a's entry", || {
+        nodes[c].waiting_for_applied_for_test() > 0
+    })
+    .await;
+
+    // Node b leads next, without any of that.
+    nodes[a].raft_for_test().runtime_config().heartbeat(false);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !leads(b) {
+        assert!(Instant::now() < end, "b never led");
+        elect(b).await.expect("elect b");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let t0 = Instant::now();
+    let index = read.await.expect("read").expect("the read is served");
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(index >= last.index && index < shared + 6, "{index}");
+
+    // Node a drops what only it had. The streams it has closed read there next,
+    // and that stops nothing: it serves reads as a follower.
+    until("a has b's log", || log_end(a) == log_end(b)).await;
+    entries_of_a.open();
+    let by = Instant::now() + Duration::from_secs(10);
+    nodes[a].read_barrier(by).await.expect("a read on a");
+    assert!(!matches!(nodes[a].role(), Role::Stopped));
+    for t in alone {
+        t.await.expect("propose");
+    }
     let nodes = Arc::try_unwrap(nodes).unwrap_or_else(|_| panic!("still shared"));
     close_all(nodes, dirs);
 }

@@ -146,7 +146,9 @@ pub(crate) struct Shared {
     /// its peers serve it ([`shared_port`]).
     group: usize,
     applied_index: Arc<AtomicU64>,
-    applied_term: AtomicU64,
+    /// The term of the last entry applied here: moves with the first entry of
+    /// each term, before the applied index is published to who waits for it.
+    applied_term: watch::Sender<u64>,
     durable_index: AtomicU64,
     proposals: AtomicU64,
     poison: Poison,
@@ -313,6 +315,35 @@ impl Shared {
             .map(|(_, t)| *t)
     }
 
+    /// Whether this node has applied `at`, or an entry of a later term.
+    fn covers(&self, at: ReadPoint) -> bool {
+        let index = self.applied_index.load(Ordering::Acquire);
+        at.covered_by(index, *self.applied_term.borrow())
+    }
+
+    /// Wait until this node [covers](Self::covers) `at`; `false` at the
+    /// deadline, or once this node stopped applying short of it.
+    async fn wait_read(&self, at: ReadPoint, deadline: Instant) -> bool {
+        if self.covers(at) {
+            return true;
+        }
+        let mut applied_term = self.applied_term.subscribe();
+        while !self.covers(at) {
+            let short = self.applied_index.load(Ordering::Acquire) < at.index;
+            let moved = tokio::select! {
+                reached = self.edge.applied.wait(at.index, deadline), if short => reached,
+                // A later term covers the read at any index; the read's own
+                // one, at its index.
+                later = applied_term.changed() => later.is_ok(),
+                _ = tokio::time::sleep_until(deadline.into()), if !short => false,
+            };
+            if !moved {
+                return self.covers(at);
+            }
+        }
+        true
+    }
+
     fn note_term(&self, index: u64, term: u64) {
         if self.last_term.swap(term, Ordering::AcqRel) != term {
             let mut t = self.terms.lock().expect("terms");
@@ -320,6 +351,7 @@ impl Shared {
             while t.len() > 1024 {
                 t.pop_first();
             }
+            self.applied_term.send_replace(term);
         }
     }
 }
@@ -354,7 +386,96 @@ impl Edge {
     }
 }
 
-type ReadIndexAnswer = Result<u64, RemoteError>;
+type ReadPointAnswer = Result<ReadPoint, RemoteError>;
+
+/// What a follower must have applied before it serves a linearizable read: the
+/// log id openraft names for it (`Linearizer`), in RSM numbering.
+///
+/// The index alone is enough for the read to see every write answered before
+/// it: none of them is at a later index. It is not enough to wait for. The
+/// entry can be one that this leader logged and has not committed (its first),
+/// and a later leader can put its own entries in the place, fewer of them: the
+/// index is not reached for as long as nobody writes. An entry of a later term
+/// covers the read then: that leader has every committed entry below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadPoint {
+    pub index: u64,
+    /// `None` from a leader of a version before GH#172, which names an index
+    /// alone. The read is right once that index has applied. A 2.12 leader has
+    /// applied it itself. One of 3.0.0-smartness.1 or .2 can name an entry that
+    /// was replaced, as above: the read then waits for the next write, or until
+    /// its deadline.
+    pub term: Option<u64>,
+}
+
+impl ReadPoint {
+    /// Whether a node whose last applied entry is `(index, term)` may serve the
+    /// read: log ids compare by term first.
+    fn covered_by(self, index: u64, term: u64) -> bool {
+        match self.term {
+            None => index >= self.index,
+            Some(at) => (term, index) >= (at, self.index),
+        }
+    }
+}
+
+/// The leader's answer to a follower's read-index call
+/// (`/raft/v1/read_index`): the four inputs of openraft's `Linearizer`, as the
+/// leader's own gave them, and beside them the index alone, which is all that a
+/// follower of a version before GH#172 reads.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReadIndexAnswer {
+    index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leader: Option<ReadInputs>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReadInputs {
+    node_id: NodeId,
+    noop_log_id: LogId,
+    committed: Option<LogId>,
+    applied: Option<LogId>,
+}
+
+impl ReadIndexAnswer {
+    #[cfg(any(test, feature = "server"))]
+    fn of(read: &openraft::raft::linearizable_read::Linearizer<TypeConfig>) -> ReadIndexAnswer {
+        ReadIndexAnswer {
+            index: rsm_index(read.read_log_id().index()),
+            leader: Some(ReadInputs {
+                node_id: *read.node_id(),
+                noop_log_id: *read.noop_log_id(),
+                committed: read.committed().copied(),
+                applied: read.applied().copied(),
+            }),
+        }
+    }
+
+    /// The point openraft's `Linearizer` waits for on a node that is not the
+    /// leader. The wait is this node's own ([`Shared::wait_read`]): openraft's
+    /// wakes every reader at every change of its metrics, and hears of an apply
+    /// later.
+    fn point(self) -> ReadPoint {
+        let Some(l) = self.leader else {
+            return ReadPoint {
+                index: self.index,
+                term: None,
+            };
+        };
+        let read = openraft::raft::linearizable_read::Linearizer::<TypeConfig>::new(
+            l.node_id,
+            l.noop_log_id,
+            l.committed,
+            l.applied,
+        );
+        let at = *read.read_log_id().log_id();
+        ReadPoint {
+            index: rsm_index(at.index),
+            term: Some(term_of(&at)),
+        }
+    }
+}
 
 /// What this node knows committed, against what it has applied.
 ///
@@ -405,7 +526,7 @@ struct ReadCalls {
     /// A call is on its way, or about to be.
     calling: bool,
     /// The barriers the next call answers, with their deadlines.
-    next: Vec<(oneshot::Sender<ReadIndexAnswer>, Instant)>,
+    next: Vec<(oneshot::Sender<ReadPointAnswer>, Instant)>,
 }
 
 /// The read-index calls: each takes every barrier waiting when it is sent,
@@ -448,7 +569,7 @@ async fn read_index_rounds(
         let answer = one_read_index(&shared, &client, token.as_deref(), ttl).await;
         for (tx, _) in batch {
             let _ = tx.send(match &answer {
-                Ok(i) => Ok(*i),
+                Ok(at) => Ok(*at),
                 Err(RemoteError::NoLeader) => Err(RemoteError::NoLeader),
                 Err(RemoteError::Transport(m)) => Err(RemoteError::Transport(m.clone())),
                 Err(RemoteError::Lost(m)) => Err(RemoteError::Lost(m.clone())),
@@ -463,7 +584,7 @@ async fn one_read_index(
     client: &network::HttpClient,
     token: Option<&str>,
     ttl: Duration,
-) -> ReadIndexAnswer {
+) -> ReadPointAnswer {
     let Some(addr) = shared.leader_raft.read().expect("leader_raft").clone() else {
         return Err(RemoteError::NoLeader);
     };
@@ -491,12 +612,8 @@ async fn one_read_index(
             network::Fail::Unreachable(m) | network::Fail::Network(m) => RemoteError::Transport(m),
         }
     })?;
-    #[derive(serde::Deserialize)]
-    struct Read {
-        index: u64,
-    }
-    serde_json::from_slice::<Read>(&b)
-        .map(|r| r.index)
+    serde_json::from_slice::<ReadIndexAnswer>(&b)
+        .map(ReadIndexAnswer::point)
         .map_err(|e| RemoteError::Transport(format!("read index answer: {e}")))
 }
 
@@ -528,7 +645,6 @@ struct RaftNotify {
 impl Notify for RaftNotify {
     fn applied(&self, index: u64, term: u64, _commands: &[crate::rsm::entry::CommandRecord]) {
         self.shared.applied_index.fetch_max(index, Ordering::AcqRel);
-        self.shared.applied_term.store(term, Ordering::Release);
         self.shared.note_term(index, term);
         if let Some(tx) = self.shared.waiters.lock().expect("waiters").remove(&index) {
             let _ = tx.send(AppliedAt { index, term });
@@ -1767,7 +1883,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
             node_id: cfg.node_id,
             group: cluster.as_ref().map_or(0, |c| c.group),
             applied_index: Arc::new(AtomicU64::new(applied)),
-            applied_term: AtomicU64::new(term),
+            applied_term: watch::Sender::new(term),
             durable_index: AtomicU64::new(durable),
             proposals: AtomicU64::new(0),
             poison,
@@ -2578,16 +2694,17 @@ impl<S: Store + 'static> RaftReplicator<S> {
             .await
     }
 
-    /// The leader's read index (RSM numbering) for a linearizable read here.
+    /// What this node must have applied for a linearizable read here, as the
+    /// leader names it.
     ///
     /// The read barriers of a follower share their calls: one call is on its
     /// way at a time, and every barrier that starts meanwhile waits for the
     /// NEXT one, which then answers all of them. A call only answers the
-    /// barriers that started before it was sent — the leader's read index is
-    /// its commit point when the call reaches it, so it covers every write
+    /// barriers that started before it was sent — the leader names its commit
+    /// point when the call reaches it, or a later entry, so it covers every write
     /// answered before those barriers started — and the leader sees one
     /// read-index round per round trip, however many reads this node serves.
-    pub async fn leader_read_index(&self, ttl: Duration) -> Result<u64, RemoteError> {
+    pub async fn leader_read_index(&self, ttl: Duration) -> Result<ReadPoint, RemoteError> {
         let Some((client, token)) = self.rpc.clone() else {
             return Err(RemoteError::NoLeader);
         };
@@ -2610,6 +2727,18 @@ impl<S: Store + 'static> RaftReplicator<S> {
                 "no read index within the deadline".into(),
             )),
         }
+    }
+
+    /// The reads and writes here that wait until this node has applied an index.
+    #[cfg(test)]
+    pub(crate) fn waiting_for_applied_for_test(&self) -> usize {
+        self.shared.edge.applied.registered()
+    }
+
+    /// [`Shared::wait_read`].
+    #[cfg(test)]
+    pub(crate) async fn wait_read_for_test(&self, at: ReadPoint, deadline: Instant) -> bool {
+        self.shared.wait_read(at, deadline).await
     }
 
     /// Read-index calls this node made to a leader.
@@ -2648,8 +2777,8 @@ impl<S: Store + 'static> RaftReplicator<S> {
             && !matches!(*self.role_rx.borrow(), Role::Leader { .. })
         {
             let ttl = deadline.saturating_duration_since(Instant::now());
-            let index = match self.leader_read_index(ttl).await {
-                Ok(i) => i,
+            let at = match self.leader_read_index(ttl).await {
+                Ok(at) => at,
                 // The leader this node knows does not lead any more, or cannot
                 // be reached: "who leads?" has no answer now, as with none
                 // known. What the connection said names this cluster's
@@ -2659,12 +2788,13 @@ impl<S: Store + 'static> RaftReplicator<S> {
                     return Err(ProposeError::NotLeader { hint: None });
                 }
             };
-            if !self.wait_applied(index, deadline).await {
+            if !self.shared.wait_read(at, deadline).await {
                 return Err(ProposeError::Timeout);
             }
-            return Ok(index);
+            return Ok(self.applied_index());
         }
-        let read = tokio::time::timeout_at(
+        // openraft waits until this node has applied it.
+        tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             raft.ensure_linearizable(ReadPolicy::ReadIndex),
         )
@@ -2676,9 +2806,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
             // It leads by its own account, and no majority confirms it.
             (None, None) => ProposeError::NotLeader { hint: None },
         })?;
-        // The read index is an openraft index; the answer is the RSM index the
-        // caller must see applied before it reads (openraft waited for it).
-        Ok(rsm_index(read.index()))
+        Ok(self.applied_index())
     }
 
     /// Wait until this node knows the entry at RSM `index` committed, and say
@@ -3872,6 +4000,81 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
         self.shared
             .members
             .kinds_floor(&m, self.shared.admin.live_within)
+    }
+}
+
+#[cfg(test)]
+mod read_point_tests {
+    use super::*;
+
+    fn inputs(noop: LogId, committed: Option<LogId>) -> ReadIndexAnswer {
+        let read = openraft::raft::linearizable_read::Linearizer::<TypeConfig>::new(
+            3, noop, committed, committed,
+        );
+        ReadIndexAnswer::of(&read)
+    }
+
+    /// What nodes before and after GH#172 read in each other's answers.
+    #[test]
+    fn the_leaders_answer_is_read_by_older_and_newer_followers() {
+        use super::types::log_id;
+        let told = inputs(log_id(5, 11), Some(log_id(5, 14)));
+        let sent = serde_json::to_string(&told).unwrap();
+        assert_eq!(
+            sent,
+            "{\"index\":15,\"leader\":{\"node_id\":3,\
+             \"noop_log_id\":{\"leader_id\":5,\"index\":11},\
+             \"committed\":{\"leader_id\":5,\"index\":14},\
+             \"applied\":{\"leader_id\":5,\"index\":14}}}"
+        );
+
+        #[derive(serde::Deserialize)]
+        struct Before {
+            index: u64,
+        }
+        assert_eq!(serde_json::from_str::<Before>(&sent).unwrap().index, 15);
+
+        let read = |s: &str| serde_json::from_str::<ReadIndexAnswer>(s).unwrap().point();
+        let (index, term) = (15, Some(5));
+        assert_eq!(read(&sent), ReadPoint { index, term });
+        assert_eq!(read("{\"index\":15}"), ReadPoint { index, term: None });
+    }
+
+    /// A leader that has committed nothing of its own term yet names its own
+    /// first entry, whatever it knows committed before that one.
+    #[test]
+    fn a_new_leader_names_its_first_entry() {
+        use super::types::log_id;
+        for committed in [None, Some(log_id(4, 9))] {
+            let at = inputs(log_id(5, 11), committed).point();
+            assert_eq!((at.index, at.term), (12, Some(5)));
+        }
+    }
+
+    #[test]
+    fn a_read_point_is_covered_by_its_entry_and_by_any_later_term() {
+        let at = ReadPoint {
+            index: 12,
+            term: Some(5),
+        };
+        for (index, term, covered) in [
+            (11, 5, false),
+            (12, 5, true),
+            (13, 5, true),
+            // A later leader's entries, in a shorter log.
+            (9, 6, true),
+            // Entries of an earlier term that no leader has committed for good
+            // before its own first one.
+            (12, 4, false),
+            (40, 4, false),
+        ] {
+            assert_eq!(at.covered_by(index, term), covered, "({term}, {index})");
+        }
+        let by_index = ReadPoint {
+            index: 12,
+            term: None,
+        };
+        assert!(by_index.covered_by(12, 1) && !by_index.covered_by(11, 9));
     }
 }
 

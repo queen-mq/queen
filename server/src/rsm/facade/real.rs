@@ -451,8 +451,9 @@ fn spawn_leader_commit_probe(repl: &Arc<NodeReplicator<HeedStore>>, lc: Arc<Lead
             if repl.role().is_leader() {
                 continue;
             }
-            if let Ok(i) = r.leader_read_index(Duration::from_millis(500)).await {
-                lc.index.store(i, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(at) = r.leader_read_index(Duration::from_millis(500)).await {
+                lc.index
+                    .store(at.index, std::sync::atomic::Ordering::Relaxed);
                 lc.at_ms
                     .store(wall_micros() / 1000, std::sync::atomic::Ordering::Relaxed);
             }

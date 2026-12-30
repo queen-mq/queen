@@ -1082,23 +1082,17 @@ mod server {
     }
 
     /// A follower's linearizable read point: this node confirms it still leads
-    /// (a heartbeat round) and answers the RSM index the follower must have
-    /// applied before it reads.
+    /// (a heartbeat round) and answers what the follower must have applied
+    /// before it reads ([`super::super::ReadIndexAnswer`]). It does not wait to
+    /// apply that itself: the follower's reads would wait for this node's apply
+    /// and then for their own.
     async fn read_index<S: Store + 'static>(State(st): State<Arc<RpcState<S>>>) -> Response {
         match st
             .raft
-            .ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
+            .get_read_linearizer(openraft::raft::ReadPolicy::ReadIndex)
             .await
         {
-            Ok(read) => {
-                let index = read.index() + 1;
-                (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "application/json")],
-                    format!("{{\"index\":{index}}}"),
-                )
-                    .into_response()
-            }
+            Ok(read) => json_answer(&super::super::ReadIndexAnswer::of(&read)),
             Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
         }
     }

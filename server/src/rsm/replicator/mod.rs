@@ -651,8 +651,9 @@ pub trait Replicator: Send + Sync + 'static {
         None
     }
 
-    /// A linearizable read index (§9.4): apply must reach it before a read is
-    /// answered. On a single node it is the current applied index.
+    /// Wait until this node's state holds every write that was answered before
+    /// the call (a linearizable read, §9.4); the index it has applied then. A
+    /// single node waits for nothing.
     async fn read_barrier(&self, deadline: Instant) -> Result<u64, ProposeError>;
 
     fn applied_index(&self) -> u64;
