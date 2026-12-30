@@ -1577,6 +1577,7 @@ impl RaftFacade {
                     let Some(mut row) = r.dlq(&t, &q, &id)? else {
                         continue; // deleted since the scan
                     };
+                    let encrypted = crate::encryption::Encryption::is_envelope(&row.payload);
                     if let Some(payload) = encryption.decrypt_payload_bytes(&row.payload) {
                         row.payload = payload;
                     }
@@ -1604,6 +1605,7 @@ impl RaftFacade {
                             crate::rsm::route::shown_name(&q),
                             &id,
                             &row,
+                            encrypted,
                             partitions.get(&head.pid),
                         ),
                     );
@@ -2775,13 +2777,15 @@ impl Ord for DlqSlot {
 pub(super) const DLQ_SCAN_MAX_ROWS: usize = 10_000;
 
 /// One dead letter's fields, its payload borrowed (`dlq_json` before 2.6.1).
+/// `encrypted`: it is stored so, whether or not `r` holds it opened.
 fn dlq_fields<'a>(
     q: &'a str,
     id: &[u8; 16],
     r: &'a DlqRow,
+    encrypted: bool,
     partition: Option<&(String, [u8; 16])>,
 ) -> Vec<(&'static str, Field<'a>)> {
-    let mut fields = dlq_row_fields(q, id, r, partition);
+    let mut fields = dlq_row_fields(q, id, r, encrypted, partition);
     // The message's headers, kept with it (catalogue version 8).
     if !r.headers.is_empty() {
         let at = fields
@@ -2803,6 +2807,7 @@ fn dlq_row_fields<'a>(
     q: &'a str,
     id: &[u8; 16],
     r: &'a DlqRow,
+    encrypted: bool,
     partition: Option<&(String, [u8; 16])>,
 ) -> Vec<(&'static str, Field<'a>)> {
     vec![
@@ -2828,6 +2833,7 @@ fn dlq_row_fields<'a>(
         ("payload", Field::Payload(&r.payload)),
         ("errorMessage", Field::Json(json!(r.error))),
         ("retryCount", Field::Json(json!(r.retry_count))),
+        ("isEncrypted", Field::Json(json!(encrypted))),
         (
             "failedAt",
             Field::Json(json!(crate::rsm::planner::timers::iso_us(r.failed_at_us))),

@@ -513,6 +513,31 @@ async fn a_replay_through_a_node_without_the_key_keeps_the_message() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The list says of each dead letter whether it is stored encrypted, as it does
+/// of a message: a node with the key shows its text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_list_says_which_dead_letters_are_stored_encrypted() {
+    let (mut facade, dir) = keyed("dlqflag").await;
+    encrypts(&facade, "cards", true).await;
+    encrypts(&facade, "plain", false).await;
+    pay(&facade, "cards", "c1", SECRET).await;
+    pay(&facade, "plain", "p1", PUBLIC).await;
+    give_up(&facade, "cards", "billing").await;
+    give_up(&facade, "plain", "billing").await;
+    for (key, opens) in [(key(), true), (no_key(), false)] {
+        facade.set_encryption_for_test(key);
+        let dead = listed_dead(&facade, "cards", "c1").await;
+        assert_eq!(dead["isEncrypted"], true, "{dead}");
+        assert_eq!(dead["data"]["card"] == SECRET, opens, "{dead}");
+        let dead = listed_dead(&facade, "plain", "p1").await;
+        assert_eq!(dead["isEncrypted"], false, "{dead}");
+        assert_eq!(dead["data"]["card"], PUBLIC, "{dead}");
+    }
+
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 mod planned {
     //! What a leader makes of a command, where no answer of a node shows it.
 
