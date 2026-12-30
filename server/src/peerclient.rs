@@ -141,6 +141,24 @@ fn relay_proven(want: Option<&str>, h: &HeaderMap) -> bool {
     (h.contains_key(FWD_HEADER) || h.contains_key(SC_FWD_HEADER)) && token_ok(want, h)
 }
 
+/// Is `path` one that a broker of this cluster calls on another? The
+/// ephemeral requests it relays to their owner and the brokers' own about
+/// them (`handlers/ephemeral.rs`), a feed read that a leader hands to a
+/// follower and a stream claim that a follower hands to its leader
+/// (`relay_to_serving_node` in `handlers/raft.rs`), and a Kafka transaction's
+/// records on their way to its coordinator (`kafka_inproc.rs`).
+///
+/// On these alone a proven relay ([`verified_relay`]) passes where a client
+/// would need a credential: PORT behind the proxy that shares it
+/// (`proxy_embed.rs`), and PORT with `JWT_ENABLED` (`auth.rs`).
+pub fn is_peer_path(path: &str) -> bool {
+    path.starts_with("/api/v1/ephemeral/")
+        || matches!(
+            path,
+            "/api/v1/feed" | "/streams/v1/claim" | "/api/v1/kafka/_txn/stage"
+        )
+}
+
 /// The token every test that needs one shares: the first caller fixes the
 /// process's token ([`TOKEN`] is read once), so they must all agree on it.
 /// Panics when something already read an unset `QUEEN_RAFT_TOKEN`.

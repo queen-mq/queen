@@ -48,7 +48,7 @@ const MAX_ADDRESSES: usize = 4096;
 /// The connection a request came on, an extension of each request while auth
 /// is on (`main.rs`, `serve_port`).
 pub struct Conn {
-    ip: IpAddr,
+    pub(crate) ip: IpAddr,
     line: OnceLock<Arc<Sampler>>,
 }
 
@@ -58,11 +58,6 @@ impl Conn {
             ip: ip.to_canonical(),
             line: OnceLock::new(),
         })
-    }
-
-    #[cfg(test)]
-    pub fn ip(&self) -> IpAddr {
-        self.ip
     }
 }
 

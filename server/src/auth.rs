@@ -705,8 +705,10 @@ pub fn route_access_level(method: &Method, path: &str) -> AccessLevel {
 /// hand-over, the leaving notice and the readiness probe. They prove
 /// themselves with the cluster token ([`is_peer_call`]), never a JWT: there is
 /// no end user to present one, and a broker holds no key to mint one. Exact
-/// method and path: every other route — the relayed push, pop and ack among
-/// them, which re-present their caller's own credential — stays a client's.
+/// method and path: every other route stays a client's. A call that a broker
+/// relays for a client, a push, a pop or an ack of an ephemeral queue among
+/// them, re-presents its caller's own credential, or was checked before it
+/// was relayed ([`checked_by_a_broker`]).
 const PEER_CALLS: [(&str, &str); 4] = [
     ("POST", "/api/v1/ephemeral/_adopt"),
     ("POST", "/api/v1/ephemeral/_leaving"),
@@ -724,6 +726,19 @@ pub(crate) fn is_peer_call(method: &Method, path: &str, headers: &axum::http::He
     PEER_CALLS
         .iter()
         .any(|(m, p)| method.as_str() == *m && path == *p)
+        && crate::peerclient::verified_relay(headers)
+}
+
+/// Is this a call that another broker of this cluster took from a client and
+/// relays without a credential? That broker checked the caller itself: behind
+/// the console's own port (`QUEEN_PROXY_PORT`) the proxy does, and takes the
+/// credential off, so the relay has none to re-present. Until 2026-12-30 the
+/// other broker's PORT refused it with `JWT_ENABLED`. Proven as
+/// [`is_peer_call`] is, and on the paths brokers call alone. A relay that
+/// does carry its caller's credential is checked here too.
+fn checked_by_a_broker(path: &str, headers: &axum::http::HeaderMap) -> bool {
+    !headers.contains_key(header::AUTHORIZATION)
+        && crate::peerclient::is_peer_path(path)
         && crate::peerclient::verified_relay(headers)
 }
 
@@ -793,10 +808,12 @@ pub async fn auth_middleware(
 ) -> Response {
     let mut sub = None;
     // Another broker of this cluster handing rings over, announcing it is
-    // leaving or probing this node is proven by the cluster token, not a JWT.
-    let level = auth
-        .level_to_show(req.method(), req.uri().path())
-        .filter(|_| !is_peer_call(req.method(), req.uri().path(), req.headers()));
+    // leaving or probing this node is proven by the cluster token, not a JWT,
+    // and so is a call it checked itself.
+    let (path, headers) = (req.uri().path(), req.headers());
+    let level = auth.level_to_show(req.method(), path).filter(|_| {
+        !is_peer_call(req.method(), path, headers) && !checked_by_a_broker(path, headers)
+    });
     if let Some(level) = level {
         let token = extract_bearer(&req);
         match auth.check(token.as_deref(), level).await {
@@ -1014,10 +1031,10 @@ mod tests {
     }
 
     /// The three calls between brokers — the ring hand-over, the leaving
-    /// notice, the readiness probe — pass without a JWT on the forward mark and
-    /// the cluster token, and only they, at their exact method and path: a
-    /// client route keeps its JWT check whatever headers it carries, and the
-    /// mark alone, the token alone or a wrong token proves nothing.
+    /// notice, the readiness probe — pass on the forward mark and the cluster
+    /// token whatever else they carry, and only they, at their exact method and
+    /// path: no client route is one of them, and the mark alone, the token
+    /// alone or a wrong token proves nothing.
     #[test]
     fn only_the_calls_between_brokers_pass_on_the_cluster_token() {
         use crate::peerclient::{FWD_HEADER, TOKEN_HEADER};
@@ -1538,6 +1555,9 @@ mod tests {
         uri: &str,
         headers: &[(&str, &str)],
     ) -> (StatusCode, String) {
+        // The middleware reads the cluster's token, and the first reader in
+        // this process fixes it.
+        crate::peerclient::test_token();
         let router = axum::Router::new()
             .fallback(|sub: axum::extract::Extension<AuthedSub>| async move {
                 sub.0 .0.unwrap_or_else(|| "nobody".into())
@@ -1628,6 +1648,55 @@ mod tests {
             )
             .await;
             assert_eq!((status, body.as_str()), (StatusCode::OK, "t-read-write"));
+        }
+    }
+
+    /// What another broker checked and passed on needs no token here: the
+    /// cluster's proof is enough, on the paths brokers call on each other and
+    /// nowhere else. A relay that carries a credential is judged by it, and a
+    /// client that sets the mark has proven nothing.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn a_call_that_a_broker_checked_and_passed_on_needs_no_token() {
+        use crate::peerclient::{FWD_HEADER, SC_FWD_HEADER, TOKEN_HEADER};
+        let token = crate::peerclient::test_token();
+        let auth = Authenticator::new(hs256());
+        let relayed = [
+            (Method::POST, "/api/v1/ephemeral/push"),
+            (Method::GET, "/api/v1/ephemeral/pop?queue=q"),
+            (Method::POST, "/api/v1/ephemeral/reset"),
+            (Method::DELETE, "/api/v1/ephemeral/queue/q"),
+            (Method::POST, "/api/v1/feed"),
+            (Method::POST, "/streams/v1/claim"),
+        ];
+        for (m, uri) in &relayed {
+            for mark in [FWD_HEADER, SC_FWD_HEADER] {
+                let proof = [(mark, "1"), (TOKEN_HEADER, token)];
+                let (s, sub) = through(&auth, m.clone(), uri, &proof).await;
+                assert_eq!((s, sub.as_str()), (StatusCode::OK, "nobody"), "{m} {uri}");
+                let bad = [proof[0], proof[1], ("authorization", "Bearer x.y.z")];
+                let (s, _) = through(&auth, m.clone(), uri, &bad).await;
+                assert_eq!(s, StatusCode::UNAUTHORIZED, "{m} {uri}, a bad token");
+                for unproven in [
+                    &proof[..1],
+                    &proof[1..],
+                    &[(mark, "1"), (TOKEN_HEADER, "?")],
+                ] {
+                    let (s, _) = through(&auth, m.clone(), uri, unproven).await;
+                    assert_eq!(s, StatusCode::UNAUTHORIZED, "{m} {uri} {unproven:?}");
+                }
+            }
+        }
+        for (m, uri) in [
+            (Method::POST, "/api/v1/push"),
+            (Method::GET, "/api/v1/pop/queue/q"),
+            (Method::GET, "/api/v1/resources/queues"),
+            (Method::POST, "/api/v1/cluster/moves"),
+            (Method::POST, "/streams/v1/cycle"),
+        ] {
+            let proof = [(FWD_HEADER, "1"), (TOKEN_HEADER, token)];
+            let (s, _) = through(&auth, m.clone(), uri, &proof).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{m} {uri}");
         }
     }
 

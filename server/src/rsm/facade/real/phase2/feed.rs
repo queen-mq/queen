@@ -1340,7 +1340,7 @@ impl RaftFacade {
 
     /// The HTTP addresses of [`Self::feed_followers_here`], for the HTTP layer
     /// that relays a feed read a caller asked to be relayed
-    /// (`handlers/raft.rs`, `relay_feed_from_leader`): the followers that
+    /// (`handlers/raft.rs`, `relay_to_serving_node`): the followers that
     /// answered a heartbeat most recently first, so a dead one is tried last.
     pub(crate) fn feed_relay_followers(&self) -> Vec<String> {
         let mut members: Vec<_> = self

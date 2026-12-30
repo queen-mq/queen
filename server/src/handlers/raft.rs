@@ -1532,12 +1532,13 @@ pub(crate) fn build_raft_router(
         // memory guard and the heavy-read slots (`memguard.rs`).
         .layer(axum::middleware::from_fn(memory_guard))
         // Inside auth and tenancy (the relay names the tenant they resolved),
-        // outside the memory guard (passing a follower's answer on takes no
+        // outside the memory guard (passing another node's answer on takes no
         // heavy-read slot here): a feed read that asked to be relayed and
-        // reached the leader goes to a follower.
+        // reached the leader goes to a follower, a stream claim that reached
+        // a follower to the leader.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            relay_feed_from_leader,
+            relay_to_serving_node,
         ))
         // Inside tenancy: it reads the tenant the layer below resolved.
         .layer(axum::middleware::from_fn(refuse_reserved_tenant))
@@ -1802,18 +1803,7 @@ async fn forward_to_leader(
     if !forwardable || req.headers().contains_key(FORWARDED_HEADER) {
         return next.run(req).await;
     }
-    // A stream claim leases partitions in the consumption engine, and the
-    // engine's leases live on the leader: a follower serving its own clients
-    // has none to give, and answered every claim "retry" until the runner gave
-    // up (a quiet window on that node never closed). The claim alone goes to
-    // the leader whatever the offload; the cycle that uses its lease is a
-    // command, prepared on any node.
-    let route = if path == "/streams/v1/claim" {
-        st.rsm.leader_route()
-    } else {
-        st.rsm.route()
-    };
-    match route {
+    match st.rsm.route() {
         facade::Route::Local => next.run(req).await,
         facade::Route::NoLeader => err_response(RsmError::NoLeader),
         facade::Route::Leader(addr) => {
@@ -1957,21 +1947,24 @@ fn peer_client() -> &'static PeerClient {
 /// A caller that cannot reach the followers a feed read's 421 names sets this
 /// header: anything behind the proxy, which talks to one node, and the proxy
 /// sets it on every feed read. The leader of a cluster then relays the read to
-/// a follower itself ([`relay_feed_from_leader`]).
+/// a follower itself ([`relay_to_serving_node`]).
 #[cfg(feature = "server")]
 pub(crate) const FEED_RELAY_HEADER: &str = "x-queen-feed-relay";
 
-/// The most a relayed feed read's body may weigh: a read names queues,
-/// partitions and conditions, never data.
+/// The most the body of a call relayed by [`relay_to_serving_node`] may
+/// weigh: it names queues, partitions and conditions, never data.
 #[cfg(feature = "server")]
-const FEED_RELAY_BODY_MAX: usize = 4 * 1024 * 1024;
+const NODE_RELAY_BODY_MAX: usize = 4 * 1024 * 1024;
 
-/// How long one follower may take with a relayed feed read: the longest wait a
-/// read may ask for (`maxWaitMs`, 30 s) and some room, and the proxy's own
-/// upstream timeout (35 s): past it nobody is waiting for the answer.
+/// How long the other node may take with it: the longest wait a feed read may
+/// ask for (`maxWaitMs`, 30 s) and some room, and the proxy's own upstream
+/// timeout (35 s): past it nobody is waiting for the answer.
 #[cfg(feature = "server")]
-const FEED_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+const NODE_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
+/// The two calls that only some nodes of the raft group serve, relayed to one
+/// that does when they reach another.
+///
 /// A feed read is served by followers so that its readers add no load to the
 /// leader (`phase2/feed.rs`): the leader answers 421 and names them. A caller
 /// that asked to be relayed ([`FEED_RELAY_HEADER`]) gets the read served by a
@@ -1980,21 +1973,30 @@ const FEED_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 /// (the freshest heartbeat first); a read moves nothing, so asking the next
 /// one after a failure is safe.
 ///
-/// Inside auth and tenancy, on purpose. The relay proves itself to the
-/// follower with the cluster token (`peerclient::internal_headers`), and a
-/// proven relay names its tenant: so it names the tenant THIS node resolved,
-/// never a header the caller sent. The caller's own credential goes with it,
-/// as with every relay. The forward mark makes the follower serve it where it
-/// lands, even with `QUEEN_RAFT_CLIENT_OFFLOAD` off, so it never comes back.
+/// A stream claim leases partitions in the consumption engine, and the
+/// engine's leases live on the leader: a follower serving its own clients has
+/// none to give, and answered every claim "retry" until the runner gave up (a
+/// quiet window on that node never closed). The cycle that uses the lease is a
+/// command, prepared on any node.
+///
+/// Inside auth and tenancy, on purpose. The relay proves itself to the other
+/// node with the cluster token (`peerclient::internal_headers`), and a proven
+/// relay names its tenant: so it names the tenant THIS node resolved, never a
+/// header the caller sent. The caller's own credential goes with it, as with
+/// every relay; behind the proxy it has none, and the proof stands for the
+/// check made there (`auth.rs`, `checked_by_a_broker`). The forward mark makes
+/// the other node serve it where it lands, even with
+/// `QUEEN_RAFT_CLIENT_OFFLOAD` off, so it never comes back.
 #[cfg(feature = "server")]
-async fn relay_feed_from_leader(
+async fn relay_to_serving_node(
     axum::extract::State(st): axum::extract::State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if req.uri().path() != "/api/v1/feed"
+    let claim = req.uri().path() == "/streams/v1/claim";
+    let feed = req.uri().path() == "/api/v1/feed" && req.headers().contains_key(FEED_RELAY_HEADER);
+    if !(claim || feed)
         || req.method() != Method::POST
-        || !req.headers().contains_key(FEED_RELAY_HEADER)
         || req.headers().contains_key(FORWARDED_HEADER)
     {
         return next.run(req).await;
@@ -2004,20 +2006,37 @@ async fn relay_feed_from_leader(
         .get::<crate::tenant::Tenant>()
         .map(|t| t.0.clone())
         .unwrap_or_else(|| crate::config::DEFAULT_TENANT.to_string());
-    let followers = st.rsm.feed_followers(&tenant);
-    if followers.is_empty() {
+    let nodes = if feed {
+        st.rsm.feed_followers(&tenant)
+    } else {
+        match st.rsm.leader_route() {
+            facade::Route::Local => Vec::new(),
+            facade::Route::NoLeader => return err_response(RsmError::NoLeader),
+            facade::Route::Leader(addr) => vec![addr],
+        }
+    };
+    if nodes.is_empty() {
         return next.run(req).await;
     }
     let (parts, body) = req.into_parts();
-    let body = match axum::body::to_bytes(body, FEED_RELAY_BODY_MAX).await {
+    let body = match axum::body::to_bytes(body, NODE_RELAY_BODY_MAX).await {
         Ok(b) => b,
         Err(_) => {
+            let (what, code) = if feed {
+                ("a feed read's", "feed_body_too_large")
+            } else {
+                ("a stream claim's", "claim_body_too_large")
+            };
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 [(header::CONTENT_TYPE, "application/json")],
-                "{\"error\":\"a feed read's body is a few names and conditions: this one is too large to relay\",\"code\":\"feed_body_too_large\"}",
+                serde_json::json!({
+                    "error": format!("{what} body is a few names and conditions: this one is too large to relay"),
+                    "code": code,
+                })
+                .to_string(),
             )
-                .into_response()
+                .into_response();
         }
     };
     let mut headers = parts.headers.clone();
@@ -2050,9 +2069,9 @@ async fn relay_feed_from_leader(
         .uri
         .path_and_query()
         .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "/api/v1/feed".into());
+        .unwrap_or_else(|| parts.uri.path().to_string());
     let mut last = String::new();
-    for addr in &followers {
+    for addr in &nodes {
         let uri: Uri = match format!("http://{addr}{pq}").parse() {
             Ok(u) => u,
             Err(e) => {
@@ -2070,7 +2089,7 @@ async fn relay_feed_from_leader(
         let Ok(upstream) = b.body(axum::body::Body::from(body.clone())) else {
             continue;
         };
-        match tokio::time::timeout(FEED_RELAY_TIMEOUT, peer_client().request(upstream)).await {
+        match tokio::time::timeout(NODE_RELAY_TIMEOUT, peer_client().request(upstream)).await {
             Ok(Ok(resp)) => {
                 let (mut parts, body) = resp.into_parts();
                 let names: Vec<header::HeaderName> = parts
@@ -2088,17 +2107,18 @@ async fn relay_feed_from_leader(
             Err(_) => last = format!("{addr}: no answer in time"),
         }
     }
+    let why = if feed {
+        "this node leads the tenant's raft group and relays feed reads to a follower, but none answered"
+    } else {
+        "this node relays stream claims to the leader of its raft group, which did not answer"
+    };
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [
             (header::CONTENT_TYPE, "application/json".to_string()),
             (header::RETRY_AFTER, "1".to_string()),
         ],
-        serde_json::json!({
-            "error": format!("this node leads the tenant's raft group and relays feed reads to a follower, but none answered ({last})"),
-            "code": "retry",
-        })
-        .to_string(),
+        serde_json::json!({ "error": format!("{why} ({last})"), "code": "retry" }).to_string(),
     )
         .into_response()
 }

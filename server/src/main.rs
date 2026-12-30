@@ -776,7 +776,7 @@ mod tests {
                 let conn = req
                     .extensions()
                     .get::<std::sync::Arc<auth::failures::Conn>>();
-                conn.map_or("none".to_string(), |c| c.ip().to_string())
+                conn.map_or("none".to_string(), |c| c.ip.to_string())
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await

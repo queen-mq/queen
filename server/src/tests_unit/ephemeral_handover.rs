@@ -219,16 +219,28 @@ async fn with_jwt_on_a_sigterm_hand_over_delivers_every_message() {
         StatusCode::FORBIDDEN,
         "a client's JWT passes auth, and the route is still the brokers'"
     );
+    // A client's call that another broker relays. Until 2026-12-30 one without
+    // a credential was refused here, and every relay from behind the proxy is
+    // one: the proxy checked the caller and took the credential off.
+    let push = format!("{base_b}/api/v1/ephemeral/push");
+    let one = "{\"queue\":\"x\",\"messages\":[{\"payload\":1}]}";
+    let proof = [header(FWD_HEADER, "1"), header(TOKEN_HEADER, token)];
     assert_eq!(
-        post(
-            &a,
-            &format!("{base_b}/api/v1/ephemeral/push"),
-            &[header(FWD_HEADER, "1"), header(TOKEN_HEADER, token)],
-            "{\"queue\":\"x\",\"messages\":[{\"payload\":1}]}"
-        )
-        .await,
+        post(&a, &push, &proof, one).await,
+        StatusCode::CREATED,
+        "its broker checked the caller"
+    );
+    let mut bad = proof.to_vec();
+    bad.push(header("authorization", "Bearer not.a.jwt"));
+    assert_eq!(
+        post(&a, &push, &bad, one).await,
         StatusCode::UNAUTHORIZED,
-        "the token opens the three calls between brokers, not a client's route"
+        "a relay that carries a credential is judged by it"
+    );
+    assert_eq!(
+        post(&a, &format!("{base_b}/api/v1/push"), &proof, one).await,
+        StatusCode::UNAUTHORIZED,
+        "the token opens no route that brokers do not call"
     );
 
     let d = ephemeral_drain(&a).await;

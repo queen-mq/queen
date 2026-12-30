@@ -161,20 +161,6 @@ pub fn public_router(
     Ok((st, router))
 }
 
-/// The paths a broker of this cluster calls on another one (`handlers/
-/// ephemeral.rs`): the relayed push/pop/ack, the reset and delete fan-out, the
-/// ring hand-over and the leaving notice.
-const PEER_PATHS: &str = "/api/v1/ephemeral/";
-
-/// The feed read a leader relays to a follower (`handlers/raft.rs`,
-/// `relay_feed_from_leader`), for a caller that asked to be relayed.
-const PEER_FEED: &str = "/api/v1/feed";
-
-/// Is `path` one a peer relays here ([`PEER_PATHS`], [`PEER_FEED`])?
-fn is_peer_path(path: &str) -> bool {
-    path.starts_with(PEER_PATHS) || path == PEER_FEED
-}
-
 /// The public router when the proxy shares PORT ([`separate_port`] `None`):
 /// the proxy in front of everything, except a relay from another broker of
 /// this cluster, which goes to `broker` (the inner router: tenancy on, no
@@ -191,8 +177,8 @@ pub fn with_peer_relays(public: Router, broker: Router) -> Router {
     let public = queen_proxy::upstream::Upstream::InProcess(public);
     let broker = queen_proxy::upstream::Upstream::InProcess(broker);
     Router::new().fallback(move |req: Request<Body>| {
-        let peer =
-            is_peer_path(req.uri().path()) && crate::peerclient::verified_relay(req.headers());
+        let peer = crate::peerclient::is_peer_path(req.uri().path())
+            && crate::peerclient::verified_relay(req.headers());
         let to = if peer { broker.clone() } else { public.clone() };
         async move {
             match to.call(req).await {
@@ -257,6 +243,8 @@ mod tests {
     // PORT, which serves what a single binary serves there:
     //   * `Layout::OwnPort` — the proxy has its own port (QUEEN_PROXY_PORT,
     //     stage and prod): PORT is the broker router with tenancy OFF;
+    //   * `Layout::OwnPortTokens` — the same with JWT_ENABLED, which holds for
+    //     PORT alone: the proxy checked its caller and took the credential off;
     //   * `Layout::SharedPort` — the proxy fronts PORT: the public router,
     //     here a stand-in that answers every request the way the proxy
     //     answers one without credentials, behind `with_peer_relays`.
@@ -280,6 +268,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Layout {
         OwnPort,
+        OwnPortTokens,
         SharedPort,
     }
 
@@ -291,8 +280,13 @@ mod tests {
     }
 
     fn broker_router(st: &Arc<AppState>, tenancy: bool) -> Router {
+        broker_router_with(st, tenancy, false)
+    }
+
+    fn broker_router_with(st: &Arc<AppState>, tenancy: bool, tokens: bool) -> Router {
         let mut auth = crate::config::load().auth;
-        auth.enabled = false;
+        auth.enabled = tokens;
+        auth.secret = "the secret that signs the tokens".into();
         crate::handlers::raft::build_raft_router(
             st.clone(),
             crate::auth::Authenticator::new(auth),
@@ -417,6 +411,7 @@ mod tests {
         let inner_b = broker_router(&b, true);
         let port_b = match layout {
             Layout::OwnPort => broker_router(&b, false),
+            Layout::OwnPortTokens => broker_router_with(&b, false, true),
             Layout::SharedPort => super::with_peer_relays(stand_in_proxy(), inner_b.clone()),
         };
         let base_b = serve(port_b).await;
@@ -479,7 +474,9 @@ mod tests {
                 assert_eq!(s, StatusCode::OK, "{v}");
                 assert_eq!(v["messages"], serde_json::json!([]), "{layout:?}: {v}");
             }
-            Layout::SharedPort => assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}"),
+            Layout::OwnPortTokens | Layout::SharedPort => {
+                assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}")
+            }
         }
         // ...nor does one that sets the mark and names ACME without the token.
         for spoof in [
@@ -493,7 +490,7 @@ mod tests {
             let (s, v) = http(&base_b, Method::GET, &pop_uri, &spoof, None).await;
             let want = match layout {
                 Layout::OwnPort => StatusCode::FORBIDDEN,
-                Layout::SharedPort => StatusCode::UNAUTHORIZED,
+                Layout::OwnPortTokens | Layout::SharedPort => StatusCode::UNAUTHORIZED,
             };
             assert_eq!(s, want, "{layout:?} spoofed relay: {v}");
         }
@@ -672,8 +669,8 @@ mod tests {
             .excluded_peers(crate::util::now_epoch_ms())
             .contains("1"));
 
-        // ---- the peer door opens on the ephemeral paths only ----
-        if layout == Layout::SharedPort {
+        // ---- the peer door opens on the paths brokers call only ----
+        if layout != Layout::OwnPort {
             let (s, v) = http(
                 &base_b,
                 Method::GET,
@@ -685,14 +682,27 @@ mod tests {
             assert_eq!(
                 s,
                 StatusCode::UNAUTHORIZED,
-                "a verified relay to another path is the proxy's: {v}"
+                "a verified relay to another path is a client's: {v}"
             );
+            // A broker's own call that is not about an ephemeral queue: its
+            // empty body is refused by the broker, not by who guards PORT.
+            #[cfg(feature = "kafka")]
+            {
+                let stage = "/api/v1/kafka/_txn/stage";
+                let (s, v) = http(&base_b, Method::POST, stage, &relay, None).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST, "{layout:?}: {v}");
+            }
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ephemeral_relays_keep_the_tenant_with_the_proxy_on_its_own_port() {
         tenant_stays_on_the_owner(Layout::OwnPort).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ephemeral_relays_need_no_token_on_a_port_that_asks_clients_for_one() {
+        tenant_stays_on_the_owner(Layout::OwnPortTokens).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

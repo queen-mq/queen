@@ -1963,6 +1963,193 @@ async fn a_feed_read_that_asks_is_relayed_by_the_leader_to_a_follower() {
     let _ = std::fs::remove_dir_all(cfg_dir);
 }
 
+/// A call that entered behind the proxy (its router has tenancy on and asks
+/// for no token: the proxy checked the caller and took the credential off)
+/// and that another node serves is served there, by a PORT that does ask for
+/// tokens, for the caller's tenant: the stream claim a follower hands to the
+/// leader, the feed read the leader hands to a follower. A client that sends
+/// the same calls to a PORT needs its token, and its token goes with them.
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_call_from_behind_the_proxy_passes_a_port_that_asks_for_tokens() {
+    use crate::config::{AuthConfig, DEFAULT_TENANT, TENANT_HEADER};
+    use crate::handlers::raft::{build_raft_router, build_raft_state_with, FEED_RELAY_HEADER};
+    use crate::rsm::facade::{ApiReq, Deadline, PushReq, ReqCtx};
+    use axum::http::{Method, Request, StatusCode};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    const ACME: &str = "00000000-0000-0000-0000-000000000042";
+    crate::peerclient::test_token();
+    let _one = serial().await;
+    log_init();
+    let dirs: Vec<PathBuf> = (0..3).map(|_| scratch("behind-proxy")).collect();
+    let (raft, http) = (free_ports(3), free_ports(3));
+    let cluster = |id: u64| {
+        let peers = (0..3)
+            .map(|i| format!("{}=127.0.0.1:{}/127.0.0.1:{}", i + 1, raft[i], http[i]))
+            .collect::<Vec<_>>()
+            .join(",");
+        let me = format!("127.0.0.1:{}", raft[id as usize - 1]);
+        ClusterConfig::parse(id, &peers, Some(&me), None).expect("cluster config")
+    };
+    let nodes = open_facades(&dirs, &vec![test_opts(); 3], cluster).await;
+    let l = facade_leader(&nodes).await;
+    let f = (l + 1) % 3;
+    let leader = nodes[l].clone().expect("leader");
+    let cx = |tenant: &str| ReqCtx::new(tenant, Deadline::after(Duration::from_secs(10)));
+    let ask = |tenant: &'static str, path: &str, body: Value| {
+        let req = ApiReq {
+            method: "POST".into(),
+            path: path.into(),
+            query: None,
+            body: body.to_string().into_bytes(),
+        };
+        let leader = leader.clone();
+        async move {
+            let out = api_until_answered(&*leader, cx(tenant), req).await;
+            let out = out.expect("an answer");
+            assert_eq!(out.status, 200, "{}", out.body);
+            serde_json::from_str::<Value>(&out.body).expect("json")
+        }
+    };
+    // A stream of each tenant, on a queue of its own five messages.
+    let grant = json!({"tenant": ACME, "kind": "streams", "enabled": true});
+    ask(DEFAULT_TENANT, "/api/v1/resources/quota", grant).await;
+    let mut claims = Vec::new();
+    for tenant in [ACME, DEFAULT_TENANT] {
+        for n in 0..5u64 {
+            until_answered(cx(tenant), |cx| {
+                leader.push(cx, PushReq { raw: push_body(n) })
+            })
+            .await
+            .expect("push");
+        }
+        let stream = json!({"name": "s", "source_queue": "handoff", "config_hash": "h"});
+        let v = ask(tenant, "/streams/v1/queries", stream).await;
+        claims.push(json!({"query_id": v["query_id"], "partition_ids": ["999999"]}).to_string());
+    }
+
+    let cfg_dir = scratch("behind-proxy-cfg");
+    std::env::set_var("QUEEN_RAFT_DIR", cfg_dir.display().to_string());
+    let cfg = crate::config::load();
+    let router = |i: usize, behind_the_proxy: bool| {
+        let rsm: Arc<dyn Rsm> = nodes[i].clone().expect("node");
+        let auth = crate::auth::Authenticator::new(AuthConfig {
+            enabled: !behind_the_proxy,
+            secret: "secret".into(),
+            ..cfg.auth.clone()
+        });
+        let state = build_raft_state_with(&cfg, Some(rsm)).expect("state");
+        build_raft_router(state, auth, behind_the_proxy)
+    };
+    let mut ports = Vec::new();
+    for (i, port) in http.iter().enumerate() {
+        let at = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await;
+        let (at, app) = (at.expect("bind"), router(i, false));
+        // Closed in order at the end: a connection the relay keeps open would
+        // hold the facade past its close.
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(at, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        ports.push((stop, task));
+    }
+    // Asked again while the answer is "retry": a leader hands out leases once
+    // a majority heard from it.
+    async fn post(
+        app: axum::Router,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut req = Request::builder().method(Method::POST).uri(path);
+            req = req.header("content-type", "application/json");
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let req = req.body(axum::body::Body::from(body.to_string()));
+            let resp = app.clone().oneshot(req.expect("request")).await;
+            let resp = resp.expect("answer");
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+            let v: Value = serde_json::from_slice(&body.expect("body")).unwrap_or_default();
+            if status != StatusCode::SERVICE_UNAVAILABLE || Instant::now() > end {
+                return (status, v);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    const CLAIM: &str = "/streams/v1/claim";
+    const FEED: &str = "/api/v1/feed";
+    const FROM_THE_START: &str = r#"{"from":"earliest"}"#;
+
+    // Behind the proxy of a follower: the leader answers, for ACME.
+    let acme = (TENANT_HEADER, ACME);
+    let (s, v) = post(router(f, true), CLAIM, &[acme], &claims[0]).await;
+    assert_eq!((s, &v["success"]), (StatusCode::OK, &json!(true)), "{v}");
+    assert_eq!(v["partitions"][0]["status"], "missing", "{v}");
+    // Behind the proxy of the leader: a follower answers, for ACME.
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let relayed = [acme, (FEED_RELAY_HEADER, "1")];
+        let (s, v) = post(router(l, true), FEED, &relayed, FROM_THE_START).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        if v["entries"].as_array().map(Vec::len) == Some(5) {
+            break;
+        }
+        assert!(Instant::now() < end, "never ACME's five messages: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A client of a PORT, with its token or without.
+    let sign = |secret: &str| {
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &json!({"sub": "apps", "role": "read-write"}),
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        );
+        format!("Bearer {}", token.expect("sign"))
+    };
+    let (good, foreign) = (sign("secret"), sign("another secret"));
+    let mark = (crate::peerclient::FWD_HEADER, "1");
+    for (headers, want) in [
+        (vec![("authorization", good.as_str())], StatusCode::OK),
+        (
+            vec![("authorization", foreign.as_str())],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (vec![], StatusCode::UNAUTHORIZED),
+        (vec![mark, acme], StatusCode::UNAUTHORIZED),
+    ] {
+        for node in [f, l] {
+            let (s, v) = post(router(node, false), CLAIM, &headers, &claims[1]).await;
+            assert_eq!(s, want, "node {node}, {headers:?}: {v}");
+        }
+        let (s, v) = post(router(f, false), FEED, &headers, FROM_THE_START).await;
+        assert_eq!(s, want, "{headers:?}: {v}");
+    }
+
+    for (stop, task) in ports {
+        let _ = stop.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+    drop(leader);
+    for n in nodes.into_iter().flatten() {
+        close_facade(n).await;
+    }
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    let _ = std::fs::remove_dir_all(cfg_dir);
+}
+
 /// A node behind where a pop's answer last came too late sends no pop to the
 /// leader until it has applied that far: its callers' pops fail without taking
 /// a lease, and the partition stays for consumers of nodes that can deliver it.
