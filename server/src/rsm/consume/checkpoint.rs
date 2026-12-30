@@ -7,7 +7,8 @@
 //! one command of catalog effects (registrations, a pop's implicit queue). A
 //! part whose previous row is still in flight waits for the next checkpoint,
 //! so one (pid, group) is never in two tickets at once: rows land in order
-//! whichever planner lane or control step carries them.
+//! whichever planner lane or control step carries them. A lane whose rows and
+//! dead letters are too many, or too large, for one command makes several.
 //!
 //! An answer lists the (part, version) rows — and catalog versions — it
 //! depends on; it is sent once every one of them is durable. A committed
@@ -24,7 +25,7 @@ use tokio::sync::oneshot;
 
 use crate::rsm::batcher::Reply;
 use crate::rsm::effect::{Effect, Pid};
-use crate::rsm::planner::EffectsCommand;
+use crate::rsm::planner::{keycheck, EffectsCommand};
 use crate::rsm::store::{Store, TypedReads};
 
 use super::state::{lock, read, shard_of, Gid, Group, PendingAnswer, Ticket};
@@ -370,16 +371,24 @@ impl Engine {
             let parts = per.remove(&key).unwrap_or_default();
             let mut cur: Vec<Effect> = Vec::new();
             let mut rows = 0usize;
+            let mut bytes = 0usize;
             for effs in parts {
-                if rows >= self.k.rows_per_cmd && !cur.is_empty() {
+                // Cut by size too, as the planner measures a command: one it
+                // refuses is taken again by every later checkpoint, and the
+                // answers that wait on its rows never go.
+                let size = keycheck::planned_bytes(&effs);
+                let full = rows >= self.k.rows_per_cmd || bytes + size > self.k.bytes_per_cmd;
+                if full && !cur.is_empty() {
                     commands.push(EffectsCommand {
                         request_id: super::checkpoint_id(),
                         tenant: key.0.clone(),
                         effects: std::mem::take(&mut cur),
                     });
                     rows = 0;
+                    bytes = 0;
                 }
                 rows += 1;
+                bytes += size;
                 cur.extend(effs);
             }
             if !cur.is_empty() {

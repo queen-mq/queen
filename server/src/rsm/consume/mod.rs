@@ -249,6 +249,11 @@ pub(crate) struct Knobs {
     /// `QUEEN_CONSUME_ROWS_PER_COMMAND` (default 4096): the most cursor rows
     /// one checkpoint command carries.
     pub rows_per_cmd: usize,
+    /// Half of `QUEEN_RAFT_ENTRY_MAX_BYTES` (default 96 MiB): the size at which
+    /// a checkpoint command is cut. The planner refuses a command over the
+    /// whole of it, and may still encrypt the dead letters of this one
+    /// (`Planner::encrypt_dead_letters`), which makes none twice as long.
+    pub bytes_per_cmd: usize,
     /// `QUEEN_CONSUME_TXN_TTL_MS` (default 30000), in µs: a transaction
     /// reservation nobody resolves is released after this.
     pub txn_ttl_us: i64,
@@ -302,6 +307,10 @@ impl Knobs {
             rows_per_cmd: env_u64("QUEEN_CONSUME_ROWS_PER_COMMAND")
                 .unwrap_or(4096)
                 .max(1) as usize,
+            bytes_per_cmd: crate::config::env_positive(
+                "QUEEN_RAFT_ENTRY_MAX_BYTES",
+                crate::rsm::entry::ENTRY_MAX_BYTES_DEFAULT,
+            ) / 2,
             txn_ttl_us: env_u64("QUEEN_CONSUME_TXN_TTL_MS").unwrap_or(30_000) as i64 * 1000,
             idle_unload_us: env_u64("QUEEN_CONSUME_IDLE_UNLOAD_S").unwrap_or(600) as i64 * SEC_US,
             dlq_max_bytes: env_u64("QUEEN_DLQ_MAX_BYTES_TOTAL").unwrap_or(512 << 20),

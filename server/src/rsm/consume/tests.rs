@@ -16,6 +16,7 @@ use crate::rsm::batcher::{Command, Reply};
 use crate::rsm::dedup::IndexMode;
 use crate::rsm::effect::{CursorRow, Effect, Pid, QueueConfig};
 use crate::rsm::entry::{AckOutcome, AckResult, Outcome, PopClaim, PopOutcome, RenewOutcome};
+use crate::rsm::planner::keycheck::planned_bytes;
 use crate::rsm::planner::txn::TxnCommand;
 use crate::rsm::planner::{
     AckCommand, AckItem, AckPositionalCommand, AckStatus, AckTarget, DlqSnapshot, NackCommand,
@@ -40,6 +41,7 @@ pub(super) fn knobs() -> Knobs {
         skew_us: 500_000,
         margin_us: 50_000,
         rows_per_cmd: 2,
+        bytes_per_cmd: 48 << 20,
         txn_ttl_us: 30_000_000,
         // Off unless a run asks for it: `QUEEN_TEST_IDLE_UNLOAD_US=1` runs the
         // whole engine suite with every idle part dropped at once, which must
@@ -1186,6 +1188,98 @@ fn a_checkpoint_is_one_command_per_tenant_and_lane_with_whole_rows() {
     // A second take while it is in flight re-sends nothing.
     assert!(h.e.take_checkpoint(h.now).is_none());
     h.e.checkpoint_resolved(ck.ticket, true);
+}
+
+/// A checkpoint's command is cut by its size too, before it is too long for an
+/// entry: the planner would refuse it at every checkpoint, and its acks would
+/// never be answered. A partition's row and its dead letters stay together,
+/// alone when they pass the size by themselves. The planner may still encrypt
+/// the dead letters: at twice the size, which is an entry's, they fit.
+#[test]
+fn a_checkpoint_is_cut_by_its_size() {
+    // On a broker: half of what its planner takes.
+    let planner = crate::rsm::batcher::BatcherConfig::from_env().plan;
+    assert_eq!(Knobs::from_env().bytes_per_cmd, planner.entry_max_bytes / 2);
+
+    let k = Knobs {
+        lanes: 1,
+        rows_per_cmd: 100,
+        bytes_per_cmd: 2_500,
+        ..knobs()
+    };
+    let mut h = H::with("ckpt-bytes", k.clone());
+    // Bodies of a byte grow the most when they are encrypted. The one of 5,000
+    // passes the size alone, and the last partitions file nothing.
+    let mut bodies: Vec<Option<usize>> = vec![Some(5_000)];
+    bodies.extend([Some(1); 12]);
+    bodies.extend([Some(600); 6]);
+    bodies.extend([None; 20]);
+    let pids: Vec<Pid> = (0..bodies.len())
+        .map(|i| h.push("q", &format!("p{i}"), &["m"]))
+        .collect();
+    let leased = h.wildcard_with("q", "g", "w1", |c| c.max_parts = 100);
+    assert_eq!(leased.len(), pids.len());
+    let targets = pids.iter().zip(&bodies).map(|(pid, body)| {
+        let status = match body {
+            Some(_) => AckStatus::Dlq,
+            None => AckStatus::Ok,
+        };
+        let mut t = h.ack_target(*pid, "q", "g", "w1", &[("m", status)]);
+        if let (Some(n), Some(s)) = (body, &mut t.items[0].snapshot) {
+            s.message_id = Some([7; 16]);
+            s.payload = vec![b'x'; *n];
+        }
+        t
+    });
+    let targets = targets.collect();
+    let ack = AckCommand {
+        request_id: h.rid(),
+        targets,
+    };
+    let mut rx = h.later(Command::Ack(ack));
+
+    let ck = h.e.take_checkpoint(h.now).expect("a checkpoint");
+    // The size of each partition in a command: its row, then its dead letters.
+    let sizes = |effects: &[Effect]| {
+        let mut parts: Vec<(Pid, usize)> = Vec::new();
+        for e in effects {
+            let size = planned_bytes(std::slice::from_ref(e));
+            match (e, parts.last_mut()) {
+                (Effect::CursorSet { pid, .. }, _) => parts.push((*pid, size)),
+                (Effect::DlqInsert { pid, .. }, Some(part)) if part.0 == *pid => part.1 += size,
+                (e, part) => panic!("{e:?} after {part:?}"),
+            }
+        }
+        parts.iter().map(|(_, size)| *size).collect::<Vec<_>>()
+    };
+    let key = crate::encryption::Encryption::for_test([7; 32]);
+    let mut before = usize::MAX / 2;
+    for cmd in &ck.commands {
+        let mut encrypted = cmd.effects.clone();
+        for e in &mut encrypted {
+            if let Effect::DlqInsert { payload, .. } = e {
+                *payload = key.encrypt_once(std::mem::take(payload));
+            }
+        }
+        let (parts, encrypted) = (sizes(&cmd.effects), sizes(&encrypted));
+        let size = parts.iter().sum::<usize>();
+        assert!(parts.len() == 1 || size <= k.bytes_per_cmd, "{parts:?}");
+        let encrypted_size = encrypted.iter().sum::<usize>();
+        assert!(
+            parts.len() == 1 || encrypted_size <= 2 * k.bytes_per_cmd,
+            "{encrypted:?}"
+        );
+        assert!(before + parts[0] > k.bytes_per_cmd, "cut too early");
+        before = size;
+    }
+
+    // They are one checkpoint: the ack waits for all of them.
+    assert!(rx.try_recv().is_err(), "answered before it is durable");
+    let effects: Vec<Effect> = ck.commands.into_iter().flat_map(|c| c.effects).collect();
+    h.apply(&effects);
+    h.e.checkpoint_resolved(ck.ticket, true);
+    assert!(matches!(rx.try_recv(), Ok(Reply::Done { .. })));
+    assert_eq!(h.dlq_rows().len(), bodies.iter().flatten().count());
 }
 
 #[test]
