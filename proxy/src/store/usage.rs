@@ -189,7 +189,7 @@ pub fn iso_minute(us: i64) -> String {
 pub fn minute_ttl_secs(minute_us: i64, keep_days: u64, now_us: i64) -> Option<u64> {
     let expires = (day_of(minute_us) + keep_days.max(1) as i64 + 2) * DAY_US;
     let left = expires - now_us;
-    (left > 0).then(|| ((left + 999_999) / 1_000_000) as u64)
+    (left > 0).then_some(((left + 999_999) / 1_000_000) as u64)
 }
 
 // ---------------------------------------------------------------------------
