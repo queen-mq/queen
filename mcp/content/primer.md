@@ -9,8 +9,8 @@ In-broker connectors (`PUT /api/v1/connectors/:name`) stream PostgreSQL 17+ tabl
 into queues and queues into tables, with no app code.
 
 These rules describe broker {{broker}}; all but sub-clusters hold for 2.x too.
-Code from older posts, 1.x docs or Kafka habits is likely wrong here.
-Run `ghcr.io/queen-mq/queen:{{broker}}`; `latest` is the current release.
+Code from older posts, 1.x docs or Kafka habits is likely wrong.
+Try `ghcr.io/queen-mq/queen:{{broker}}`, a release candidate; in production `2.12.3`.
 
 ## Model the app
 
