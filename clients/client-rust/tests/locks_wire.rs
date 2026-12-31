@@ -311,7 +311,9 @@ fn lost_to(failed_index: usize, kv_reason: &str, value: Value, version: u64) -> 
     )
 }
 
-#[tokio::test]
+// More than one thread: the broker of this test waits inside its answer, and
+// on the one thread of the other tests the client would wait with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_guard_is_the_first_kv_op_at_the_token_held_when_commit_sends() {
     let broker = FakeBroker::start(vec![
         granted("job", 0, 100),
@@ -350,11 +352,23 @@ async fn a_guard_that_lost_to_its_own_renewal_is_sent_again_with_the_new_token()
     let owner: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let seen = Arc::clone(&owner);
     let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let arrived = Arc::clone(&commits);
+    // Set once the client has the renewal's answer: the commit's answer waits
+    // for it, however slow this machine is.
+    let renewed_here = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let overtaken = Arc::clone(&renewed_here);
     let broker = FakeBroker::start_with(move |_, hit| {
         if hit.route() == "/api/v1/transaction" {
             if commits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 // Held while the renew overtakes it.
-                std::thread::sleep(Duration::from_millis(200));
+                tokio::task::block_in_place(|| {
+                    for _ in 0..1_000 {
+                        if overtaken.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
                 // One pushed item comes first in the flat space: the guard is 1.
                 return lost_to(1, "version", json!({"owner": *seen.lock().unwrap()}), 101);
             }
@@ -381,8 +395,15 @@ async fn a_guard_that_lost_to_its_own_renewal_is_sent_again_with_the_new_token()
             .unwrap()
             .commit(),
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The commit is on its way, with token 100, before the renewal starts.
+    for _ in 0..1_000 {
+        if arrived.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(lock.renew().await.unwrap());
+    renewed_here.store(true, std::sync::atomic::Ordering::SeqCst);
     let resp = commit.await.unwrap().expect("the step commits");
     assert!(resp.success, "committed on the second send");
     let sends: Vec<Value> = broker
