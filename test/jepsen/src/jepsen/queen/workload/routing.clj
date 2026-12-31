@@ -165,12 +165,13 @@
   "One pop of `queue` for `group` (with `where` when given) and ONE batch ack
   of what it delivered, each with its lease: W2's dequeue, for any queue and
   group. The completion carries :msgs (every delivery and its ack outcome),
-  :value (the acked v's), and the answer's :filtered and :status."
+  :value (the acked v's), and the answer's :filtered and :status. An op's
+  :waits are the long-poll times it picks from, in ms (nil: none)."
   [client test op queue group where]
   (let [drain?  (:drain? op)
         batch   (inc (rand/long 5))
         lease   (:w2-lease test 3)
-        wait-ms (if drain? 1000 (rand/nth [nil 20 200 1000]))
+        wait-ms (if drain? 1000 (rand/nth (:waits op [nil 20 200 1000])))
         url     (str (:base client) "/api/v1/pop/queue/" (enc queue)
                      "?consumerGroup=" (enc group)
                      "&batch=" batch "&leaseSeconds=" lease
@@ -544,7 +545,7 @@
             [q (mapv partition-name (range partitions))])
           (for [r readers] [(:queue r) (reader-partitions r)])))
 
-(defn- make-reader!
+(defn make-reader!
   "Configures reader r (create, or a no-op update that also continues its
   catch-up). :ok with :catching-up, or :fail / :info."
   [client test op r]

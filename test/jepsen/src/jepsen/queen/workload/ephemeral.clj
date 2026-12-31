@@ -200,7 +200,7 @@
   settles, and the old owner's queue reaches the new one."
   (* 10 1000000000))
 
-(def ^:private fault-ends #{:start :resume :stop-partition :heal})
+(def ^:private fault-ends #{:start :resume :stop-partition :heal :restart-heal})
 
 (def ^:private move-fs
   "The moves nemesis's ops (jepsen.queen.moves): not open-ended faults.
@@ -271,8 +271,17 @@
      (into (->> ns
                 (remove #(or (fault-ends (:f %)) (move-fs (:f %))))
                 (mapv (fn [s]
-                        (let [end (if (= :restart (:f s))
-                                    (:time s)
+                        (let [end (case (:f s)
+                                    :restart (:time s)
+                                    ; Over once its completion says so. Until
+                                    ; 2026-12-31 it had no end, and nothing
+                                    ; after the first one was judged.
+                                    :rolling-restart (or (some #(when (and (= :rolling-restart (:f %))
+                                                                           (some? (:value %))
+                                                                           (<= (:time s) (:time %)))
+                                                                  (:time %))
+                                                               ns)
+                                                         (:time s))
                                     (some #(when (and (fault-ends (:f %)) (<= (:time s) (:time %)))
                                              (:time %))
                                           ns))]

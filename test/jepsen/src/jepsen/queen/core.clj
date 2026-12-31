@@ -32,11 +32,13 @@
                                    [txnmix :as txnmix]
                                    [txnelle :as txnelle]
                                    [feedstream :as feedstream]
+                                   [ephdeclare :as ephdeclare]
                                    [ephemeral :as ephemeral]
                                    [tenants :as tenants]
                                    [scoped :as scoped]
                                    [dlqops :as dlqops]
                                    [queueopts :as queueopts]
+                                   [history :as history]
                                    [kvttl :as kvttl]
                                    [lists :as lists]
                                    [seek :as seek]
@@ -88,7 +90,9 @@
    :duppush  duppush/workload   ; W31, copies of one push sent together (dedup in flight)
    :txnelle  txnelle/workload   ; W32, Elle over /api/v1/transaction
    :bank     bank/workload      ; W33, transfers across namespaces (--namespace-groups)
-   :lists    lists/workload})   ; W34, a list says when it lacks a part
+   :lists    lists/workload      ; W34, a list says when it lacks a part
+   :history  history/workload    ; W35, completed retention under readers of history
+   :ephdeclare ephdeclare/workload})   ; W36, ephemeral queues declared under load (--sub-clusters)
 
 (def all-faults
   #{:pause :kill :partition :clock :pause-kill :part-kill :bridge :leader-deaf
