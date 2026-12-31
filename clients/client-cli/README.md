@@ -54,7 +54,7 @@ echo '{"hello":"world"}' | queenctl push demo
 queenctl tail demo --cg dev --follow
 ```
 
-For a long-form walkthrough see the [website docs](https://queenmq.com/cli.html).
+For a long-form walkthrough see the [website docs](https://queenmq.com/reference/queenctl/).
 
 ## Configuration
 
@@ -91,7 +91,7 @@ queenctl logout
 ```
 
 `--method password`, `google` and `github` flow through
-[queen-proxy](../../PLAN_QUEEN_PROXY_CLOUD.md), which mounts its human-identity
+[queen-proxy](https://queenmq.com/manage/security/), which mounts its human-identity
 endpoints under `/auth` (`/auth/login`, `/auth/google`, `/auth/github`,
 `/auth/session-token`). The legacy Node proxy's `/api/login` +
 `/api/auth/config` are still tried as a fallback, so one binary works against
@@ -222,8 +222,7 @@ curl -s localhost:6632/api/v1/timers/reminders/order-7  # one timer, payload inc
 
 Every broker serves those routes: there is no flag that turns them on. The six language SDKs wrap
 them too: see
-[queenmq.com/use/kv](https://queenmq.com/use/kv) and
-[queenmq.com/use/timers](https://queenmq.com/use/timers).
+[KV, locks and timers](https://queenmq.com/writing-applications/kv-locks-timers/).
 
 ## Output formats
 
@@ -308,7 +307,7 @@ QUEEN_E2E=1 QUEEN_SERVER=http://localhost:6632 \
 > finish sooner; the broker's default is `5000` (5s).
 
 The same suite runs in CI on push to `master`/`cli` and on `workflow_dispatch`
-via [`.github/workflows/cli.yml`](../../.github/workflows/cli.yml). Each
+via [`.github/workflows/release-cli.yml`](../../.github/workflows/release-cli.yml). Each
 push to a regular feature branch only triggers the unit job (matrix
 Linux + macOS) for fast feedback.
 

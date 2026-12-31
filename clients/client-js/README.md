@@ -5,7 +5,7 @@
 **Node.js client for QueenMQ, a kernel for distributed systems**
 
 [![npm](https://img.shields.io/npm/v/queen-mq.svg)](https://www.npmjs.com/package/queen-mq)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE.md)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/queen-mq/queen/blob/master/LICENSE.md)
 [![Node](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org/)
 
 [Quick Start](#quick-start) • [Complete Guide](client-v2/README.md) • [Examples](#examples) • [API Reference](#api-reference)
@@ -1503,7 +1503,7 @@ narrow them where you read them. KV values and message payloads default to `any`
 - **[Complete V2 Guide](client-v2/README.md)** — full tutorial with all features
 - **[HTTP API Reference](https://github.com/queen-mq/queen/blob/master/server/API.md)** — raw HTTP endpoints
 - **[Server Guide](https://github.com/queen-mq/queen/blob/master/server/README.md)** — server setup and configuration
-- **[Architecture & internals](https://queenmq.com/architecture.html)** — published architecture overview
+- **[Architecture & internals](https://queenmq.com/architecture/)** — published architecture overview
 - **[libqueen design notes](https://github.com/queen-mq/queen/blob/master/cdocs/LIBQUEEN_IMPROVEMENTS.md)** — adaptive engine deep-dive
 
 ---
@@ -1518,7 +1518,7 @@ narrow them where you read them. KV values and message payloads default to `any`
 
 ## License
 
-Apache 2.0 - See [LICENSE.md](../LICENSE.md)
+Apache 2.0 - See [LICENSE.md](https://github.com/queen-mq/queen/blob/master/LICENSE.md)
 
 ### Optional consumer supervision
 

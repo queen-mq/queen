@@ -88,6 +88,8 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): HighLevelConsumer.php, QueueBuilder.php, Queen.php and
 # HttpClient.php: a direct push throws when a message is refused, and requests can go to the node
 # of a namespace's sub-cluster. What a consume loop does is as this page says.
+# sourceOfTruth re-read 2026-12-31 (clients 3.0.0): HttpClient.php asks a node of the namespaces' map
+# once, for at most a second, before it uses its address. What a consume loop does is as this page says.
 ---
 
 `php artisan queen:consume` reads a QueenMQ queue and passes each message to a class of yours. Use it
