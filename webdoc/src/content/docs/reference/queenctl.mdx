@@ -61,15 +61,15 @@ docker exec queen queenctl status
 ```
 
 For another machine, take an archive of the release
-[queenctl 2.12.2](https://github.com/queen-mq/queen/releases/tag/clients/client-cli/v2.12.2). It
-works with a 3.0 broker, without the commands that are new in 3.0: `cluster`, `lock`, and
+[queenctl 3.0.0](https://github.com/queen-mq/queen/releases/tag/clients/client-cli/v3.0.0). It
+works with a broker of 2.12 too, apart from the commands for sub-clusters: `cluster`, and
 `namespace get`, `place`, `aliases` and `routes`. The archives are named
 `queenctl_<version>_<os>_<arch>`: `linux` and `macos` on `x86_64` and `arm64`, and `windows` on
 `x86_64` as a `.zip`. Each archive holds the binary, the README and shell completions. On a Mac with
 Apple silicon:
 
 ```bash
-curl -sSL https://github.com/queen-mq/queen/releases/download/clients/client-cli/v2.12.2/queenctl_2.12.2_macos_arm64.tar.gz | tar -xz queenctl
+curl -sSL https://github.com/queen-mq/queen/releases/download/clients/client-cli/v3.0.0/queenctl_3.0.0_macos_arm64.tar.gz | tar -xz queenctl
 sudo mv queenctl /usr/local/bin/
 source <(queenctl completion zsh)    # completion for this shell
 ```

@@ -22,7 +22,8 @@
  *   4. the image below and in every command of the docs (`git grep 3.0.0-rc.1`), which
  *      run the release candidate, and the lines that send production to 2.12.3;
  *   5. CHANGELOG.md: a section "3.0.0 - <date>";
- *   6. reference/queenctl.mdx: the version of the archive it downloads;
+ *   6. manage/operator.mdx, "Install": the operator's `latest` is then 3.0, so the
+ *      command that sets the candidate's image goes;
  *   7. the book: `book/build.sh --publish`, which takes the version from
  *      server/server.json (edition.json was set to 3.0.0 by hand).
  */

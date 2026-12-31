@@ -77,7 +77,15 @@ kubectl apply -f https://raw.githubusercontent.com/queen-mq/queen/master/deploy/
 ```
 
 That is the `QueenCluster` definition, a ClusterRole, and the operator as a Deployment in the
-namespace `queen-system`. Then a cluster is a Secret and an object:
+namespace `queen-system`. The file runs the operator of 2.12.3. For what is new in 3.0 (sub-clusters,
+`hostNetwork` and the brokers' admin token), give it the image of the release candidate:
+
+```bash
+kubectl -n queen-system set image deployment/queen-operator \
+  operator=ghcr.io/queen-mq/queen-operator:3.0.0-rc.1
+```
+
+Then a cluster is a Secret and an object:
 
 ```bash
 kubectl create namespace queen

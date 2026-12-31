@@ -353,7 +353,7 @@ Compose: [deploy/compose/three-node](deploy/compose/three-node). Two sub-cluster
 On Kubernetes a cluster is a StatefulSet of three pods. The repository ships no Helm chart: use
 [the manifest](https://queenmq.com/manage/kubernetes/), or the operator, which runs the same cluster
 from one object, rolls upgrades one node at a time, replaces a node that lost its disk, and adds
-[sub-clusters](https://queenmq.com/manage/operator/):
+sub-clusters (with [the operator's image of 3.0](https://queenmq.com/manage/operator/#install)):
 
 ```bash
 kubectl apply -f \

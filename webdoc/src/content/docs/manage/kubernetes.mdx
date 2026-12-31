@@ -97,7 +97,7 @@ queen   3.0.0-rc.1   [1,2,3]   true      Ready   40s
 
 When one leader can't carry the load, add a [sub-cluster](/manage/sub-clusters/): more pods, with their own leader, in the same cluster.
 
-- **With the operator**, it's a few lines on the object. It creates the StatefulSet `queen-sc1` with its volumes and its disruption budget ([Add a sub-cluster](/manage/operator/#add-a-sub-cluster)).
+- **With the operator** of [3.0](/manage/operator/#install), it's a few lines on the object. It creates the StatefulSet `queen-sc1` with its volumes and its disruption budget ([Add a sub-cluster](/manage/operator/#add-a-sub-cluster)).
 - **With the manifest**, first set `QUEEN_SUB_CLUSTER` to `"0"` and `QUEEN_CATALOG_PEERS` to the peer list on the StatefulSet you have. Then add a second StatefulSet and headless Service under another name, with `QUEEN_SUB_CLUSTER` at `"1"`, its own `QUEEN_RAFT_PEERS`, and the same `QUEEN_CATALOG_PEERS`.
 
 Clients keep using the `queen` Service: any pod takes any call and forwards it to the right sub-cluster.
