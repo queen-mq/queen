@@ -76,11 +76,15 @@ sourceOfTruth:
 # encryption.rs, peerclient.rs and the proxy and Kafka files: sub-clusters share one raft port,
 # their calls take a read-write token, and a stream's sink encrypts like any push. The page says
 # so.
+# sourceOfTruth re-read 2026-12-31 (d378ecd5b): peerclient.rs gives a test process its own cluster
+# token, only in test builds (#[cfg(test)]). Nothing this page states about QUEEN_RAFT_TOKEN changes.
 ---
 
 Out of the box a node authenticates nobody: its port is plain HTTP, and every route answers any caller that can reach it. That keeps the first run to one command, and it is the first thing to change. Put one of two front doors on it (the broker's own JWT for services, or the built-in proxy for API keys and people), keep the raft port private, and encrypt the queues whose payloads must not sit on disk in clear.
 
 <Why>A broker on a laptop should start with one command, and a broker in production should trust nobody. The defaults serve the first; this page is the list for the second.</Why>
+
+**Run 2.12.4 or later if you use keys or tokens.** In every release up to 2.12.3 a call with a valid key or token could do more than its level allows ([changelog](/reference/changelog/)). 3.0.0-rc.1 has the fix too.
 
 ## What listens where
 
