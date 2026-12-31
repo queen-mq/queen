@@ -37,7 +37,7 @@ int main() {
   semaphores** that renew in the background, **ephemeral queues**, **reads by offset**
 - **`admin()`**: seek a consumer group, retry a dead letter, the queue, group and status routes
 - **Transport**: a keep-alive connection pool, HTTPS with certificate verification, retry with
-  backoff, 429 handling, failover and `affinity` load balancing across brokers
+  backoff, 429 handling, failover and load balancing across brokers, by namespace or by consumer
 - **Client-side push buffering**, bounded and lossless
 - **Binary push, push compression and framed pop** (opt-in)
 - **Optional consumer supervision** for the dashboard
@@ -104,7 +104,7 @@ load balancer and one set of push buffers. It opens no connection until the firs
 | --- | --- | --- |
 | `timeout_millis` | 30000 | Per request; a long-poll pop adds its poll window. Milliseconds: 500 means half a second. |
 | `retry_attempts`, `retry_delay_millis` | 3, 1000 | Tries on one backend for a 5xx or a network fault; the delay doubles each time. |
-| `load_balancing` | `Affinity` | `Affinity` keeps one consumer group's pops on one backend (the same ring and hash as the other SDKs); `RoundRobin`; `Session`. |
+| `load_balancing` | `Namespace` | `Namespace` sends each call to a node of the sub-cluster that holds its namespace, and works as `Affinity` on a cluster without sub-clusters. `Affinity` keeps one consumer group's pops on one backend (the same ring and hash as the other SDKs); `RoundRobin`; `Session`. |
 | `affinity_hash_ring`, `health_retry_after_millis` | 128, 5000 | Virtual nodes per backend; how long a failed backend stays out. |
 | `enable_failover` | true | With several URLs, a 5xx or a network fault moves to the next backend. |
 | `bearer_token`, `headers` | | `Authorization: Bearer <token>`, and extra headers on every request. |
@@ -671,7 +671,7 @@ push a transaction id derived from the work, and gate every step.
 | `commit()` returned json, threw `std::runtime_error` | `TransactionResult`; throws `TransactionError` |
 | `QueueConfig` with nine fields, all sent | every option, `std::optional`, only the set ones sent |
 | raw `get_http_client()->post(...)` for seek, DLQ replay, `getMany`, timer `peek` | `admin()`, `kv(ns).get_many()`, `timers().peek()` |
-| `load_balancing_strategy = "round-robin"` | `load_balancing = LoadBalancing::Affinity` (the default) |
+| `load_balancing_strategy = "round-robin"` | `load_balancing = LoadBalancing::RoundRobin`; the default is `Namespace` |
 | `lock.keep_alive()` was the only renewal | the lock renews in the background; `is_lost()` |
 | `renew()` returned json | `RenewResult` |
 | `dlq().get()` returned an empty page on failure | throws |

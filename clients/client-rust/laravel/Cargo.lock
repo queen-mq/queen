@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "queen-laravel-rust"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "laravel-rust",
  "queen-mq",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "queen-mq"
-version = "2.13.0"
+version = "3.0.0"
 dependencies = [
  "flate2",
  "queen-protocol",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "queen-protocol"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "serde",
  "serde_json",

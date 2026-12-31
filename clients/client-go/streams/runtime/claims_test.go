@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/operators"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/operators"
 )
 
 // fakeBroker answers the stream routes with canned bodies and records what it

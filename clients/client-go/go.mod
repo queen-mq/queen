@@ -1,4 +1,4 @@
-module github.com/smartpricing/queen/clients/client-go/v2
+module github.com/smartpricing/queen/clients/client-go/v3
 
 go 1.24.0
 

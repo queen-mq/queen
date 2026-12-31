@@ -11,7 +11,7 @@ import (
 
 	"mqload/internal/core"
 
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 // txnWorkers: the -txn pipeline workers of this process (global indices cons-offset .. +consumers-1). Each one:

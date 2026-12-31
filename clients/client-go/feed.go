@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
 )
 
 // The tenant feed: every push to the tenant's queues, in the order the

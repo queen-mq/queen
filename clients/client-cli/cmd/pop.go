@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	clierr "github.com/smartpricing/queen/clients/client-cli/v2/internal/errors"
+	clierr "github.com/smartpricing/queen/clients/client-cli/v3/internal/errors"
 	"github.com/spf13/cobra"
 )
 

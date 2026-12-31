@@ -228,7 +228,7 @@ const queen = new Queen({
   urls: ['http://server1:6632', 'http://server2:6632'],
   timeoutMillis: 30000,
   retryAttempts: 3,
-  loadBalancingStrategy: 'affinity',  // or 'round-robin', 'session'
+  loadBalancingStrategy: 'namespace',  // or 'affinity', 'round-robin', 'session'
   enableFailover: true,
   // Opt-in wire forms, off by default (see Binary Push, Push Compression and Framed Pop)
   binaryPush: false,
@@ -1362,7 +1362,7 @@ await queen.close()  // Flush buffers and close connections
   timeoutMillis: 30000,
   retryAttempts: 3,
   retryDelayMillis: 1000,
-  loadBalancingStrategy: 'affinity',   // 'affinity' | 'round-robin' | 'session'
+  loadBalancingStrategy: 'namespace',  // 'namespace' | 'affinity' | 'round-robin' | 'session'
   affinityHashRing: 128,
   enableFailover: true,
   healthRetryAfterMillis: 5000,

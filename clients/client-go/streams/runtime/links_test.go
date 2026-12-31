@@ -12,7 +12,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/operators"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/operators"
 )
 
 var keepAll = operators.FilterOperator{Fn: func(interface{}, operators.EmitCtx) (bool, error) { return true, nil }}

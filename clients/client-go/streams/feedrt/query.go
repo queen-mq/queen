@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // Live state of a running feed stream, read from outside its process

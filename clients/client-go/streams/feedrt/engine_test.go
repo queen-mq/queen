@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 func TestFeedStateKeepsItsClassCountsThroughEverything(t *testing.T) {

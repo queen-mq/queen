@@ -12,11 +12,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/feedfake"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/feedrt"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/feedfake"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/feedrt"
 )
 
 func realReads(h *harness) []map[string]interface{} {

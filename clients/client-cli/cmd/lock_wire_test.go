@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	clierr "github.com/smartpricing/queen/clients/client-cli/v2/internal/errors"
+	clierr "github.com/smartpricing/queen/clients/client-cli/v3/internal/errors"
 )
 
 func resetLockFlags() {

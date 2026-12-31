@@ -18,7 +18,7 @@ import (
 	"syscall"
 	"time"
 
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 // ClusterConfig configures the 4-node, 2-group Queen binary harness.

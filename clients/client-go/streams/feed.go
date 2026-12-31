@@ -21,11 +21,11 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/feedrt"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/operators"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/util"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/feedrt"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/operators"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/util"
 )
 
 // FeedClient is the client a feed stream runs on: *queen.Queen.

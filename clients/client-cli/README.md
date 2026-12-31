@@ -24,7 +24,7 @@ extract, and drop `queenctl` somewhere on `$PATH`.
 ### `go install`
 
 ```bash
-go install github.com/smartpricing/queen/clients/client-cli/v2/cmd/queenctl@latest
+go install github.com/smartpricing/queen/clients/client-cli/v3/cmd/queenctl@latest
 ```
 
 This installs a `queenctl` binary into `$GOBIN` (defaults to `~/go/bin`).
@@ -296,7 +296,7 @@ Running the full suite locally:
 docker run -d --name queen -p 6632:6632 \
   -e RETENTION_INTERVAL=2000 \
   -v queen-e2e:/var/lib/queen/raft \
-  ghcr.io/queen-mq/queen:3.0.0
+  ghcr.io/queen-mq/queen:3.0.0-rc.1
 
 cd clients/client-cli
 QUEEN_E2E=1 QUEEN_SERVER=http://localhost:6632 \

@@ -1,6 +1,6 @@
 package cmd
 
-import queen "github.com/smartpricing/queen/clients/client-go/v2"
+import queen "github.com/smartpricing/queen/clients/client-go/v3"
 
 // withCommitOnDelivery asks a pop to commit at delivery: the broker moves the
 // group's cursor past the messages as it hands them out (autoAck=true on the

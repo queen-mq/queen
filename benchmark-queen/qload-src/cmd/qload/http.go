@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 // qhttp talks to one Queen broker over HTTP/1.1 keep-alive (followers forward to the leader, as goload's clients

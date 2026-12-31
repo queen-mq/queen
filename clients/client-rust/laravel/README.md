@@ -7,7 +7,7 @@ Use QueenMQ with Laravel Rust 0.3 jobs and the standard `laravel queue:work` wor
 From your Laravel application, add the driver from crates.io:
 
 ```sh
-cargo add queen-laravel-rust@0.1
+cargo add queen-laravel-rust@0.2
 ```
 
 To test a local Queen checkout, use `cargo add --path ../queen/clients/client-rust/laravel` instead.

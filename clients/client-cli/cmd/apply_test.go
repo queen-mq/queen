@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 	"gopkg.in/yaml.v3"
 )
 

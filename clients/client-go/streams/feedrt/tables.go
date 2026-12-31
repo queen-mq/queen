@@ -1,7 +1,7 @@
 package feedrt
 
 import (
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // tableStep is .joinTable() (tables.js): the latest row per key of a table

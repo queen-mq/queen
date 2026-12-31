@@ -9,7 +9,7 @@ import (
 
 	"mqload/internal/core"
 
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 // producers: one POST /api/v1/push per unit, in its own goroutine (the pacer never blocks; the core's in-flight

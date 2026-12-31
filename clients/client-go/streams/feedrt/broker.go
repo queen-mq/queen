@@ -16,7 +16,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
 )
 
 // Broker is what a feed runner needs of the Queen client.

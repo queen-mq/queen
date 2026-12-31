@@ -8,8 +8,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/smartpricing/queen/clients/client-cli/v2/internal/config"
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	"github.com/smartpricing/queen/clients/client-cli/v3/internal/config"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 func TestHTTPHelpersSendAuthTenantAndQuery(t *testing.T) {

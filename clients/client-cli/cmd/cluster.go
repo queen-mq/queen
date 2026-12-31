@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
-	clierr "github.com/smartpricing/queen/clients/client-cli/v2/internal/errors"
-	"github.com/smartpricing/queen/clients/client-cli/v2/internal/output"
-	"github.com/smartpricing/queen/clients/client-cli/v2/internal/sdk"
+	clierr "github.com/smartpricing/queen/clients/client-cli/v3/internal/errors"
+	"github.com/smartpricing/queen/clients/client-cli/v3/internal/output"
+	"github.com/smartpricing/queen/clients/client-cli/v3/internal/sdk"
 	"github.com/spf13/cobra"
 )
 

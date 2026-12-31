@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/operators"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/util"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/operators"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/util"
 )
 
 const watermarkStateKey = "__wm__"

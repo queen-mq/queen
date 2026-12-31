@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // FeedOnLeader is the code of the 421 a cluster's leader answers a feed read with.

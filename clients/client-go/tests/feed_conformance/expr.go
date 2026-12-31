@@ -15,7 +15,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // decodeOrdered decodes JSON keeping the key order of objects (jsv.Ordered).

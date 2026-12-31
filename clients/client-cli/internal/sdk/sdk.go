@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-cli/v2/internal/config"
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	"github.com/smartpricing/queen/clients/client-cli/v3/internal/config"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 // Client is a typed handle bundling the *queen.Queen plus its Admin facet and

@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/anishathalye/porcupine"
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 // WorkloadOptions controls one chaos workload execution.

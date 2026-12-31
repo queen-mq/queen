@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 var ops = map[string]bool{"=": true, "==": true, "!=": true, "<": true, "<=": true, ">": true, ">=": true,

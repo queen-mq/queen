@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/runtime"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/runtime"
 )
 
 // Client tokens on the Go client: ClientConfig.TokenSource refreshed before a

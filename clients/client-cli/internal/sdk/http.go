@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 // GetJSON performs an authenticated GET against path (relative to c.Server,

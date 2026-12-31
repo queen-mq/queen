@@ -1,8 +1,8 @@
 package feedrt
 
 import (
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // Compiled is a chain on a feed, compiled (Stream._compileFeed): the steps in

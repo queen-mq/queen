@@ -159,7 +159,7 @@ queen = Queen({
     'urls': ['http://server1:6632', 'http://server2:6632'],
     'timeout_millis': 30000,
     'retry_attempts': 3,
-    'load_balancing_strategy': 'affinity',  # or 'round-robin', 'session'
+    'load_balancing_strategy': 'namespace',  # or 'affinity', 'round-robin', 'session'
     'enable_failover': True,
     # Opt-in wire forms, off by default (see Binary Push, Push Compression and Framed Pop)
     'binary_push': False,
@@ -982,7 +982,7 @@ await queen.close()  # Flush buffers and close connections
     'timeout_millis': 30000,
     'retry_attempts': 3,
     'retry_delay_millis': 1000,
-    'load_balancing_strategy': 'affinity',
+    'load_balancing_strategy': 'namespace',
     'enable_failover': True,
     'binary_push': False,        # a push as a binary body
     'push_compression': False,   # with binary_push: frames compressed in the client

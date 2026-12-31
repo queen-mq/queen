@@ -6,19 +6,19 @@
 //
 // Run it against the node that step 1 of the guide starts:
 //
-//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
+//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.1
 //	GOWORK=off go run ./five-minutes
 //
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
 package main
 
 // guide:start(configure)
-import queen "github.com/smartpricing/queen/clients/client-go/v2"
+import queen "github.com/smartpricing/queen/clients/client-go/v3"
 
 // guide:end
 
 // guide:start(stream)
-import "github.com/smartpricing/queen/clients/client-go/v2/streams"
+import "github.com/smartpricing/queen/clients/client-go/v3/streams"
 
 // guide:end
 

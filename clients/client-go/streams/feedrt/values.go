@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // Undefined is JavaScript's undefined: a field that is not there (a map field

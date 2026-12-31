@@ -10,9 +10,9 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/smartpricing/queen/clients/client-cli/v2/internal/auth"
-	"github.com/smartpricing/queen/clients/client-cli/v2/internal/config"
-	clierr "github.com/smartpricing/queen/clients/client-cli/v2/internal/errors"
+	"github.com/smartpricing/queen/clients/client-cli/v3/internal/auth"
+	"github.com/smartpricing/queen/clients/client-cli/v3/internal/config"
+	clierr "github.com/smartpricing/queen/clients/client-cli/v3/internal/errors"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )

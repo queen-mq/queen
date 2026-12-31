@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/feedfake"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/feedfake"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams"
 )
 
 var H0 = func() float64 { t, _ := jsv.DateParse("2025-10-01T10:00:00.000Z"); return t }()

@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/feedrt"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/feedrt"
 )
 
 // FeedBroker is the client as a feed stream's runner uses it: its KV,

@@ -8,14 +8,14 @@
 //
 // Run it against the node that the book's first section starts:
 //
-//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
+//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.1
 //	GOWORK=off go run ./book-client-guide
 //
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
 package main
 
 // guide:start(stream-gate)
-import "github.com/smartpricing/queen/clients/client-go/v2/streams/helpers"
+import "github.com/smartpricing/queen/clients/client-go/v3/streams/helpers"
 
 // guide:end
 
@@ -38,8 +38,8 @@ import (
 	"syscall"
 	"time"
 
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams"
 )
 
 func check(ok bool, what string) {

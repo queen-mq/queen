@@ -9,10 +9,10 @@ import (
 	"sort"
 	"strings"
 
-	clierr "github.com/smartpricing/queen/clients/client-cli/v2/internal/errors"
-	"github.com/smartpricing/queen/clients/client-cli/v2/internal/output"
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
+	clierr "github.com/smartpricing/queen/clients/client-cli/v3/internal/errors"
+	"github.com/smartpricing/queen/clients/client-cli/v3/internal/output"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
 )
 
 // What `apply` would do to the queues as they are, worked out before the first

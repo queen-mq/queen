@@ -30,8 +30,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // T0 is the fake's default start: 2026-11-06T09:00:00.000Z.

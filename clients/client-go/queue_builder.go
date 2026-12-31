@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
 )
 
 // QueueBuilder provides a fluent API for queue operations.

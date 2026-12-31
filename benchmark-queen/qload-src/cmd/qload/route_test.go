@@ -15,7 +15,7 @@ import (
 
 	"mqload/internal/core"
 
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 func TestPlaceParsesNamespaceGroupPairs(t *testing.T) {

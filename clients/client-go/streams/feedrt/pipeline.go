@@ -5,8 +5,8 @@ import (
 	"math"
 	"strings"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // pStep is one step of the pipeline: stateless operators, or a stateful step

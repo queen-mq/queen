@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	clierr "github.com/smartpricing/queen/clients/client-cli/v2/internal/errors"
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
+	clierr "github.com/smartpricing/queen/clients/client-cli/v3/internal/errors"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 func TestBlockedErrExplainsRouteBlocked(t *testing.T) {

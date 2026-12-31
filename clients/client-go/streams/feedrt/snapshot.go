@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // Snapshots of a feed stream's state, in KV, in chunks (snapshot.js).

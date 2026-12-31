@@ -16,7 +16,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
 )
 
 // Routing without copies (routing.go) against a scripted server: headers on

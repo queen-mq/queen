@@ -3,7 +3,7 @@ package feedrt
 import (
 	"math"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // partID is a part's identity in a gather by count: queue, partition and

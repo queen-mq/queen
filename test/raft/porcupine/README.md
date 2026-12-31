@@ -6,7 +6,7 @@ Queen (`namespaces` / multi-group Raft + Phase 5 partial store cache).
 Unlike `test/raft/checker/` (which stays stdlib-only for lightweight VM rsync),
 this standalone Go module (`GOWORK=off`) embeds
 [`github.com/anishathalye/porcupine`](https://github.com/anishathalye/porcupine)
-and the local Go SDK (`clients/client-go/v2`) to check real concurrent HTTP
+and the local Go SDK (`clients/client-go/v3`) to check real concurrent HTTP
 histories under live node crashes, pauses, leader handoffs, and optional Linux
 network partitions.
 

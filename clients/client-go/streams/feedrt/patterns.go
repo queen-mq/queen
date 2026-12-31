@@ -1,7 +1,7 @@
 package feedrt
 
 import (
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // keptOf is what a step keeps of a message: {value} from its keep, or nil for all of it.

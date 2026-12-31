@@ -5,7 +5,7 @@ A high-performance Go client for [QueenMQ](https://github.com/queen-mq/queen), a
 ## Installation
 
 ```bash
-go get github.com/smartpricing/queen/clients/client-go/v2
+go get github.com/smartpricing/queen/clients/client-go/v3
 ```
 
 ## Quick Start
@@ -18,7 +18,7 @@ import (
     "fmt"
     "log"
 
-    queen "github.com/smartpricing/queen/clients/client-go/v2"
+    queen "github.com/smartpricing/queen/clients/client-go/v3"
 )
 
 func main() {
@@ -67,9 +67,9 @@ streaming SDKs.
 
 ```go
 import (
-    queen "github.com/smartpricing/queen/clients/client-go/v2"
-    "github.com/smartpricing/queen/clients/client-go/v2/streams"
-    "github.com/smartpricing/queen/clients/client-go/v2/streams/helpers"
+    queen "github.com/smartpricing/queen/clients/client-go/v3"
+    "github.com/smartpricing/queen/clients/client-go/v3/streams"
+    "github.com/smartpricing/queen/clients/client-go/v3/streams/helpers"
 )
 
 q, _ := queen.New("http://localhost:6632")
@@ -110,7 +110,7 @@ for runnable starting points.
 ## Features
 
 - **Fluent API** - Intuitive builder pattern for all operations
-- **Load Balancing** - Round-robin, session, and affinity-based strategies
+- **Load Balancing** - Namespace-based (the default), affinity-based, round-robin and session strategies
 - **Failover** - Automatic failover with health tracking
 - **Client-side Buffering** - Batch messages for improved throughput
 - **Consumer Groups** - Kafka-style consumer groups
@@ -132,7 +132,7 @@ client, _ := queen.New(queen.ClientConfig{
         "http://server1:6632",
         "http://server2:6632",
     },
-    LoadBalancingStrategy: "affinity",  // or "round-robin", "session"
+    LoadBalancingStrategy: "namespace", // or "affinity", "round-robin", "session"
     EnableFailover:        true,
     TimeoutMillis:         30000,
     RetryAttempts:         3,
@@ -1159,7 +1159,7 @@ go test ./tests/... -v
 | Timeout | 30 seconds |
 | Retry attempts | 3 |
 | Retry delay | 1 second (exponential) |
-| Load balancing | affinity |
+| Load balancing | namespace (as affinity on a cluster without sub-clusters) |
 | Concurrency | 1 |
 | Batch size | broker-chosen (autopilot); 1 with autopilot off |
 | Partitions per pop | broker-chosen (autopilot); 1 with autopilot off |

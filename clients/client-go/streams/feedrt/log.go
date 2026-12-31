@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // The runner's logs, as the JS SDK's: off unless QUEEN_CLIENT_LOG is set,

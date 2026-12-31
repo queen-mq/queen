@@ -65,6 +65,6 @@ require (
 	sigs.k8s.io/yaml v1.4.0 // indirect
 )
 
-require github.com/smartpricing/queen/clients/client-go/v2 v2.0.0
+require github.com/smartpricing/queen/clients/client-go/v3 v3.0.0
 
-replace github.com/smartpricing/queen/clients/client-go/v2 => ../../../clients/client-go
+replace github.com/smartpricing/queen/clients/client-go/v3 => ../../../clients/client-go

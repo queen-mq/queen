@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	queen "github.com/smartpricing/queen/clients/client-go/v2"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/helpers"
+	queen "github.com/smartpricing/queen/clients/client-go/v3"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/helpers"
 )
 
 // TestGateTokenBucketBasic validates that a token-bucket gate lets every

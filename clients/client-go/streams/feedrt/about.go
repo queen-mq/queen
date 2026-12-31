@@ -16,8 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/feed"
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
+	"github.com/smartpricing/queen/clients/client-go/v3/feed"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/jsv"
 )
 
 // AboutKey is the key of a query's description in queen-feed.
@@ -28,7 +28,7 @@ const (
 	clipMaxText  = 200
 	clipMaxList  = 50
 	clipMaxDepth = 4
-	modulePath   = "github.com/smartpricing/queen/clients/client-go/v2"
+	modulePath   = "github.com/smartpricing/queen/clients/client-go/v3"
 	// sdkVersion is this client's version when the build says none (a local build).
 	sdkVersion = "2.9.0"
 )

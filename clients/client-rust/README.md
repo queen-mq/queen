@@ -5,7 +5,7 @@ queues per entity, state, timers and locks that commit together, in its own repl
 
 ```toml
 [dependencies]
-queen-mq = "2.13.0"
+queen-mq = "3.0.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
@@ -527,9 +527,11 @@ let queen = Queen::connect(
 ```
 
 Brokers are stateless and interchangeable, but consumers should not bounce between them: two
-replicas polling the same partition for the same group contend for the same claim. The default
-`Strategy::Affinity` hashes each poll's `(queue, partition, group)` onto a consistent ring, so a
-consumer stays put while its backend is healthy, and moves only when it is not.
+replicas polling the same partition for the same group contend for the same claim. The default is
+`Strategy::Namespace`: on a cluster with sub-clusters each request goes to a node of the one that
+holds its namespace. On any other cluster it works as `Strategy::Affinity`, which hashes each poll's
+`(queue, partition, group)` onto a consistent ring, so a consumer stays put while its backend is
+healthy, and moves only when it is not.
 
 ## Behind a proxy
 

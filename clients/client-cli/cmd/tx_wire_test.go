@@ -9,7 +9,7 @@ import (
 	"sort"
 	"testing"
 
-	clierr "github.com/smartpricing/queen/clients/client-cli/v2/internal/errors"
+	clierr "github.com/smartpricing/queen/clients/client-cli/v3/internal/errors"
 )
 
 // What `queenctl tx` puts on the wire for the leases of its acks.

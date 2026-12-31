@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/smartpricing/queen/clients/client-go/v2/internal/feedfake"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams"
-	"github.com/smartpricing/queen/clients/client-go/v2/streams/feedrt"
+	"github.com/smartpricing/queen/clients/client-go/v3/internal/feedfake"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams"
+	"github.com/smartpricing/queen/clients/client-go/v3/streams/feedrt"
 )
 
 // batchRec records each call of a batch function, and runs then(items, call) (to fail, wait, crash).
