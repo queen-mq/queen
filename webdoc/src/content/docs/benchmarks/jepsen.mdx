@@ -20,6 +20,8 @@ sourceOfTruth:
   - test/jepsen/src/jepsen/queen/workload/feed.clj
   - test/jepsen/src/jepsen/queen/workload/bank.clj
   - test/jepsen/src/jepsen/queen/workload/lists.clj
+  - test/jepsen/src/jepsen/queen/workload/history.clj
+  - test/jepsen/src/jepsen/queen/workload/ephdeclare.clj
   - test/jepsen/src/jepsen/queen/db.clj
   - test/jepsen/run-campaign.sh
   - test/jepsen/run-matrix.sh
@@ -62,7 +64,8 @@ order. The latest campaign, in the night to 2026-12-31, ran the whole suite on t
 with namespaces moving from one to the other under load. All 1,206 were valid. That is evidence, not
 proof. Jepsen finds bugs and cannot show there are none, and further down are [the
 bugs](#what-the-tests-found) it found since QueenMQ 2.0. 3.0.0-rc.2 is that code with [two more
-fixes](/reference/changelog/), and the suite has not run on them yet.
+fixes](/reference/changelog/). The 90 tests that run the code of these two fixes, 24 of them new, ran on
+it the same day, and all 90 were valid.
 
 ## How a test runs
 
@@ -121,7 +124,7 @@ lein run test --nodes n1,n2,n3,n4,n5 --username root --bin /root/bin/queen \
 | W12 `failover` | two clusters of three nodes, one [following the other](/manage/standby/): push to the source, one record or a transaction over several partitions, and keep sending writes to the standby, which must refuse them; then the source stops (a crash, a crash while the standby is 10 s behind, or a planned switch that waits for the standby), the standby is promoted, and the clients write to it | a write a standby took before its promotion; a promoted log that is not the source's, record for record, up to where it ends; a transaction there in part; a planned switch that lost a write; after a crash, an acknowledged write missing while a later one is there; a write of the promoted cluster lost; a write refused as a standby's and found in the log |
 | W13 `feed` | push to 48 partitions: one message, several of one partition, or a transaction over several partitions. Ten readers read the [tenant feed](/reference/http/#post-apiv1feed) from the start on every node, five whole and five one shard each, with small pages and short long polls, and move to the next node when a read fails. At the end one transaction covers every shard, and each reader reads until it has it. With `--feed-relay`, every read asks to be relayed, as the proxy's reads do, so a leader passes it to a follower | an acknowledged message that a reader selecting it did not read exactly once, a failed push that was read, two orders, a hole, part of a transaction or of a position in one answer, a message at or after an answer's `next` stamped at or before its resolvedTs, a resolvedTs that goes back between two answers of one node with no restart in between, stamps that do not rise with position, a shard reader that reads another shard |
 
-Since 2.8 the harness has twenty-one more, each with its own checker in
+Since 2.8 the harness has twenty-three more, each with its own checker in
 `test/jepsen/src/jepsen/queen/workload/`: W14 the Kafka facade, W15 filtered consumer groups, W16
 reading queues, W17 a link in a transaction, W18 transactions that roll back on purpose, W19 the
 SDKs' feed streams as processes under test, W20 ephemeral queues, W21 tenants and raft groups side
@@ -130,8 +133,10 @@ deletes, W24 delayed processing, window buffers and long-poll waits, W25 KV keys
 ttl, W26 a group sought to the end and back in time, W27 a queue deleted and made again under load,
 W28 and W29 the PostgreSQL source and sink, W30 the S3 sink, W31 copies of one push sent together,
 W32 Elle over `/api/v1/transaction`, W33 a bank whose accounts live in several namespaces, where
-every transfer is one transaction and every read has to show the whole sum, and W34 the lists a
-node answers for every sub-cluster, which have to say when a part is missing.
+every transfer is one transaction and every read has to show the whole sum, W34 the lists a
+node answers for every sub-cluster, which have to say when a part is missing, W35 readers that start
+from the beginning of a queue with `completedRetentionSeconds`, and W36 ephemeral queues declared in
+another sub-cluster while clients already push to them.
 
 ## The faults
 
@@ -187,6 +192,7 @@ nothing, by a [mistake of ours](#what-the-tests-found).
 | 2.10.0, 2.11.0 and 2.12.0 | 2026-11-19 and 20, 11-26 and 27, 12-01 and 02 | `b0d3a5c67`, `04541a304` and `1b0a7ab1c`, each before the last commits of its release | 568 each: the tests of the 2.9.0 campaign; then 59 of them on 2.10.0 itself (`930578e2b`) | all valid; in the 2.12.0 campaign the S3 sink under kills ran twice, because its bucket was missing the first time. The [release notes](/reference/changelog/) say what came after each build |
 | 3.0 | 2026-12-28 and 29 | `20836b19c`, the code of 3.0 before its release; the 36 repeats ran it with the ephemeral fix below | 1,006: every workload of the harness, 37 of them; 577 on one group of nodes, 241 on two sub-clusters (229 with namespaces moving between them, 56 of these with the tenant's home as well), 188 with a raft group for each of two namespaces; the standby failovers (58) and power loss (112) among them | 1,004 valid at their first run; an ephemeral test found the last bug below, and a pipeline test had stopped reading too early. 36 of 36 repeats valid |
 | 3.0.0-rc.1 | 2026-12-30 and 31 | `98069e5f9`, then `61c612f85` with the last change to moves; the release has one change more, to the delete of an ephemeral queue whose name has a slash | 1,110: the 1,006 of the campaign before, with 9 that now upgrade from 2.12.3 for real; 96 that turn a plain cluster into sub-cluster 0 under load; and 8 repeats of the four tests that had failed last. Then 96 again on the second commit: every test that moves a tenant's home (56), 11 with Kafka clients, 22 that stop a move at one of its steps, 7 with placed namespaces | 1,206 valid, all at their first run |
+| 3.0.0-rc.2 | 2026-12-31 | `2e0b80fde`, the broker of 3.0.0-rc.2 | 90: the tests that run the code of its two fixes. 24 are new: 18 of W35 and 6 of W36, on three sub-clusters. 66 ran on rc.1 too: retention (20), filtered groups (13), reading queues (13), links (10), and ephemeral queues on two sub-clusters (10) | 90 valid, all at their first run |
 
 The unknown of 2026-10-02 is W9 under bridge partitions. After the last heal, a follower's pops
 kept timing out for about 90 seconds although it had caught up, so the final reads did not finish
@@ -491,7 +497,7 @@ proxy. Some paths no test drives: a pop over several partitions at once (`autopi
 JavaScript client turns on by default), a consumer group that starts at `new` or at a time (every
 group in the tests starts at `all`), KV `delete` and `getPrefix`, and the MySQL source.
 
-A test with sub-clusters has two of them, never more. Namespaces move under 22 of the 37 workloads;
+A test with sub-clusters has two of them; only W36 has three. Namespaces move under 22 of the 39 workloads;
 filtered groups, reading queues, feeds, feed streams, retention and the connectors are among those
 that only run where nothing moves. No test has a standby of a cluster with several sub-clusters.
 

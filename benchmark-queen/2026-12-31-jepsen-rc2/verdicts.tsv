@@ -1,0 +1,91 @@
+start	end	cluster	test	verdict	arguments
+2026-12-31T18:28:59Z	2026-12-31T18:36:04Z	2	hi-small-deaf	valid	--workload history --nemesis leader-deaf --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:29:01Z	2026-12-31T18:36:07Z	5	hi-small-member	valid	--workload history --nemesis membership --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:29:01Z	2026-12-31T18:36:31Z	1	hi-small-pause	valid	--workload history --nemesis pause --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:29:03Z	2026-12-31T18:36:23Z	8	ed-restart	valid	--workload ephdeclare --sub-clusters 2,2,2 --nemesis restart --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:29:04Z	2026-12-31T18:36:39Z	4	ed-none	valid	--workload ephdeclare --sub-clusters 2,2,2 --nemesis none --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:29:07Z	2026-12-31T18:35:22Z	6	ed-part	valid	--workload ephdeclare --sub-clusters 2,2,2 --nemesis partition --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:29:07Z	2026-12-31T18:36:07Z	7	ed-pause	valid	--workload ephdeclare --sub-clusters 3,1,2 --nemesis pause --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:29:08Z	2026-12-31T18:36:09Z	3	hi-small-kill	valid	--workload history --nemesis kill --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:35:22Z	2026-12-31T18:41:32Z	6	mv-eph-part	valid	--workload ephemeral --nemesis move,partition --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T18:36:04Z	2026-12-31T18:42:20Z	2	mv-eph-kill-c8	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T18:36:07Z	2026-12-31T18:42:32Z	7	mv-eph-pause	valid	--workload ephemeral --nemesis move,pause --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T18:36:07Z	2026-12-31T18:43:47Z	5	ed-none-312	valid	--workload ephdeclare --sub-clusters 3,1,2 --nemesis none --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:36:09Z	2026-12-31T18:42:59Z	3	ed-kill	valid	--workload ephdeclare --sub-clusters 2,2,2 --nemesis kill --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:36:23Z	2026-12-31T18:42:33Z	8	mv-eph-restart	valid	--workload ephemeral --nemesis move,restart --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T18:36:31Z	2026-12-31T18:42:46Z	1	mv-eph-kill	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T18:36:39Z	2026-12-31T18:42:50Z	4	mv-eph-move	valid	--workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T18:41:33Z	2026-12-31T18:48:43Z	6	hi-packet	valid	--workload history --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:42:20Z	2026-12-31T18:48:30Z	2	mv-home-eph-move-c	valid	--workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+2026-12-31T18:42:32Z	2026-12-31T18:49:48Z	7	hi-part	valid	--workload history --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:42:33Z	2026-12-31T18:49:49Z	8	hi-pause	valid	--workload history --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:42:46Z	2026-12-31T18:49:01Z	1	mv-eph-step	valid	--workload ephemeral --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T18:42:50Z	2026-12-31T18:50:00Z	4	hi-member	valid	--workload history --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:42:59Z	2026-12-31T18:49:09Z	3	mv-eph-kill-c9	valid	--workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T18:43:47Z	2026-12-31T18:49:52Z	5	mv-eph-none	valid	--workload ephemeral --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T18:48:30Z	2026-12-31T18:55:25Z	2	hi-kill	valid	--workload history --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:48:43Z	2026-12-31T18:55:58Z	6	hi-small-none	valid	--workload history --nemesis none --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:49:01Z	2026-12-31T18:56:17Z	1	hi-deaf	valid	--workload history --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:49:09Z	2026-12-31T18:56:29Z	3	hi-lz-kill	valid	--workload history --nemesis kill --lazyfs --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:49:48Z	2026-12-31T18:57:03Z	7	hi-small-packet	valid	--workload history --nemesis packet --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:49:49Z	2026-12-31T18:56:59Z	8	hi-small-part	valid	--workload history --nemesis partition --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:49:52Z	2026-12-31T18:57:03Z	5	hi-none	valid	--workload history --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:50:00Z	2026-12-31T18:57:15Z	4	hi-small-lz-kill	valid	--workload history --nemesis kill --lazyfs --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:55:25Z	2026-12-31T19:02:35Z	2	hi-small-restart	valid	--workload history --nemesis restart --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:55:58Z	2026-12-31T19:03:09Z	6	fr-reading-kill	valid	--workload reading --binary --pad-bytes 600 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:56:17Z	2026-12-31T19:03:32Z	1	hi-restart	valid	--workload history --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:56:29Z	2026-12-31T19:02:35Z	3	fr-filtered-kill	valid	--workload filtered --binary --pad-bytes 600 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:56:59Z	2026-12-31T19:03:50Z	8	fr-reading-part	valid	--workload reading --binary --pad-bytes 600 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:57:03Z	2026-12-31T19:03:03Z	5	fr-filtered-part	valid	--workload filtered --binary --pad-bytes 600 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:57:03Z	2026-12-31T19:05:14Z	7	fr-reading-none	valid	--workload reading --binary --pad-bytes 600 --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T18:57:15Z	2026-12-31T19:03:20Z	4	fr-filtered-none	valid	--workload filtered --binary --pad-bytes 600 --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:02:35Z	2026-12-31T19:08:15Z	2	p11-w8-pause	valid	--workload retention --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:02:35Z	2026-12-31T19:08:40Z	3	p11-w8-bridge	valid	--workload retention --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:03:03Z	2026-12-31T19:08:48Z	5	p11-w8-kill	valid	--workload retention --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:03:09Z	2026-12-31T19:08:39Z	6	p11-w8-leader-deaf	valid	--workload retention --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:03:20Z	2026-12-31T19:09:36Z	4	p11-w8-clock	valid	--workload retention --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:03:32Z	2026-12-31T19:09:22Z	1	p11-w8-part	valid	--workload retention --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:03:50Z	2026-12-31T19:10:05Z	8	p11-w8-membership	valid	--workload retention --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:05:14Z	2026-12-31T19:11:15Z	7	p11-w8-lz-kill	valid	--workload retention --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:08:15Z	2026-12-31T19:14:16Z	2	rt-filtered-packet	valid	--workload filtered --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:08:39Z	2026-12-31T19:14:29Z	6	rt-filtered-kill	valid	--workload filtered --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:08:40Z	2026-12-31T19:14:35Z	3	p11-w8-restart	valid	--workload retention --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:08:48Z	2026-12-31T19:14:48Z	5	rt-filtered-deaf	valid	--workload filtered --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:09:22Z	2026-12-31T19:15:32Z	1	rt-filtered-none	valid	--workload filtered --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:09:36Z	2026-12-31T19:15:56Z	4	rt-filtered-clock	valid	--workload filtered --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:10:05Z	2026-12-31T19:16:15Z	8	rt-filtered-member	valid	--workload filtered --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:11:15Z	2026-12-31T19:17:15Z	7	rt-filtered-lz-kill	valid	--workload filtered --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:14:16Z	2026-12-31T19:20:36Z	2	rt-link-member	valid	--workload link --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:14:29Z	2026-12-31T19:21:09Z	6	rt-link-clock	valid	--workload link --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:14:35Z	2026-12-31T19:20:55Z	3	rt-filtered-part	valid	--workload filtered --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:14:48Z	2026-12-31T19:20:58Z	5	rt-filtered-restart	valid	--workload filtered --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:15:32Z	2026-12-31T19:21:53Z	1	rt-link-lz-kill	valid	--workload link --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:15:56Z	2026-12-31T19:21:56Z	4	rt-filtered-pause	valid	--workload filtered --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:16:15Z	2026-12-31T19:22:26Z	8	rt-link-kill	valid	--workload link --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:17:15Z	2026-12-31T19:23:15Z	7	rt-link-deaf	valid	--workload link --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:20:36Z	2026-12-31T19:27:16Z	2	rt-reading-kill	valid	--workload reading --nemesis kill --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:20:55Z	2026-12-31T19:27:16Z	3	rt-link-none	valid	--workload link --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:20:58Z	2026-12-31T19:27:19Z	5	rt-link-part	valid	--workload link --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:21:09Z	2026-12-31T19:27:05Z	6	rt-link-pause	valid	--workload link --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:21:53Z	2026-12-31T19:28:13Z	1	rt-reading-deaf	valid	--workload reading --nemesis leader-deaf --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:21:56Z	2026-12-31T19:28:06Z	4	rt-link-packet	valid	--workload link --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:22:26Z	2026-12-31T19:29:26Z	8	rt-reading-clock	valid	--workload reading --nemesis clock --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:23:15Z	2026-12-31T19:29:30Z	7	rt-link-restart	valid	--workload link --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:27:05Z	2026-12-31T19:34:00Z	6	rt-reading-packet	valid	--workload reading --nemesis packet --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:27:16Z	2026-12-31T19:33:06Z	2	rw-w8-kill	valid	--workload retention --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:27:16Z	2026-12-31T19:34:11Z	3	rt-reading-lz-kill	valid	--workload reading --lazyfs --nemesis kill --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:27:19Z	2026-12-31T19:34:24Z	5	rt-reading-none	valid	--workload reading --nemesis none --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:28:06Z	2026-12-31T19:34:57Z	4	rt-reading-member	valid	--workload reading --nemesis membership --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:28:13Z	2026-12-31T19:34:53Z	1	rt-reading-restart	valid	--workload reading --nemesis restart --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:29:26Z	2026-12-31T19:36:36Z	8	rt-reading-pause	valid	--workload reading --nemesis pause --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:29:30Z	2026-12-31T19:36:16Z	7	rt-reading-part	valid	--workload reading --nemesis partition --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:33:06Z	2026-12-31T19:39:02Z	2	sf-w8-lz-kill	valid	--workload retention --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:34:00Z	2026-12-31T19:40:15Z	6	rw-w8-part	valid	--workload retention --nemesis partition --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:34:11Z	2026-12-31T19:40:01Z	3	rw-w8-kill-200	valid	--workload retention --w2-partitions 200 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:34:24Z	2026-12-31T19:40:24Z	5	rw-w8-lz-kill	valid	--workload retention --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:34:53Z	2026-12-31T19:41:04Z	1	sf-w8-kill	valid	--workload retention --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:34:57Z	2026-12-31T19:41:07Z	4	rw-w8-leader-deaf	valid	--workload retention --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:36:16Z	2026-12-31T19:42:11Z	7	rw-w8-pause	valid	--workload retention --nemesis pause --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:36:36Z	2026-12-31T19:42:32Z	8	rw-w8-restart	valid	--workload retention --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:40:01Z	2026-12-31T19:46:21Z	3	sf-w8-part	valid	--workload retention --nemesis partition --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T19:41:07Z	2026-12-31T19:46:57Z	4	sh-rw-w8-kill	valid	--workload retention --nemesis kill --time-limit 300 --rate 200 --queues 8 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30

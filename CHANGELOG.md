@@ -24,8 +24,9 @@ come from 2.12, is under 3.0.0-rc.1 below.
   with one sub-cluster never had this.
 
 **Tests.** Each rule of the two fixes has a test that fails without it, and the broker's whole suite
-passes on Linux and macOS. The Jepsen campaign ran on the code of rc.1, and not again on these two
-fixes yet.
+passes on Linux and macOS. The whole Jepsen suite ran on the code of rc.1, and none of its tests saw
+these two faults. Two new kinds of test do: both fail on rc.1. They ran on rc.2 with every older test
+that uses the changed code: 90 tests, all valid.
 
 ## 3.0.0-rc.1 - 2026-12-31
 

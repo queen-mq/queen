@@ -1,0 +1,24 @@
+# rig 1, 6 nodes: 2 tests
+mv-eph-kill                       --workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-eph-step                       --workload ephemeral --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+# rig 2, 6 nodes: 2 tests
+mv-eph-kill-c8                    --workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-home-eph-move-c                --workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+# rig 3, 6 nodes: 2 tests
+ed-kill                           --workload ephdeclare --sub-clusters 2,2,2 --nemesis kill --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+mv-eph-kill-c9                    --workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+# rig 4, 6 nodes: 2 tests
+ed-none                           --workload ephdeclare --sub-clusters 2,2,2 --nemesis none --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+mv-eph-move                       --workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+# rig 5, 6 nodes: 2 tests
+ed-none-312                       --workload ephdeclare --sub-clusters 3,1,2 --nemesis none --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+mv-eph-none                       --workload ephemeral --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+# rig 6, 6 nodes: 2 tests
+ed-part                           --workload ephdeclare --sub-clusters 2,2,2 --nemesis partition --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+mv-eph-part                       --workload ephemeral --nemesis move,partition --sub-clusters 3,3 --time-limit 300 --rate 200
+# rig 7, 6 nodes: 2 tests
+ed-pause                          --workload ephdeclare --sub-clusters 3,1,2 --nemesis pause --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+mv-eph-pause                      --workload ephemeral --nemesis move,pause --sub-clusters 3,3 --time-limit 300 --rate 200
+# rig 8, 6 nodes: 2 tests
+ed-restart                        --workload ephdeclare --sub-clusters 2,2,2 --nemesis restart --nemesis-interval 30 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+mv-eph-restart                    --workload ephemeral --nemesis move,restart --sub-clusters 3,3 --time-limit 300 --rate 200

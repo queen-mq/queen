@@ -1,0 +1,12 @@
+# rig 1, 3 nodes: 1 tests
+hi-small-pause                    --workload history --nemesis pause --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 2, 3 nodes: 1 tests
+hi-small-deaf                     --workload history --nemesis leader-deaf --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 3, 3 nodes: 1 tests
+hi-small-kill                     --workload history --nemesis kill --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 4, 3 nodes: 0 tests
+# rig 5, 3 nodes: 1 tests
+hi-small-member                   --workload history --nemesis membership --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 6, 3 nodes: 0 tests
+# rig 7, 3 nodes: 0 tests
+# rig 8, 3 nodes: 0 tests

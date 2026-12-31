@@ -1,0 +1,78 @@
+# rig 1, 5 nodes: 8 tests
+hi-deaf                           --workload history --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+hi-restart                        --workload history --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-part                       --workload retention --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-none                  --workload filtered --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-lz-kill                   --workload link --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-deaf                   --workload reading --nemesis leader-deaf --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-restart                --workload reading --nemesis restart --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+sf-w8-kill                        --workload retention --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 2, 5 nodes: 8 tests
+hi-kill                           --workload history --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+hi-small-restart                  --workload history --nemesis restart --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-pause                      --workload retention --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-packet                --workload filtered --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-member                    --workload link --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-kill                   --workload reading --nemesis kill --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-kill                        --workload retention --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w8-lz-kill                     --workload retention --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 3, 5 nodes: 9 tests
+hi-lz-kill                        --workload history --nemesis kill --lazyfs --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fr-filtered-kill                  --workload filtered --binary --pad-bytes 600 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-bridge                     --workload retention --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-restart                    --workload retention --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-part                  --workload filtered --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-none                      --workload link --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-lz-kill                --workload reading --lazyfs --nemesis kill --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-kill-200                    --workload retention --w2-partitions 200 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w8-part                        --workload retention --nemesis partition --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 4, 5 nodes: 10 tests
+hi-member                         --workload history --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+hi-small-lz-kill                  --workload history --nemesis kill --lazyfs --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+fr-filtered-none                  --workload filtered --binary --pad-bytes 600 --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-clock                      --workload retention --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-clock                 --workload filtered --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-pause                 --workload filtered --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-packet                    --workload link --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-member                 --workload reading --nemesis membership --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-leader-deaf                 --workload retention --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sh-rw-w8-kill                     --workload retention --nemesis kill --time-limit 300 --rate 200 --queues 8 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 5, 5 nodes: 8 tests
+hi-none                           --workload history --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fr-filtered-part                  --workload filtered --binary --pad-bytes 600 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-kill                       --workload retention --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-deaf                  --workload filtered --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-restart               --workload filtered --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-part                      --workload link --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-none                   --workload reading --nemesis none --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-lz-kill                     --workload retention --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 6, 5 nodes: 9 tests
+hi-packet                         --workload history --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+hi-small-none                     --workload history --nemesis none --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+fr-reading-kill                   --workload reading --binary --pad-bytes 600 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-leader-deaf                --workload retention --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-kill                  --workload filtered --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-clock                     --workload link --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-pause                     --workload link --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-packet                 --workload reading --nemesis packet --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-part                        --workload retention --nemesis partition --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 7, 5 nodes: 9 tests
+hi-part                           --workload history --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+hi-small-packet                   --workload history --nemesis packet --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+fr-reading-none                   --workload reading --binary --pad-bytes 600 --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-lz-kill                    --workload retention --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-lz-kill               --workload filtered --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-deaf                      --workload link --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-restart                   --workload link --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-part                   --workload reading --nemesis partition --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-pause                       --workload retention --nemesis pause --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 8, 5 nodes: 9 tests
+hi-pause                          --workload history --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+hi-small-part                     --workload history --nemesis partition --time-limit 300 --rate 200 --binary --pad-bytes 600 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+fr-reading-part                   --workload reading --binary --pad-bytes 600 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-membership                 --workload retention --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-member                --workload filtered --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-kill                      --workload link --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-clock                  --workload reading --nemesis clock --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-pause                  --workload reading --nemesis pause --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-restart                     --workload retention --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
