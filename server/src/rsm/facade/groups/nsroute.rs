@@ -2356,8 +2356,7 @@ impl GroupRouter {
                 .trim_matches('/')
                 .strip_prefix("api/v1/ephemeral/queue/")
                 .filter(|q| !q.is_empty() && !q.contains('/'))
-                // The name itself (`handlers/ephemeral.rs`), not encoded.
-                .map(str::to_string);
+                .map(crate::util::pct_decode);
             if let Some(q) = eph_q {
                 return self.ns_ephemeral_delete(ctx, req, &q).await;
             }

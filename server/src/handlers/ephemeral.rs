@@ -1672,17 +1672,20 @@ pub async fn handle_ephemeral_delete_queue(
         .rsm
         .ephemeral_sub_cluster_addrs(tenant.as_str(), &queue, ns)
         .await;
+    // Encoded, as every other name in a path. Until 2026-12-31 the name was
+    // written as it is, and one that holds a slash was another path: the delete
+    // of `trail/` deleted `trail`, that of `rooms/7` deleted nothing.
+    let path = format!("/api/v1/ephemeral/queue/{}", percent_path(&queue));
     let resp = crate::handlers::raft::dispatch_api(
         &st,
         tenant.as_str(),
         "DELETE",
-        &format!("/api/v1/ephemeral/queue/{queue}"),
+        &path,
         None,
         Bytes::new(),
     )
     .await;
     if resp.status().is_success() {
-        let path = format!("/api/v1/ephemeral/queue/{}", percent_path(&queue));
         if let Some(addrs) = remote_addrs {
             let _ = relay_sub_cluster(
                 &st,

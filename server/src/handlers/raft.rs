@@ -2417,8 +2417,8 @@ async fn apply_local_control(
             }
         }
         ("DELETE", p) if p.starts_with("/api/v1/ephemeral/queue/") => {
-            let queue = &p["/api/v1/ephemeral/queue/".len()..];
-            st.ephemeral.remove(tenant, queue);
+            let queue = crate::util::pct_decode(&p["/api/v1/ephemeral/queue/".len()..]);
+            st.ephemeral.remove(tenant, &queue);
         }
         _ => {}
     }

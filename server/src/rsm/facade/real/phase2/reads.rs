@@ -345,12 +345,8 @@ impl RaftFacade {
                 )
                 .await?,
             ),
-            // Reached only from `handlers/ephemeral.rs`, which re-dispatches
-            // its DELETE here with the name axum already decoded, written into
-            // the path as it stands (`handlers::raft::apply_local_control`
-            // reads it back the same way): this segment is the name itself.
-            ["api", "v1", "ephemeral", "queue", _] if req.method == "DELETE" => {
-                Some(self.api_ephemeral_delete(ctx.clone(), raw[4]).await?)
+            ["api", "v1", "ephemeral", "queue", queue] if req.method == "DELETE" => {
+                Some(self.api_ephemeral_delete(ctx.clone(), queue).await?)
             }
             _ => None,
         };

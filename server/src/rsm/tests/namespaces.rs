@@ -3589,35 +3589,10 @@ async fn binary_transaction_qtb1_routes_single_and_cross_group() {
 #[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_route_with_an_escaped_letter_reaches_every_sub_cluster() {
-    use axum::body::Body;
-    use tower::ServiceExt;
     let dir = scratch("spelled");
     let groups = open_groups(&dir).await;
-    std::env::set_var("QUEEN_RAFT_DIR", dir.join("cfg").display().to_string());
-    let cfg = crate::config::load();
-    let rsm: Arc<dyn Rsm> = Arc::new(router(&groups));
-    let state = crate::handlers::raft::build_raft_state_with(&cfg, Some(rsm)).expect("state");
-    let auth = super::scope::auth_off();
-    let app = crate::handlers::raft::build_raft_router(state, auth, false);
-    let call = |method: &'static str, path: String, body: Value| {
-        let app = app.clone();
-        async move {
-            let req = axum::http::Request::builder()
-                .method(method)
-                .uri(&path)
-                .header("content-type", "application/json");
-            let body = match body {
-                Value::Null => Body::empty(),
-                body => Body::from(body.to_string()),
-            };
-            let resp = app.oneshot(req.body(body).expect("request")).await;
-            let resp = resp.expect("answer");
-            let status = resp.status().as_u16();
-            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
-            let body = serde_json::from_slice(&bytes.expect("body")).unwrap_or(Value::Null);
-            (status, body)
-        }
-    };
+    let app = http_of(&groups, &dir);
+    let call = |method, path: String, body| asked(&app, method, path, body);
     let ns = "/api/v1/namespaces/billing".to_string();
     assert_eq!(call("PUT", ns, json!({"group": 1})).await.0, 200);
     for (queue, ns) in [("orders", ""), ("invoices", "billing")] {
@@ -3646,4 +3621,93 @@ async fn a_route_with_an_escaped_letter_reaches_every_sub_cluster() {
     drop(app);
     drop(groups);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The delete of an ephemeral queue is for the queue it names, also when the name
+/// holds a slash or a percent sign. Until 2026-12-31 the delete of `trail/`
+/// deleted `trail`, that of `rooms/7` deleted nothing, and both answered 200.
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_delete_of_an_ephemeral_queue_is_for_the_name_as_it_is() {
+    let dir = scratch("eph-names");
+    let groups = open_groups(&dir).await;
+    let app = http_of(&groups, &dir);
+    let call = |method, path: String, body| asked(&app, method, path, body);
+    let ns = "/api/v1/namespaces/billing".to_string();
+    assert_eq!(call("PUT", ns, json!({"group": 1})).await.0, 200);
+    let mut names = Vec::new();
+    for (ns, first) in [("", ""), ("billing", "b")] {
+        for name in [
+            "trail", "trail/", "/trail", "rooms/7", "a%2Fb", "a/b", "50%", "a b+c",
+        ] {
+            let name = format!("{first}{name}");
+            let declare = json!({"queue": name, "namespace": ns, "options": {}});
+            let (status, said) = call("POST", "/api/v1/ephemeral/configure".into(), declare).await;
+            assert_eq!(status, 201, "{name}: {said}");
+            names.push(name);
+        }
+    }
+    let listed = || async {
+        let (status, said) = call("GET", "/api/v1/ephemeral/queues".into(), Value::Null).await;
+        assert_eq!(status, 200, "{said}");
+        let queues = said["queues"].as_array().expect("queues").clone();
+        let name = |q: &Value| q["queue"].as_str().or(q["name"].as_str()).map(String::from);
+        let mut all: Vec<String> = queues.iter().filter_map(name).collect();
+        all.sort();
+        all
+    };
+    let mut left = names.clone();
+    left.sort();
+    assert_eq!(listed().await, left);
+    for name in &names {
+        let path = format!("/api/v1/ephemeral/queue/{}", percent_all(name));
+        let (status, said) = call("DELETE", path, Value::Null).await;
+        assert_eq!(
+            (status, &said["declared"]),
+            (200, &json!(true)),
+            "{name}: {said}"
+        );
+        left.retain(|q| q != name);
+        assert_eq!(listed().await, left, "after the delete of {name}");
+    }
+    drop(app);
+    drop(groups);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `name` for a path, every byte of it escaped.
+#[cfg(feature = "server")]
+fn percent_all(name: &str) -> String {
+    name.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+/// The routes a node of these groups serves.
+#[cfg(feature = "server")]
+fn http_of(groups: &[Arc<RaftFacade>], dir: &Path) -> axum::Router {
+    std::env::set_var("QUEEN_RAFT_DIR", dir.join("cfg").display().to_string());
+    let cfg = crate::config::load();
+    let rsm: Arc<dyn Rsm> = Arc::new(router(groups));
+    let state = crate::handlers::raft::build_raft_state_with(&cfg, Some(rsm)).expect("state");
+    crate::handlers::raft::build_raft_router(state, super::scope::auth_off(), false)
+}
+
+/// One call to `app`: the status and the answer.
+#[cfg(feature = "server")]
+async fn asked(app: &axum::Router, method: &str, path: String, body: Value) -> (u16, Value) {
+    use axum::body::Body;
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method(method)
+        .uri(&path)
+        .header("content-type", "application/json");
+    let body = match body {
+        Value::Null => Body::empty(),
+        body => Body::from(body.to_string()),
+    };
+    let resp = app.clone().oneshot(req.body(body).expect("request")).await;
+    let resp = resp.expect("answer");
+    let status = resp.status().as_u16();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+    let body = serde_json::from_slice(&bytes.expect("body")).unwrap_or(Value::Null);
+    (status, body)
 }
