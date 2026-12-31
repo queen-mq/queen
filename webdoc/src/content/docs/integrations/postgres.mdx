@@ -27,6 +27,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): a connector document has a namespace, a source runs in
 # the sub-cluster of it and a sink in the one of its queue (handlers/connectors.rs, pg_inproc.rs).
 # The page has a section on it, run with PostgreSQL 18 on two sub-clusters.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): JWT_REPORT_ONLY checks the tokens and refuses nothing
+# (connectors.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 The broker can stream a PostgreSQL table into a queue, and a queue into a table, with no other process. The **source** reads committed changes through logical replication and turns each one into a message, in a partition named after the row's key, in commit order. The **sink** is a consumer group the broker runs for you, and it writes every message into a table. Each one is set up with one HTTP call, runs on every node of a cluster, and gives exactly-once effects.

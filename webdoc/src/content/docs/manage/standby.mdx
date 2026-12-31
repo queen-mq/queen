@@ -40,6 +40,11 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): link/, batcher_link.rs and groups.rs: a standby follows
 # every sub-cluster with its counterpart, and one call promotes all of them. The page has a
 # section on it, from a switch we ran.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): a transaction over two sub-clusters answers as one sub-
+# cluster does (batcher_link.rs); an entry is logged right after the one it was planned on, or not at all
+# (batcher_link.rs); a tenant without a home of its own lives in sub-cluster 0 (groups.rs); a cluster serves
+# while it becomes sub-cluster 0 (groups.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 Three nodes protect you from losing a machine, and a [backup](/manage/backups/) from a mistake. Neither helps on the day the whole cluster is gone: the zone, the Kubernetes cluster, or a majority of the disks. A standby is a second cluster, on other machines, that replays everything the first one commits, a moment behind it. When the first is lost, you promote the standby, point your clients at it, and they carry on with the messages, positions, leases and keys the first cluster had.

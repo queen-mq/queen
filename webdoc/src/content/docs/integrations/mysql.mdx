@@ -20,6 +20,9 @@ sourceOfTruth:
   - server/src/handlers/connectors.rs
 # sourceOfTruth re-read 2026-12-29 (3.0): the document has the same namespace as the PostgreSQL
 # source's (config.rs, config_validate.rs). The page says so.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): JWT_REPORT_ONLY checks the tokens and refuses nothing
+# (connectors.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 The broker can stream a MySQL table into a queue, with no other process. The **source** reads the binlog the way a replica does and turns each committed row change into a message, in a partition named after the row's key, in commit order. It is set up with one HTTP call, runs on every node of a cluster, and gives exactly-once effects.

@@ -205,6 +205,12 @@ sourceOfTruth:
 # facade/real.rs, consume/, planner/push.rs, planner/timers.rs, apply_shard.rs and
 # handlers/timers.rs change where a queue lives and how a held partition is sent again, not the
 # lease, the order or the delay this page explains.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): a dashboard read holds at most its share of memory (real.rs);
+# the dead letters of an encrypted queue are stored encrypted (real.rs, push.rs, timers.rs); a follower's read
+# waits for the log id the leader names (real.rs); an entry is logged right after the one it was planned on,
+# or not at all (real.rs); a cluster serves while it becomes sub-cluster 0 (real.rs); a transaction over two
+# sub-clusters answers as one sub-cluster does (push.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 Your job classes do not change: they implement `ShouldQueue`, keep their middleware, `tries`, `backoff` and failure events, and `queue:work` still runs them. What changes is where a job waits and what holds it while it runs. This page follows one job through QueenMQ, one idea at a time, with what Horizon does at the same point. The settings of each idea close its section ([configuration reference](/integrations/laravel/configuration/)).

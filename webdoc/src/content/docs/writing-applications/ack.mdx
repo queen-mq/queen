@@ -153,6 +153,15 @@ verifiedBy:
 # counts after its ids are forgotten (consume/ack.rs, handlers/data.rs). The page says the first.
 # The cursor, the statuses and the batch rules are as it says, in the broker and in the SDKs named
 # above.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): an ephemeral queue's delete takes its name as it is
+# (raft.rs); a dashboard read holds at most its share of memory (raft.rs, real.rs); access is judged by the
+# path and query as the broker reads them (raft.rs); a call from the console's port is served by its own node
+# (raft.rs); JWT_REPORT_ONLY checks the tokens and refuses nothing (raft.rs, config.rs); the dead letters of
+# an encrypted queue are stored encrypted (real.rs, admin.rs); a follower's read waits for the log id the
+# leader names (real.rs); an entry is logged right after the one it was planned on, or not at all (real.rs); a
+# cluster serves while it becomes sub-cluster 0 (real.rs); clients 3.0.0 (queen_client.hpp, tail.go); clients
+# route by namespace (queen_client.hpp).
+# Searched for each of these: what the page says about them holds.
 ---
 
 An ack tells the broker what happened to a message. A `completed` ack moves the consumer group's cursor past it, and that is all: the message stays in its partition until retention removes it.

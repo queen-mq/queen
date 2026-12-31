@@ -140,6 +140,11 @@ sourceOfTruth:
 # this page states changes.
 # sourceOfTruth re-read 2026-12-29 (3.0): phase2.rs, reads.rs and handlers/kv.rs: depth reads and
 # the supervisor's KV documents answer as before. The page changes only in its form.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): a dashboard read holds at most its share of memory
+# (phase2.rs); a reading queue reads a source's history once (phase2.rs); an ephemeral queue's delete takes
+# its name as it is (reads.rs); the dead letters of an encrypted queue are stored encrypted (reads.rs); access
+# is judged by the path and query as the broker reads them (reads.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 This page puts the supervisor features together for the setup most teams end up with: Laravel

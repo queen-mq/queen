@@ -35,6 +35,9 @@ sourceOfTruth:
 # states changes.
 # sourceOfTruth re-read 2026-12-29 (3.0): gateway.rs and config.rs of the proxy change nothing
 # this page states.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): access is judged by the path and query as the broker reads
+# them (gateway.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 A device in the field, or a user's browser, cannot hold an API key: anyone can read the key out of it, and a key reaches the whole cluster. With the [built-in proxy](/manage/tenants/) on, give such clients a **client token** instead. Your backend holds a **scoped key**, a role that names what its clients may reach. It mints one token per device or user, and the token reaches only that client's own names: its partition, its KV keys, its timers.

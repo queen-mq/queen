@@ -96,6 +96,16 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): consume/mod.rs loads a group on several threads, keeps
 # only partitions with work, and lets go of what the group has read while it still loads. The page
 # says so.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): a tenant without a home of its own lives in sub-cluster 0
+# (groups.rs); a cluster serves while it becomes sub-cluster 0 (groups.rs, raft/mod.rs); a transaction over
+# two sub-clusters answers as one sub-cluster does (remote.rs, batcher.rs, batcher_scheduler.rs); an entry
+# that timed out and never reached the log holds nothing (batcher.rs); an entry is logged right after the one
+# it was planned on, or not at all (batcher.rs, node.rs, raft/mod.rs); a reading queue reads a source's
+# history once (batcher_scheduler.rs); the dead letters of an encrypted queue are stored encrypted
+# (batcher_scheduler.rs); a checkpoint of acks is cut by its size too (consume/mod.rs); a dashboard read holds
+# at most its share of memory (node.rs, raft/mod.rs); a follower's read waits for the log id the leader names
+# (raft/mod.rs); a read of log entries that are gone is an error (raft/mod.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 Pops, acks and leases do not go through the planner. The leader keeps each consumer group's positions and leases in memory, and gives out the oldest ready partition first.

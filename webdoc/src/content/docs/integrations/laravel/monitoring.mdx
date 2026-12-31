@@ -164,6 +164,13 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): Admin.php, QueenQueue.php, auth.rs, proxy/src/routes.rs,
 # handlers/kv.rs, planner/kv.rs, reads.rs and phase2.rs: the metrics, tags and access levels are
 # as this page says.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): a call from the console's port is served by its own node
+# (auth.rs); JWT_REPORT_ONLY checks the tokens and refuses nothing (auth.rs); access is judged by the path and
+# query as the broker reads them (auth.rs, routes.rs, reads.rs); only an admin token changes the cluster
+# (auth.rs); an ephemeral queue's delete takes its name as it is (reads.rs); the dead letters of an encrypted
+# queue are stored encrypted (reads.rs); a dashboard read holds at most its share of memory (phase2.rs); a
+# reading queue reads a source's history once (phase2.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 The [dashboard](/integrations/laravel/dashboard/) shows what the supervisors are doing. This page is about

@@ -46,6 +46,11 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): one leader per namespace, not per tenant (groups.rs,
 # txn.rs): the page says how a cluster grows and that one namespace does not split. push.rs and
 # admin.rs change nothing it states.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): the dead letters of an encrypted queue are stored encrypted
+# (txn.rs, push.rs); a transaction over two sub-clusters answers as one sub-cluster does (push.rs); a tenant
+# without a home of its own lives in sub-cluster 0 (groups.rs); a cluster serves while it becomes sub-cluster
+# 0 (groups.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 For application workloads, QueenMQ is usually the better fit: services processing events per customer, order, or conversation, microservices handing work to each other, and stateful steps that must commit cleanly as a unit. The main exception is a raw firehose pushing millions of messages per second across a few thousand partitions or fewer, where Kafka and Pulsar pull ahead.

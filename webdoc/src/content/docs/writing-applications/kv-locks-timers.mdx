@@ -79,6 +79,14 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-29 (3.0): KV, timers and locks have a namespace (planner/kv.rs,
 # planner/timers.rs, locks.rs), and an increment past the largest number does not apply. The page
 # says so. The rest of it was compared with the files above.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): JWT_REPORT_ONLY checks the tokens and refuses nothing
+# (config.rs, auth.rs); the dead letters of an encrypted queue are stored encrypted (effect.rs, timers.rs); a
+# reading queue reads a source's history once (effect.rs); a call from the console's port is served by its own
+# node (auth.rs); access is judged by the path and query as the broker reads them (auth.rs, routes.rs); only
+# an admin token changes the cluster (auth.rs); a transaction over two sub-clusters answers as one sub-cluster
+# does (batcher.rs); an entry that timed out and never reached the log holds nothing (batcher.rs); an entry is
+# logged right after the one it was planned on, or not at all (batcher.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 The [transaction](/writing-applications/transactions/) of the previous page already used two of the three: `kv.put` stored the order's state, and `timer()` scheduled tomorrow's reminder, which arrives as a message.

@@ -113,6 +113,14 @@ digest: >-
 # sourceOfTruth re-read 2026-12-29 (3.0): groups.rs, facade/real.rs and phase2.rs route a call by
 # its namespace: the page names namespaces and what a step over two of them costs. Push, pop,
 # transactions, timers, retention and encryption are as it says.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): the dead letters of an encrypted queue are stored encrypted
+# (txn.rs, push.rs, real.rs, timers.rs, encryption.rs); a transaction over two sub-clusters answers as one
+# sub-cluster does (push.rs); a dashboard read holds at most its share of memory (real.rs, phase2.rs); a
+# follower's read waits for the log id the leader names (real.rs); an entry is logged right after the one it
+# was planned on, or not at all (real.rs); a cluster serves while it becomes sub-cluster 0 (real.rs,
+# groups.rs); a tenant without a home of its own lives in sub-cluster 0 (groups.rs); a reading queue reads a
+# source's history once (phase2.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 QueenMQ's design is easy to grasp once you see the four ideas it's built on: partitions, leases, transactions, and a plain HTTP interface.

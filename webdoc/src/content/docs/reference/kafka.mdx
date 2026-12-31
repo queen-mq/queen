@@ -66,6 +66,9 @@ sourceOfTruth:
 # namespaces, brokers of every sub-cluster, groups and transactions led by sub-cluster 0, and the
 # time limit of a fetch's read. Run on two sub-clusters with Kafka's own tools and its Java
 # client.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): JWT_REPORT_ONLY checks the tokens and refuses nothing
+# (config.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 This is the contract a Kafka client gets from QueenMQ, in the form you check things against: the

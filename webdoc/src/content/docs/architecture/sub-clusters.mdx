@@ -21,6 +21,12 @@ sourceOfTruth:
   - server/src/rsm/facade/groups/cluster/take_back.rs
   - server/src/rsm/planner/cross.rs
   - server/src/rsm/planner/moving.rs
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): a feed keeps its place when its namespace moves, or says that
+# it cannot (namespaces.rs, nsroute.rs, moving.rs); a tenant without a home of its own lives in sub-cluster 0
+# (catalog/mod.rs); an ephemeral queue's delete takes its name as it is (nsroute.rs); a dashboard read holds
+# at most its share of memory (nsroute.rs); a transaction over two sub-clusters answers as one sub-cluster
+# does (nsroute.rs, cross.rs); the dead letters of an encrypted queue are stored encrypted (cross.rs). The
+# page was read against each: what it says holds.
 ---
 
 One raft log has one leader, and every write goes through it. That's what keeps order simple and makes a transaction one log entry. It's also the ceiling: one leader has the cores, the disk and the network of one machine.
@@ -55,7 +61,7 @@ The response header `x-queen-sub-cluster` says which one served the call.
 
 ### The home of a tenant
 
-Every [tenant](/manage/tenants/) has a home sub-cluster, 0 unless you change it. The home holds the table of the tenant's namespaces, and everything that has no namespace of its own: queues created without one, and locks without one. A home can move too.
+Every [tenant](/manage/tenants/) has a home sub-cluster, 0 until you move it. The home holds the table of the tenant's namespaces, and everything that has no namespace of its own: queues created without one, and locks without one. A home can move too.
 
 ### The catalog
 
@@ -69,7 +75,7 @@ A transaction whose queues, keys and timers all live in one sub-cluster is one l
 
 <Fig id="cross-sub-clusters" caption="Prepare in both, decide once, apply in both. Then the client gets its response." />
 
-1. **Prepare.** Each sub-cluster checks its part: the leases, the KV conditions, the duplicates. If the part can commit, it writes it to its log and holds the keys, partitions and consumer positions it touches.
+1. **Prepare.** Each sub-cluster checks its part: the leases, the KV conditions, the duplicates. If it can't, the client gets the same answer as on one log. If the part can commit, it writes it to its log and holds the keys, partitions and consumer positions it touches.
 2. **Decide.** If every part said yes, the decision to commit is written once, in the log of one of them. If one said no, the decision is to drop it.
 3. **Apply.** Each sub-cluster applies its part or drops it, and lets go of what it held.
 
@@ -103,7 +109,7 @@ A move takes one namespace from one sub-cluster to another while its clients kee
 4. **Hand over.** The source writes to its log that the namespace is no longer its own. From that write on, only the target serves it.
 5. **Keep.** The source keeps its copy for an hour (`QUEEN_MOVE_KEEP_S`), so you can undo the move. Then it deletes it.
 
-Offsets, message ids, leases, retry counts and the place of every group come along, so a worker that holds a message during the move acks it as usual.
+Offsets, message ids, leases, retry counts and the place of every group come along, so a worker that holds a message during the move acks it as usual. A feed keeps its place too: what it hadn't read before the move, it reads from the copy the source keeps.
 
 Until step 4, any problem calls the move off, and the namespace stays where it was: the copy differs, the pause gets longer than 10 seconds (`QUEEN_MOVE_FREEZE_MAX_MS`), a node dies. After step 4 it only goes forward. There is no moment with two owners or with none, because the hand-over is one entry in one log.
 

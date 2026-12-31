@@ -48,6 +48,12 @@ sourceOfTruth:
 # lag), not the time its link was written. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-29 (3.0): frames.rs, facade/real.rs, remote.rs, planner/timers.rs
 # and kafka_inproc.rs carry headers as this page says.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): a dashboard read holds at most its share of memory (real.rs);
+# the dead letters of an encrypted queue are stored encrypted (real.rs, timers.rs); a follower's read waits
+# for the log id the leader names (real.rs); an entry is logged right after the one it was planned on, or not
+# at all (real.rs); a cluster serves while it becomes sub-cluster 0 (real.rs); a transaction over two sub-
+# clusters answers as one sub-cluster does (remote.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 A message can carry headers: a map of strings, stored beside its payload.

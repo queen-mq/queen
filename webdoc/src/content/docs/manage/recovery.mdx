@@ -153,6 +153,17 @@ digest: >-
 # sourceOfTruth re-read 2026-12-29 (3.0): membership calls name their raft group in a cluster with
 # sub-clusters (raft/admin.rs), and a restored group asks before it serves (raft/mod.rs,
 # local.rs). The page says so. The replacement of a node was run again on 3.0.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): an entry is logged right after the one it was planned on, or
+# not at all (admin.rs, raft/mod.rs, node.rs, replicator/mod.rs, local.rs, real.rs); a dashboard read holds at
+# most its share of memory (raft/mod.rs, node.rs, real.rs, facade/mod.rs, raft.rs); a follower's read waits
+# for the log id the leader names (raft/mod.rs, replicator/mod.rs, real.rs); a read of log entries that are
+# gone is an error (raft/mod.rs, log_store.rs, fatal.rs); a cluster serves while it becomes sub-cluster 0
+# (raft/mod.rs, real.rs); the dead letters of an encrypted queue are stored encrypted (real.rs,
+# encryption.rs); a transaction over two sub-clusters answers as one sub-cluster does (facade/mod.rs); an
+# ephemeral queue's delete takes its name as it is (raft.rs, ephemeral.rs); access is judged by the path and
+# query as the broker reads them (raft.rs); a call from the console's port is served by its own node (raft.rs,
+# main.rs); JWT_REPORT_ONLY checks the tokens and refuses nothing (raft.rs, main.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 Most failures need nothing from you. A node that crashes catches up from the leader when it starts again. A leader that gets SIGTERM hands its job to a peer before it stops. A node that was away too long gets a snapshot from the leader, exits with code 75, and loads it when it starts again. This section is for the rest: a lost disk, a lost majority, a full disk, a bad day.
@@ -201,7 +212,7 @@ Each of these comes from a test where breaking it made things worse.
 | --- | --- |
 | A node restarted, and is healthy again | Nothing |
 | A node exited once with code 75 after `the process exits to load a received snapshot` | Nothing: it loaded a snapshot |
-| A node exited with code 75 after a `STORAGE ERROR` line | Do what the line says: grow its disk, or raise its open-file limit |
+| A node exited with code 75 after a `STORAGE ERROR` line | Do what the line says: grow its disk, or raise its open-file limit. If it says that a read of the log failed, look at the disk; the node starts by itself |
 | A node will not start: a `FATAL` line names a damaged file, or it exits with code 139 and no line | Replace the node |
 | A node answers, but its `applied` stays at 0 or far behind | Replace the node, starting with its removal |
 | Writes to one node answer `507`, or it logs `No space left on device`, or it waits at start because its disk is too full | Grow its disk |

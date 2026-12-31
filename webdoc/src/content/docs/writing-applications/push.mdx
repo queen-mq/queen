@@ -125,6 +125,13 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-29 (3.0): every SDK sends a buffer's refused messages again and
 # reports the ones it drops, and a direct push throws in JavaScript, Python and PHP. The page says
 # so. planner/, dedup.rs and maintenance.rs do what it says.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): the dead letters of an encrypted queue are stored encrypted
+# (push.rs, real.rs, timers.rs, encryption.rs, txn.rs); a transaction over two sub-clusters answers as one
+# sub-cluster does (push.rs); a dashboard read holds at most its share of memory (real.rs, phase2.rs); a
+# follower's read waits for the log id the leader names (real.rs); an entry is logged right after the one it
+# was planned on, or not at all (real.rs); a cluster serves while it becomes sub-cluster 0 (real.rs); a
+# reading queue reads a source's history once (phase2.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 In Kafka you choose a number of partitions and hash keys onto them, so a slow customer holds up every customer that shares its partition. Here a partition is one entity: a customer, an order, a conversation. The push that names it creates it, order holds inside it, and [one queue has held ten million](/benchmarks/partitions/).

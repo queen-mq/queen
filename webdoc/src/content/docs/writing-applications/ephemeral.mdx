@@ -63,6 +63,10 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-29 (3.0): ephemeral.rs and handlers/ephemeral.rs: a queue lives
 # with its namespace, and a move drops what is in memory. The page says so. main.rs, config.rs and
 # metrics.rs change nothing it states.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): an ephemeral queue's delete takes its name as it is
+# (ephemeral.rs); a call from the console's port is served by its own node (main.rs); JWT_REPORT_ONLY checks
+# the tokens and refuses nothing (main.rs, config.rs, metrics.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 Ephemeral queues live in memory, outside the log, for request/reply. The worker answers on whatever inbox a request names; the caller makes a private inbox and waits on it. There is no transaction or replay here, and a crash loses what is in flight.

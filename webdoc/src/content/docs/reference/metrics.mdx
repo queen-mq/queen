@@ -151,6 +151,15 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): every metric of this page exists in 3.0 and the ones
 # that are gone are gone; the families of sub-clusters, moves and crossing steps are new on it
 # (groups/cluster.rs, now among the files above).
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): JWT_REPORT_ONLY checks the tokens and refuses nothing
+# (metrics.rs, raft.rs); a dashboard read holds at most its share of memory (real.rs, raft.rs, traffic.rs,
+# cluster.rs); the dead letters of an encrypted queue are stored encrypted (real.rs); a follower's read waits
+# for the log id the leader names (real.rs); an entry is logged right after the one it was planned on, or not
+# at all (real.rs); a cluster serves while it becomes sub-cluster 0 (real.rs, groups.rs, cluster.rs); a tenant
+# without a home of its own lives in sub-cluster 0 (groups.rs, cluster.rs); an ephemeral queue's delete takes
+# its name as it is (raft.rs); access is judged by the path and query as the broker reads them (raft.rs); a
+# call from the console's port is served by its own node (raft.rs, proxy_embed.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 Every node serves Prometheus metrics in the text format on `GET /metrics/prometheus`. Each node
@@ -292,6 +301,7 @@ transactions it answers. The dashboard's Cluster page charts the same three for 
 | `queen_connections_max` | `listener` | How many the listener serves at once: `QUEEN_MAX_CONNECTIONS` on `PORT` (20,000 on a node of 6 GiB or more, fewer on a smaller one), the proxy's own cap on its port |
 | `queen_connections_accepted_total` | `listener` | The connections accepted since the process started |
 | `queen_connections_refused_total` | `listener` | The connections closed as soon as they were accepted, because the listener was at its cap |
+| `queen_auth_failures_total` | `reason` (`missing`, `expired`, `invalid`, `role`) | The calls whose [token](/manage/security/#broker-jwt) didn't pass: refused with 401 or 403, or served with `JWT_REPORT_ONLY` |
 | `queen_raft_committed_entries_total` | | The log entries committed, as this node knows it |
 | `queen_process_transactions_total` | `outcome` | The `POST /api/v1/transaction` requests this node answered, by how they ended |
 

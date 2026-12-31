@@ -150,6 +150,15 @@ verifiedBy:
 # macros (2.12.2: minor 12, patch 2); nothing on this page changes
 # sourceOfTruth re-read 2026-12-29 (3.0): consume/ack.rs, state.rs and phase2/admin.rs count,
 # dead-letter and replay as this page says, and the SDK gaps it names are still there.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): an ephemeral queue's delete takes its name as it is
+# (raft.rs); a dashboard read holds at most its share of memory (raft.rs, real.rs); access is judged by the
+# path and query as the broker reads them (raft.rs); a call from the console's port is served by its own node
+# (raft.rs); JWT_REPORT_ONLY checks the tokens and refuses nothing (raft.rs, config.rs); the dead letters of
+# an encrypted queue are stored encrypted (real.rs, admin.rs); a follower's read waits for the log id the
+# leader names (real.rs); an entry is logged right after the one it was planned on, or not at all (real.rs); a
+# cluster serves while it becomes sub-cluster 0 (real.rs); clients 3.0.0 (queen_client.hpp, tail.go); clients
+# route by namespace (queen_client.hpp).
+# Searched for each of these: what the page says about them holds.
 ---
 
 Every `failed` ack spends one retry. The message comes back after the queue's `retryDelay`, and its partition waits with it, for that consumer group. After `retryLimit` failures, the message goes to the dead-letter queue and the group moves on. You set both on the queue (see [Create and configure queues](/writing-applications/queues/)).
@@ -162,7 +171,7 @@ Two cases do not spend a retry: a `retry` ack, and a lease that runs out. So a m
 
 ## What a dead letter keeps
 
-A dead letter keeps the payload, the error the worker sent, the number of retries, and the consumer group that gave up on it. It stays until you replay it or delete it, or until its queue holds too many: past 100,000 dead letters, 1 GiB or 14 days in one queue, the oldest go first (each cap is a setting on [limits](/reference/limits/#dead-letters), and `0` turns it off). Each group has its own: a message that failed for billing can be fine for analytics.
+A dead letter keeps the payload, the error the worker sent, the number of retries, and the consumer group that gave up on it. On an encrypted queue the payload is encrypted here too. It stays until you replay it or delete it, or until its queue holds too many: past 100,000 dead letters, 1 GiB or 14 days in one queue, the oldest go first (each cap is a setting on [limits](/reference/limits/#dead-letters), and `0` turns it off). Each group has its own: a message that failed for billing can be fine for analytics.
 
 All queues together have one more cap, on memory: once the dead letters hold 512 MiB (`QUEEN_DLQ_MAX_BYTES_TOTAL`), a new one is filed without its payload. Everything else stays, the list shows its `data` as `null`, and its error ends with `(body not kept: the dead letters held QUEEN_DLQ_MAX_BYTES_TOTAL)`. Replay or delete the dead letters you have dealt with, and the next ones keep their payload again.
 

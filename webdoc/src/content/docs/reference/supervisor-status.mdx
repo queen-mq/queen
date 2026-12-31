@@ -152,6 +152,9 @@ verifiedBy:
 # macros (2.12.2: minor 12, patch 2); nothing on this page changes
 # sourceOfTruth re-read 2026-12-29 (3.0): queue_views.rs and the SDKs' supervision files write and
 # read the document this page describes; its examples have neutral names now.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): a dashboard read holds at most its share of memory
+# (queue_views.rs); clients 3.0.0 (queen_client.hpp, tail.go); clients route by namespace (queen_client.hpp).
+# Searched for each of these: what the page says about them holds.
 ---
 
 The broker dashboard discovers published supervisor status in the `queen-supervisor` KV namespace.

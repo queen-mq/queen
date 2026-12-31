@@ -112,6 +112,16 @@ sourceOfTruth:
 # (facade/real.rs), and a read that would say "nothing there" waits for apply. The page says so.
 # planner/, dedup.rs and consume/ change what a step over two sub-clusters holds, which is on the
 # page on sub-clusters.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): an ephemeral queue's delete takes its name as it is
+# (raft.rs); a dashboard read holds at most its share of memory (raft.rs, real.rs); access is judged by the
+# path and query as the broker reads them (raft.rs); a call from the console's port is served by its own node
+# (raft.rs); JWT_REPORT_ONLY checks the tokens and refuses nothing (raft.rs); the dead letters of an encrypted
+# queue are stored encrypted (real.rs, push.rs, txn.rs); a follower's read waits for the log id the leader
+# names (real.rs); an entry is logged right after the one it was planned on, or not at all (real.rs,
+# batcher.rs); a cluster serves while it becomes sub-cluster 0 (real.rs); a transaction over two sub-clusters
+# answers as one sub-cluster does (remote.rs, batcher.rs, push.rs); an entry that timed out and never reached
+# the log holds nothing (batcher.rs); a checkpoint of acks is cut by its size too (consume/mod.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 A write goes through four steps.

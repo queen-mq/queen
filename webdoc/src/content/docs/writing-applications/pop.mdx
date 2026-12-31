@@ -160,6 +160,15 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-29 (3.0): a wrong subscriptionFrom is refused and a short timeout
 # is honoured (handlers/raft.rs, consume/pop.rs). The page says the first. Leases, groups,
 # renewals and the SDKs' options were compared with the files above.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): an ephemeral queue's delete takes its name as it is
+# (raft.rs); a dashboard read holds at most its share of memory (raft.rs, real.rs); access is judged by the
+# path and query as the broker reads them (raft.rs); a call from the console's port is served by its own node
+# (raft.rs); JWT_REPORT_ONLY checks the tokens and refuses nothing (raft.rs, config.rs); the dead letters of
+# an encrypted queue are stored encrypted (real.rs, admin.rs); a follower's read waits for the log id the
+# leader names (real.rs); an entry is logged right after the one it was planned on, or not at all (real.rs); a
+# cluster serves while it becomes sub-cluster 0 (real.rs); clients 3.0.0 (queen_client.hpp, tail.go); clients
+# route by namespace (queen_client.hpp).
+# Searched for each of these: what the page says about them holds.
 ---
 
 There are two ways to read. `consume()` is a loop: it takes messages, calls your handler, acks them when the handler returns, and goes on. `pop()` is one call: it hands you the messages and leaves the ack to you.

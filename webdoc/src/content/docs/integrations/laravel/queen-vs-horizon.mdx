@@ -140,6 +140,10 @@ sourceOfTruth:
 # oldest message, not from the link a catch-up wrote. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-29 (3.0): consume/pop.rs, reads.rs and QueenQueue.php do not
 # change what this page compares.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): an ephemeral queue's delete takes its name as it is
+# (reads.rs); the dead letters of an encrypted queue are stored encrypted (reads.rs); access is judged by the
+# path and query as the broker reads them (reads.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 QueenMQ is an alternative to Horizon and its Redis queue. Both run ordinary Laravel jobs and both

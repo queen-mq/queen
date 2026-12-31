@@ -31,6 +31,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): batcher_scheduler.rs plans per sub-cluster and knows the
 # steps that cross two. The page says 2.9.0 brought this scheduler, and where the ceiling lies
 # now. Its numbers are of the versions it names.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): a reading queue reads a source's history once
+# (batcher_scheduler.rs); a transaction over two sub-clusters answers as one sub-cluster does
+# (batcher_scheduler.rs); the dead letters of an encrypted queue are stored encrypted (batcher_scheduler.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 A [transaction](/writing-applications/transactions/) is the step QueenMQ is built around: take a message, do the work, then ack it and

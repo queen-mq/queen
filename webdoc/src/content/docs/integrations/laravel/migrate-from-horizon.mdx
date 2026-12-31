@@ -117,6 +117,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-09: Progress metadata is added only when dispatching a job that opts in to tracking.
 # sourceOfTruth re-read 2026-12-29 (3.0): QueenQueue.php, apply_shard.rs, planner/timers.rs and
 # proxy/src/routes.rs: delays, ids and the proxy's scopes are as this page says.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): the dead letters of an encrypted queue are stored encrypted
+# (timers.rs); access is judged by the path and query as the broker reads them (routes.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 A move from Horizon changes two things at once: Redis gives way to the QueenMQ broker as the place

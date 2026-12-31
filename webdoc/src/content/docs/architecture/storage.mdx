@@ -78,6 +78,12 @@ sourceOfTruth:
 # locks its directory, sub-clusters keep their files in groups/g<n>, a file is rewritten once half
 # of it has been dead for QUEEN_QLOG_REWRITE_GRACE_MS, and the retention scan skips what cannot
 # expire yet (qlog/set.rs, retention_scan.rs). The page says so.
+# sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): the dead letters of an encrypted queue are stored encrypted
+# (txn.rs); a dashboard read holds at most its share of memory (raft/mod.rs); a follower's read waits for the
+# log id the leader names (raft/mod.rs); a read of log entries that are gone is an error (raft/mod.rs,
+# log_store.rs); an entry is logged right after the one it was planned on, or not at all (raft/mod.rs); a
+# cluster serves while it becomes sub-cluster 0 (raft/mod.rs).
+# Searched for each of these: what the page says about them holds.
 ---
 
 A message is written once, in its queue's log files, and that write is what makes it durable: there is no second copy. We built it this way on purpose. An earlier design wrote every message twice, first in a consensus log and then in a segment file. Now the bytes that make a message durable are the bytes a pop reads back.
