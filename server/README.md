@@ -27,7 +27,7 @@ the HTTP API and the generated configuration reference under
 
 ```toml
 [dependencies]
-queen-engine = { git = "https://github.com/queen-mq/queen", tag = "v3.0.0-rc.1", default-features = false }
+queen-engine = { git = "https://github.com/queen-mq/queen", tag = "v3.0.0-rc.2", default-features = false }
 ```
 
 (The `queen-engine` on crates.io is 1.3, an older broker that kept its data in PostgreSQL.)
