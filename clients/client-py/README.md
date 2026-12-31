@@ -1088,10 +1088,9 @@ await queen.queue('orders').consume(handler)
 ## Documentation
 
 - **[Node.js Client](../client-js/README.md)** — Node.js client documentation
-- **[HTTP API Reference](https://github.com/queen-mq/queen/blob/master/server/API.md)** — raw HTTP endpoints
+- **[HTTP API Reference](https://queenmq.com/reference/http/)** — raw HTTP endpoints
 - **[Server Guide](https://github.com/queen-mq/queen/blob/master/server/README.md)** — server setup and configuration
 - **[Architecture & internals](https://queenmq.com/architecture/)** — published architecture overview
-- **[libqueen design notes](https://github.com/queen-mq/queen/blob/master/cdocs/LIBQUEEN_IMPROVEMENTS.md)** — adaptive engine deep-dive
 
 ---
 

@@ -1501,10 +1501,9 @@ narrow them where you read them. KV values and message payloads default to `any`
 ## Documentation
 
 - **[Complete V2 Guide](client-v2/README.md)** — full tutorial with all features
-- **[HTTP API Reference](https://github.com/queen-mq/queen/blob/master/server/API.md)** — raw HTTP endpoints
+- **[HTTP API Reference](https://queenmq.com/reference/http/)** — raw HTTP endpoints
 - **[Server Guide](https://github.com/queen-mq/queen/blob/master/server/README.md)** — server setup and configuration
 - **[Architecture & internals](https://queenmq.com/architecture/)** — published architecture overview
-- **[libqueen design notes](https://github.com/queen-mq/queen/blob/master/cdocs/LIBQUEEN_IMPROVEMENTS.md)** — adaptive engine deep-dive
 
 ---
 
