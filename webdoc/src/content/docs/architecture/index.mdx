@@ -21,6 +21,9 @@ sourceOfTruth:
   - server/src/rsm/replicator/raft/mod.rs
   - server/src/rsm/replicator/raft/stream.rs
   - server/clippy.toml
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a retention watermark found before
+# a reading of history began is not logged (batcher.rs); the question "is this ephemeral queue declared in
+# another sub-cluster" has a method (facade/groups.rs). Nothing this page states changes.
 digest: >-
   A Queen MQ node is one process: an HTTP edge, a planner on the raft leader, a replicated log
   (openraft in a cluster) stored in per-queue log files, a deterministic apply, and an ordered store

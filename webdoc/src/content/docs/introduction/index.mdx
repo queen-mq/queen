@@ -12,6 +12,9 @@ sourceOfTruth:
   - server/src/rsm/facade/groups.rs
   - server/src/rsm/replicator/raft/cluster.rs
   - clients/client-js/client-v2/builders/TransactionBuilder.js
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): the question "is this ephemeral
+# queue declared in another sub-cluster" has a method (facade/groups.rs). Nothing this page states
+# changes.
 digest: >-
   QueenMQ is a kernel for distributed systems: what a kernel gives a program (queues, memory,
   timers, locks), it gives a distributed system, and they commit together. Everything lives in one

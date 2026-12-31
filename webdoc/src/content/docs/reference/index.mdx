@@ -11,6 +11,8 @@ sourceOfTruth:
   - server/src/rsm/facade/mod.rs
   - server/src/config.rs
   - proxy/src/cp.rs
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): the same question in the facade's
+# trait (facade/mod.rs). Nothing this page states changes.
 digest: >-
   The Queen broker is an HTTP/JSON API on port 6632 of every node. In a cluster any node answers:
   by default each node serves its own clients and sends the leader only the prepared command

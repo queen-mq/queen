@@ -28,6 +28,9 @@ sourceOfTruth:
   - clients/client-js/client-v2/builders/TimerBuilder.js
 # sourceOfTruth re-read 2026-11-02 (C++ client 2.7.1): the C++ Lock renews in the background, so it
 # joins the line on background renewal.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a retention watermark found before
+# a reading of history began is not logged (batcher.rs); a route keeps when its history was last read, as
+# one more mark that older nodes read past (effect.rs). Nothing this page states changes.
 verifiedBy:
   - examples/tutorials/run.sh
   - examples/tutorials/js/00-five-minutes.mjs

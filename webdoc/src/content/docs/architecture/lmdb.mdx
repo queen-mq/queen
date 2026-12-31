@@ -83,6 +83,9 @@ sourceOfTruth:
 # log_store.rs); an entry is logged right after the one it was planned on, or not at all (raft/mod.rs); a
 # cluster serves while it becomes sub-cluster 0 (raft/mod.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): completed retention waits for a
+# reader's history, and until each link of it is gone (maintenance.rs); a retention proposal found before
+# a reading of history began is dropped (retention_scan.rs). Nothing this page states changes.
 ---
 
 The state is saved to an LMDB file, `store/data.mdb`, four times a second. This is a checkpoint, and no client waits for it: it decides how much of the log a restart has to replay. After a checkpoint that took long, the next one waits up to 2 seconds.

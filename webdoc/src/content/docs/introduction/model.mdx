@@ -18,6 +18,9 @@ sourceOfTruth:
   - server/src/rsm/maintenance.rs
   - server/src/encryption.rs
   - clients/client-js/client-v2/builders/QueueBuilder.js
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): the question "is this ephemeral
+# queue declared in another sub-cluster" has a method (facade/groups.rs); completed retention waits for a
+# reader's history, and until each link of it is gone (maintenance.rs). Nothing this page states changes.
 digest: >-
   In QueenMQ, every entity (a customer, an order, a conversation) gets its own ordered partition
   inside a queue, created automatically by the first push sent to it. Each consumer group reads a

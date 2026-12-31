@@ -41,6 +41,8 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): each node copies only queues of its own sub-cluster
 # (s3_inproc.rs, placement.rs, lease.rs), and a queue's place moves with its namespace. The page
 # has a section on it.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): completed retention waits for a
+# reader's history, and until each link of it is gone (maintenance.rs). Nothing this page states changes.
 ---
 
 The broker can copy its queues into an S3 bucket, as JSONL or Parquet files in folders that DuckDB, Spark or ClickHouse read directly. The sink runs inside the broker, on every node of a cluster, and it is exactly once: each record lands in one file, and a crash or a retried upload rewrites the same bytes under the same name instead of adding a copy.

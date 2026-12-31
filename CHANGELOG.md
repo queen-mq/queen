@@ -3,6 +3,22 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
+## Unreleased
+
+**Two ways to lose a message, fixed after 3.0.0-rc.1.**
+
+- **Completed retention waits for history.** With `completedRetentionSeconds` on a source, a queue
+  that reads it with `start: "all"`, or a filtered group with `subscriptionMode: all`, could find a
+  message from before that moment already deleted, and nothing said so. The source now keeps its
+  messages while a reader reads history, and each one until every reader has consumed its link. A
+  history that was started and never finished holds them too: finish it, or delete the reader.
+  `retentionSeconds` and `maxWaitTimeSeconds` still remove messages on time, read or not.
+- **An ephemeral message goes to the sub-cluster that has its queue.** For up to 10 seconds after an
+  ephemeral queue was declared in a namespace of another sub-cluster, a node that hadn't heard of it
+  yet could send a push to the tenant's home, which took it: the push was answered, and nobody could
+  read the message. The home now answers where the queue is, and the message goes there. A cluster
+  with one sub-cluster never had this.
+
 ## 3.0.0-rc.1 - 2026-12-31
 
 **The release candidate of 3.0.0.** 3.0 brings sub-clusters: several leaders in one cluster. Every
@@ -182,10 +198,11 @@ with the old code: the stages `apply_other` and `apply_segment`, `durable_dir_fs
 `durable_seg_fsync`. The [metrics page](https://queenmq.com/reference/metrics/) has them all.
 `deploy/prometheus/queen-sub-clusters.rules.yml` has alerts for sub-clusters.
 
-**Known problem: `completedRetentionSeconds` doesn't wait for history.** When a reading queue starts
-with `start: "all"`, or a filtered group with `subscriptionMode: all`, the source can delete a
-message from before that moment while the reader still has to get it, and nothing says so. Leave
-`completedRetentionSeconds` at 0 on the source until the reader has caught up.
+**Known problem: `completedRetentionSeconds` doesn't wait for history.** Fixed after this release
+(see Unreleased). When a reading queue starts with `start: "all"`, or a filtered group with
+`subscriptionMode: all`, the source can delete a message from before that moment while the reader
+still has to get it, and nothing says so. Leave `completedRetentionSeconds` at 0 on the source until
+the reader has caught up.
 
 **Tests.** The whole suite of our own tests, written with the Jepsen library, ran on this code in the
 night before the release, on 112 machines: 1,110 tests on `98069e5f9`, then 96 of them again on the

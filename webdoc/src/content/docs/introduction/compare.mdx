@@ -40,6 +40,9 @@ sourceOfTruth:
 # without a home of its own lives in sub-cluster 0 (groups.rs); a cluster serves while it becomes sub-cluster
 # 0 (groups.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): the question "is this ephemeral
+# queue declared in another sub-cluster" has a method (facade/groups.rs). Nothing this page states
+# changes.
 ---
 
 Two questions separate these systems more than any feature matrix: how you preserve per-entity ordering when you have millions of entities, and what a single commit actually covers when a service handles an event. QueenMQ's answers are one partition per entity (created automatically by its first message) and a single transaction that commits the ack, key-value state, follow-up events, and timers together. Every system below makes different tradeoffs, and every one of them beats QueenMQ at something. If you're a Laravel team currently on Horizon, see [QueenMQ or Horizon](/integrations/laravel/queen-vs-horizon/) instead.

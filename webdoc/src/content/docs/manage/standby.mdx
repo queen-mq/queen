@@ -45,6 +45,9 @@ sourceOfTruth:
 # (batcher_link.rs); a tenant without a home of its own lives in sub-cluster 0 (groups.rs); a cluster serves
 # while it becomes sub-cluster 0 (groups.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): the question "is this ephemeral
+# queue declared in another sub-cluster" has a method (facade/groups.rs). Nothing this page states
+# changes.
 ---
 
 Three nodes protect you from losing a machine, and a [backup](/manage/backups/) from a mistake. Neither helps on the day the whole cluster is gone: the zone, the Kubernetes cluster, or a majority of the disks. A standby is a second cluster, on other machines, that replays everything the first one commits, a moment behind it. When the first is lost, you promote the standby, point your clients at it, and they carry on with the messages, positions, leases and keys the first cluster had.

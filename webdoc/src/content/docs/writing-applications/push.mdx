@@ -23,6 +23,8 @@ sourceOfTruth:
   - clients/client-js/client-v2/kv/Kv.js
 # sourceOfTruth re-read 2026-11-02 (C++ client 2.7.1): the C++ programs behind this page use the
 # 2.7.1 API, and run.sh builds them without clients/server/. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): completed retention waits for a
+# reader's history, and until each link of it is gone (maintenance.rs). Nothing this page states changes.
 verifiedBy:
   - examples/tutorials/run.sh
   - examples/tutorials/js/00-five-minutes.mjs

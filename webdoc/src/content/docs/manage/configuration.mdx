@@ -126,6 +126,11 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): the files above, for 3.0: the settings that are gone are
 # gone from the page, the ones that are new and matter are on it, and "Many tenants on one
 # cluster" is about sub-clusters. Every default was compared with the code.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): an ephemeral call that another
+# sub-cluster relayed, for a queue declared elsewhere, is answered with where the queue is
+# (handlers/ephemeral.rs); a retention watermark found before a reading of history began is not logged
+# (batcher.rs); a retention proposal found before a reading of history began is dropped
+# (retention_scan.rs). Nothing this page states changes.
 ---
 
 Every setting is an environment variable, and most installations need very few of them. When a node starts, it prints the settings it is really using, in lines that start with `config:`. Read them after every change. A yes/no setting accepts `true` or `false`, `1` or `0`, `yes` or `no`, `on` or `off`; any other value stops the node at boot, so a typo cannot pass unnoticed.

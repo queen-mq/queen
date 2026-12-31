@@ -106,6 +106,9 @@ sourceOfTruth:
 # at most its share of memory (node.rs, raft/mod.rs); a follower's read waits for the log id the leader names
 # (raft/mod.rs); a read of log entries that are gone is an error (raft/mod.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a retention watermark found before
+# a reading of history began is not logged (batcher.rs); the question "is this ephemeral queue declared in
+# another sub-cluster" has a method (facade/groups.rs). Nothing this page states changes.
 ---
 
 Pops, acks and leases do not go through the planner. The leader keeps each consumer group's positions and leases in memory, and gives out the oldest ready partition first.

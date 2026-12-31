@@ -188,6 +188,11 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): every setting, default and rule of this page was
 # compared with the files above; the settings of sub-clusters, moves and advice are new on it, and
 # the ones 3.0 removed are gone.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): an ephemeral call that another
+# sub-cluster relayed, for a queue declared elsewhere, is answered with where the queue is
+# (handlers/ephemeral.rs); a retention watermark found before a reading of history began is not logged
+# (batcher.rs); a retention proposal found before a reading of history began is dropped
+# (retention_scan.rs). Nothing this page states changes.
 ---
 
 A node reads its whole configuration from environment variables when it starts. There is no

@@ -122,6 +122,8 @@ sourceOfTruth:
 # answers as one sub-cluster does (remote.rs, batcher.rs, push.rs); an entry that timed out and never reached
 # the log holds nothing (batcher.rs); a checkpoint of acks is cut by its size too (consume/mod.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a retention watermark found before
+# a reading of history began is not logged (batcher.rs). Nothing this page states changes.
 ---
 
 A write goes through four steps.

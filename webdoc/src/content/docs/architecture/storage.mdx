@@ -84,6 +84,9 @@ sourceOfTruth:
 # log_store.rs); an entry is logged right after the one it was planned on, or not at all (raft/mod.rs); a
 # cluster serves while it becomes sub-cluster 0 (raft/mod.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): completed retention waits for a
+# reader's history, and until each link of it is gone (maintenance.rs); a retention proposal found before
+# a reading of history began is dropped (retention_scan.rs). Nothing this page states changes.
 ---
 
 A message is written once, in its queue's log files, and that write is what makes it durable: there is no second copy. We built it this way on purpose. An earlier design wrote every message twice, first in a consensus log and then in a segment file. Now the bytes that make a message durable are the bytes a pop reads back.

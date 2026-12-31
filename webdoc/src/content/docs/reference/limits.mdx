@@ -240,6 +240,11 @@ sourceOfTruth:
 # oldest message, not from the link a catch-up wrote. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-29 (3.0): every limit of this page was compared with the files
 # above; the limits per sub-cluster, of moves and of steps over two sub-clusters are new on it.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): an ephemeral call that another
+# sub-cluster relayed, for a queue declared elsewhere, is answered with where the queue is
+# (handlers/ephemeral.rs); a retention watermark found before a reading of history began is not logged
+# (batcher.rs); the same question in the facade's trait (facade/mod.rs); completed retention waits for a
+# reader's history, and until each link of it is gone (maintenance.rs). Nothing this page states changes.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling

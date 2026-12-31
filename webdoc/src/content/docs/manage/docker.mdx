@@ -126,6 +126,11 @@ sourceOfTruth:
 # with no instant, and gains a test hook that submits effects. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-29 (3.0): every step of this page was run on 3.0 (main.rs,
 # node.rs, cluster.rs, phase2.rs), and its output is of that run.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): an ephemeral call that another
+# sub-cluster relayed, for a queue declared elsewhere, is answered with where the queue is
+# (handlers/ephemeral.rs); a route keeps when its history was last read, as one more mark that older nodes
+# read past (effect.rs); the question "is this ephemeral queue declared in another sub-cluster" has a
+# method (facade/groups.rs). Nothing this page states changes.
 ---
 
 A cluster is three copies of the same broker, each on its own machine, each told where the other two are. Together they keep one log. The leader puts every write in that log and sends it to the others, and a write is answered only when a majority of the nodes (two of three) has it on disk. Any node serves any client: it prepares the work of its own clients and sends the leader only the prepared command.

@@ -11,6 +11,9 @@ sourceOfTruth:
   - server/src/rsm/planner/timers.rs
   - server/src/rsm/planner/moving.rs
   - server/src/rsm/facade/groups/nsroute.rs
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a tenant's home reads its catalog
+# for an ephemeral queue it doesn't know, and a node learns the answer (nsroute.rs). Nothing this page
+# states changes.
 verifiedBy:
   - examples/tutorials/run.sh
   - examples/tutorials/js/book-client-guide.mjs

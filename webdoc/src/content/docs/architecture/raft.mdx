@@ -104,6 +104,9 @@ sourceOfTruth:
 # at most its share of memory (node.rs, raft/mod.rs); a follower's read waits for the log id the leader names
 # (raft/mod.rs); a read of log entries that are gone is an error (raft/mod.rs). The page was read against
 # each: what it says holds.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a retention watermark found before
+# a reading of history began is not logged (batcher.rs); the question "is this ephemeral queue declared in
+# another sub-cluster" has a method (facade/groups.rs). Nothing this page states changes.
 ---
 
 The nodes agree on the log with Raft, through the openraft library. Raft decides who leads and when an entry is committed. An entry is committed when a majority of the nodes has written it and synced it to disk (fsync).

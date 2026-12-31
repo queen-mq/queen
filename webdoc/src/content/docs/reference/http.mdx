@@ -176,6 +176,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-29 (3.0): the routes, codes, headers and limits of this page were
 # read in the files above and the new ones called on a cluster of two sub-clusters: lists over
 # several of them, namespaces, sub-clusters and moves are new on it.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a tenant's home reads its catalog
+# for an ephemeral queue it doesn't know, and a node learns the answer (nsroute.rs); the same question in
+# the facade's trait (facade/mod.rs). Nothing this page states changes.
 ---
 
 Every QueenMQ node serves the whole API over plain HTTP with JSON bodies, on port 6632. There is no

@@ -160,6 +160,9 @@ sourceOfTruth:
 # its name as it is (raft.rs); access is judged by the path and query as the broker reads them (raft.rs); a
 # call from the console's port is served by its own node (raft.rs, proxy_embed.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): the question "is this ephemeral
+# queue declared in another sub-cluster" has a method (facade/groups.rs). Nothing this page states
+# changes.
 ---
 
 Every node serves Prometheus metrics in the text format on `GET /metrics/prometheus`. Each node

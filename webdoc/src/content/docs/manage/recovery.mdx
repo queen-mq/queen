@@ -29,6 +29,10 @@ sourceOfTruth:
   - test/recovery/FINDINGS.md
   - server/src/rsm/fatal.rs
   - server/src/rsm/facade/gate.rs
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): an ephemeral call that another
+# sub-cluster relayed, for a queue declared elsewhere, is answered with where the queue is
+# (handlers/ephemeral.rs); the same question in the facade's trait (facade/mod.rs). Nothing this page
+# states changes.
 digest: >-
   Queen recovery: `/health` answering 200 does not prove a cluster can commit,
   because it says that the leader heard from a majority in the last five seconds and writes nothing;

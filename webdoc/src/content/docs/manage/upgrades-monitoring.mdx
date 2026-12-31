@@ -230,6 +230,9 @@ sourceOfTruth:
 # as they are in 3.0 (health_score.rs, handlers/raft.rs, raft/mod.rs, metrics.rs,
 # app/src/pages/cluster). The page has a section on the way from 2.12 and a table of formats, both
 # from upgrades we ran.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): the question "is this ephemeral
+# queue declared in another sub-cluster" has a method (facade/groups.rs); the same question in the
+# facade's trait (facade/mod.rs). Nothing this page states changes.
 ---
 
 ## Upgrade one node at a time

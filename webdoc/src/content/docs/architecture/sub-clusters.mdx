@@ -27,6 +27,9 @@ sourceOfTruth:
 # at most its share of memory (nsroute.rs); a transaction over two sub-clusters answers as one sub-cluster
 # does (nsroute.rs, cross.rs); the dead letters of an encrypted queue are stored encrypted (cross.rs). The
 # page was read against each: what it says holds.
+# sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a tenant's home reads its catalog
+# for an ephemeral queue it doesn't know, and a node learns the answer (nsroute.rs). Nothing this page
+# states changes.
 ---
 
 One raft log has one leader, and every write goes through it. That's what keeps order simple and makes a transaction one log entry. It's also the ceiling: one leader has the cores, the disk and the network of one machine.
