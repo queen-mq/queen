@@ -212,12 +212,12 @@ cluster to try on your laptop: [Scale out with sub-clusters](https://queenmq.com
 ## Version
 
 **3.0.0-rc.1 is the newest version, ready to try.** It's the release candidate of 3.0.0, and every
-command on this page runs it. **For production, use 2.12.3** until 3.0.0 is out. Found something
+command on this page runs it. **For production, use 2.12.4** until 3.0.0 is out. Found something
 wrong? [Open an issue](https://github.com/queen-mq/queen/issues).
 
 Each release is on [GitHub Releases](https://github.com/queen-mq/queen/releases) and in the
 [changelog](https://queenmq.com/reference/changelog/). The broker ships as one image,
-`ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64, and `latest` is the version for production, 2.12.3 today.
+`ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64, and `latest` is the version for production, 2.12.4 today.
 The clients are versioned on their own, on the registry of their language: 3.0.0 works with a broker
 of 3.0 and of 2.12.
 

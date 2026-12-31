@@ -7,7 +7,7 @@ Release history for the Queen MQ server and client SDKs. Full release notes live
 
 **The release candidate of 3.0.0.** 3.0 brings sub-clusters: several leaders in one cluster. Every
 feature of 3.0.0 is in it, and what comes before 3.0.0 is fixes. Try it, and [tell
-us](https://github.com/queen-mq/queen/issues) what breaks. For production use 2.12.3 until 3.0.0 is
+us](https://github.com/queen-mq/queen/issues) what breaks. For production use 2.12.4 until 3.0.0 is
 out: the image's `latest` stays there. This one is `ghcr.io/queen-mq/queen:3.0.0-rc.1`.
 
 **Upgrading from 2.12: a rolling restart, and three things to check first.** 3.0 reads the data of
@@ -100,9 +100,10 @@ passes, and stores the others meanwhile.
 **Server: who may call what.** Everything under `/api/v1/cluster` and every write on namespaces take
 an `admin` token. A call's level is judged by the path and the query exactly as the broker reads
 them: written with escaped letters, a call could get past the level of its key or token. It needed a
-valid key or token. All releases up to 2.12.3 have this fault. To turn `JWT_ENABLED` on for services
-that already run, set `JWT_REPORT_ONLY=true` with it first: the broker checks every token, refuses
-nothing, and counts and logs who would be refused ([how](https://queenmq.com/manage/security/#broker-jwt)).
+valid key or token. All releases up to 2.12.3 have this fault, and 2.12.4 fixes it. To turn
+`JWT_ENABLED` on for services that already run, set `JWT_REPORT_ONLY=true` with it first: the broker
+checks every token, refuses nothing, and counts and logs who would be refused
+([how](https://queenmq.com/manage/security/#broker-jwt)).
 The operator sends the brokers an admin token of its own, `QUEEN_ADMIN_TOKEN` in the Secret
 `queen-operator`.
 
@@ -248,6 +249,29 @@ What a script may notice: `apply --dry-run` needs the broker, prints another tex
 nothing changes; a document without a `name` and a queue described twice are errors. A manifest may
 also set `ttl`, `minPopWaitTime`, `retentionSinkHold` and `retentionSinkHoldMaxSeconds`. The help was
 wrong: turning dead-lettering off takes `dlqAfterMaxRetries: false` too.
+
+## 2.12.4 - 2026-12-31
+
+**A security fix: upgrade if your cluster uses keys or tokens.** Without a valid key or token the
+fault gives nothing, and where a broker runs without them, as it does by default, nobody gets more
+than they had.
+
+**Upgrading from 2.12.3: a rolling restart.** Nothing changes in the raft log, in the stored state or
+on the wire, and a cluster may run both while it rolls. The fault is closed when the last node runs
+2.12.4. Clients can stay as they are, those of 2.12.2 and those of 3.0.0 both work. The operator is
+2.12.3's, with the version moved.
+
+**Broker and proxy: a call can't get past the level of its key or token.** The level was read off the
+path as it came, and the broker decoded the path afterwards. So a call written with escaped letters
+could pass for one that asks less. Through the proxy, a key that may only read could delete a queue or
+a consumer group. At the broker, a read-write token could do the same without being an admin. All
+releases up to 2.12.3 have this fault. Now the path is written out before anything reads it, on the
+broker and in the proxy, and under the paths of the reads the proxy lets no write through. It reads
+`wait` and `timeout` of a pop as the broker does too: a waiting pop written another way didn't count
+in the limit on waiting calls. 3.0.0-rc.1 has these fixes.
+
+**Broker: the delete of an ephemeral queue is for the name you gave.** With a slash in the name,
+`trail/` deleted the queue `trail`, `rooms/7` deleted nothing, and both answered 200.
 
 ## 2.12.3 - 2026-12-11
 

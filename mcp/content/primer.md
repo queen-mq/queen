@@ -10,7 +10,7 @@ into queues and queues into tables, with no app code.
 
 These rules describe broker {{broker}}; all but sub-clusters hold for 2.x too.
 Code from older posts, 1.x docs or Kafka habits is likely wrong.
-Try `ghcr.io/queen-mq/queen:{{broker}}`, a release candidate; in production `2.12.3`.
+Try `ghcr.io/queen-mq/queen:{{broker}}`, a release candidate; in production `2.12.4`.
 
 ## Model the app
 

@@ -269,7 +269,7 @@ A cluster with [sub-clusters](/manage/sub-clusters/) is upgraded the same way, o
 
 ## From 2.12 to 3.0
 
-3.0.0-rc.1 is a release candidate, ready to try. For production stay on 2.12.3 until 3.0.0 is out.
+3.0.0-rc.1 is a release candidate, ready to try. For production use 2.12.4 until 3.0.0 is out.
 
 The upgrade is the same roll, and your clients can stay as they are. Four things are different:
 
@@ -289,7 +289,7 @@ To keep the way back open while a new release proves itself, set `QUEEN_RAFT_CLU
 | Releases | `clusterVersion` | What waits until every node runs them |
 | --- | --- | --- |
 | 2.5.0 to 2.8.1 | 7 | |
-| 2.9.0 to 2.12.3 | 8 | Headers and routing |
+| 2.9.0 to 2.12.4 | 8 | Headers and routing |
 | 3.0.0 | 10 | Placing and moving namespaces, sub-clusters |
 
 We tried it on three nodes: 2.12.2, then 3.0 with the setting at `0`, then 2.12.2 again on the same data. The 150 messages pushed at the three stages were all read, once each. Then we let the version move, and 2.12.2 refused to start:
