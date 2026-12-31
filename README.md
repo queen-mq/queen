@@ -211,7 +211,7 @@ cluster to try on your laptop: [Scale out with sub-clusters](https://queenmq.com
 
 ## Version
 
-**3.0.0-rc.1 is the newest version, ready to try.** It's the release candidate of 3.0.0, and every
+**3.0.0-rc.2 is the newest version, ready to try.** It's the release candidate of 3.0.0, and every
 command on this page runs it. **For production, use 2.12.4** until 3.0.0 is out. Found something
 wrong? [Open an issue](https://github.com/queen-mq/queen/issues).
 
@@ -329,7 +329,7 @@ The image is `ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64. To try Q
 settings:
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.1
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.2
 ```
 
 Without a volume, the data lives inside the container and is gone when the container is removed.
@@ -338,7 +338,7 @@ For a small production, one node with its data on a volume:
 ```bash
 docker run -d --name queen --restart unless-stopped --stop-timeout 60 \
   -p 6632:6632 -v /var/lib/queen:/var/lib/queen/raft \
-  ghcr.io/queen-mq/queen:3.0.0-rc.1
+  ghcr.io/queen-mq/queen:3.0.0-rc.2
 ```
 
 Out of the box a node checks nobody: keep port 6632 on a private network, or turn on the
@@ -367,7 +367,7 @@ metadata:
   name: queen
   namespace: queen
 spec:
-  version: "3.0.0-rc.1"
+  version: "3.0.0-rc.2"
   replicas: 3
   secretName: queen
   storage:
@@ -417,7 +417,7 @@ every step, and more, in the language you pick. Every snippet, here and on the s
 ### 1. Run a node
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.1
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.2
 npm install queen-mq
 ```
 

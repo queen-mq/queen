@@ -19,7 +19,7 @@ kubectl -n queen get queencluster
 
 ```text
 NAME    VERSION      VOTERS    COMMITS   PHASE   AGE
-queen   3.0.0-rc.1   [1,2,3]   true      Ready   40s
+queen   3.0.0-rc.2   [1,2,3]   true      Ready   40s
 ```
 
 ## What a change does
