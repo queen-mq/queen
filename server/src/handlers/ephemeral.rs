@@ -1202,11 +1202,14 @@ pub async fn handle_ephemeral_delete_queue(
         out.push('}');
         return json(StatusCode::OK, out);
     }
+    // Encoded, as every other name in a path: one that holds a slash was
+    // another path as it stands.
+    let path = format!("/api/v1/ephemeral/queue/{}", percent_path(&queue));
     let resp = crate::handlers::raft::dispatch_api(
         &st,
         tenant.as_str(),
         "DELETE",
-        &format!("/api/v1/ephemeral/queue/{queue}"),
+        &path,
         None,
         Bytes::new(),
     )
@@ -1217,7 +1220,7 @@ pub async fn handle_ephemeral_delete_queue(
             tenant.as_str(),
             &headers,
             Method::DELETE,
-            format!("/api/v1/ephemeral/queue/{}", percent_path(&queue)),
+            path,
             Bytes::new(),
         );
     }

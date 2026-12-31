@@ -2199,8 +2199,8 @@ fn apply_local_control(
             }
         }
         ("DELETE", p) if p.starts_with("/api/v1/ephemeral/queue/") => {
-            let queue = &p["/api/v1/ephemeral/queue/".len()..];
-            st.ephemeral.remove(tenant, queue);
+            let queue = crate::util::pct_decode(&p["/api/v1/ephemeral/queue/".len()..]);
+            st.ephemeral.remove(tenant, &queue);
         }
         _ => {}
     }
@@ -3353,6 +3353,30 @@ mod tests {
             let depth = format!("/api/v1/resources/queues/{seg}/depth");
             let (s, v) = call(&router, Method::GET, &depth, None).await;
             assert_eq!(s, StatusCode::NOT_FOUND, "{name}: depth after delete {v}");
+        }
+
+        // The delete of an ephemeral queue is for the name as it is. Until
+        // 2026-12-31 that of `trail/` deleted `trail`, that of `rooms/7`
+        // deleted nothing, and both answered 200.
+        let names = ["trail", "trail/", "/trail", "rooms/7", "a%2Fb", "a/b"];
+        for name in names {
+            let body = json!({"queue": name, "options": {}});
+            let path = "/api/v1/ephemeral/configure";
+            let (s, v) = call(&router, Method::POST, path, Some(body)).await;
+            assert_eq!(s, StatusCode::CREATED, "{name}: declare {v}");
+        }
+        for (i, name) in names.iter().enumerate() {
+            let seg: String = name.bytes().map(|b| format!("%{b:02X}")).collect();
+            let path = format!("/api/v1/ephemeral/queue/{seg}");
+            let (s, v) = call(&router, Method::DELETE, &path, None).await;
+            assert_eq!(
+                (s, &v["declared"]),
+                (StatusCode::OK, &json!(true)),
+                "{name}: {v}"
+            );
+            let (_, v) = call(&router, Method::GET, "/api/v1/ephemeral/queues", None).await;
+            let left = v["queues"].as_array().map(Vec::len);
+            assert_eq!(left, Some(names.len() - i - 1), "after {name}: {v}");
         }
 
         // The embedded API's delete: the handler is handed the plain name.
