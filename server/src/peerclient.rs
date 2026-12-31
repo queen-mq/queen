@@ -75,9 +75,14 @@ static TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 fn cluster_token() -> Option<&'static str> {
     TOKEN
         .get_or_init(|| {
-            std::env::var("QUEEN_RAFT_TOKEN")
+            let set = std::env::var("QUEEN_RAFT_TOKEN")
                 .ok()
-                .filter(|t| !t.trim().is_empty())
+                .filter(|t| !t.trim().is_empty());
+            // Every test of the process shares this value, and most don't know
+            // that they read it: it is [`TEST_TOKEN`] whichever comes first.
+            #[cfg(test)]
+            let set = set.or_else(|| Some(TEST_TOKEN.to_string()));
+            set
         })
         .as_deref()
 }
@@ -159,18 +164,16 @@ pub fn is_peer_path(path: &str) -> bool {
         )
 }
 
-/// The token every test that needs one shares: the first caller fixes the
-/// process's token ([`TOKEN`] is read once), so they must all agree on it.
-/// Panics when something already read an unset `QUEEN_RAFT_TOKEN`.
+/// The cluster token of a test process ([`cluster_token`]).
+#[cfg(test)]
+const TEST_TOKEN: &str = "test-cluster-token";
+
+/// The token for a test that needs one. Panics when the environment sets
+/// another `QUEEN_RAFT_TOKEN`.
 #[cfg(test)]
 pub(crate) fn test_token() -> &'static str {
-    const TEST_TOKEN: &str = "test-cluster-token";
-    TOKEN.get_or_init(|| Some(TEST_TOKEN.to_string()));
-    let t = cluster_token().expect("the cluster token was read unset before a test fixed it");
-    assert_eq!(
-        t, TEST_TOKEN,
-        "the cluster token was read from the environment first"
-    );
+    let t = cluster_token().expect("a test process has a cluster token");
+    assert_eq!(t, TEST_TOKEN, "QUEEN_RAFT_TOKEN is set in the environment");
     t
 }
 
@@ -401,6 +404,18 @@ mod tests {
             Some("s3cret"),
             &headers(&[(TOKEN_HEADER, "s3cret")])
         ));
+    }
+
+    /// Tests share the process and its token, and one that doesn't know it can
+    /// read it first (it sends a call to a peer): the value is the same.
+    #[test]
+    fn the_token_is_the_tests_own_whoever_reads_it_first() {
+        let sent = internal_headers();
+        let token = sent.iter().find(|(k, _)| k.as_str() == TOKEN_HEADER);
+        assert_eq!(
+            token.map(|(_, v)| v.as_bytes()),
+            Some(test_token().as_bytes())
+        );
     }
 
     /// What this broker sends a peer is what the peer's check accepts.

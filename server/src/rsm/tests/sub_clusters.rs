@@ -2467,8 +2467,19 @@ async fn the_overview_and_the_health_score_cover_every_sub_cluster() {
         assert!(n["applied"].as_u64().unwrap_or(0) > 0, "{n}");
     }
     for r in [&sub0[0].router, &sub1[0].router] {
-        let (s, h) = api(&**r, "GET", "/api/v1/status/health", Value::Null).await;
-        assert_eq!(s, 200, "{h}");
+        // On a busy machine a group can be between two leaders when it's asked.
+        let end = Instant::now() + Duration::from_secs(60);
+        let h = loop {
+            let (s, h) = api(&**r, "GET", "/api/v1/status/health", Value::Null).await;
+            assert_eq!(s, 200, "{h}");
+            let led = h["subClusters"]
+                .as_array()
+                .is_some_and(|a| a.iter().all(|s| s["leaderId"].is_u64()));
+            if led || Instant::now() > end {
+                break h;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
         let of = |sc: u64| {
             h["nodes"]
                 .as_array()
