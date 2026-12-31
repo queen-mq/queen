@@ -3,6 +3,29 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
+## 2.12.4 - 2026-12-31
+
+**A security fix: upgrade if your cluster uses keys or tokens.** Without a valid key or token the
+fault gives nothing, and where a broker runs without them, as it does by default, nobody gets more
+than they had.
+
+**Upgrading from 2.12.3: a rolling restart.** Nothing changes in the raft log, in the stored state or
+on the wire, and a cluster may run both while it rolls. The fault is closed when the last node runs
+2.12.4. Clients can stay as they are, those of 2.12.2 and those of 3.0.0 both work. The operator is
+2.12.3's, with the version moved.
+
+**Broker and proxy: a call can't get past the level of its key or token.** The level was read off the
+path as it came, and the broker decoded the path afterwards. So a call written with escaped letters
+could pass for one that asks less. Through the proxy, a key that may only read could delete a queue or
+a consumer group. At the broker, a read-write token could do the same without being an admin. All
+releases up to 2.12.3 have this fault. Now the path is written out before anything reads it, on the
+broker and in the proxy, and under the paths of the reads the proxy lets no write through. It reads
+`wait` and `timeout` of a pop as the broker does too: a waiting pop written another way didn't count
+in the limit on waiting calls. 3.0.0-rc.1 has these fixes.
+
+**Broker: the delete of an ephemeral queue is for the name you gave.** With a slash in the name,
+`trail/` deleted the queue `trail`, `rooms/7` deleted nothing, and both answered 200.
+
 ## 2.12.3 - 2026-12-11
 
 **Upgrading from 2.12.2: the broker needs nothing.** Its code is 2.12.2's with the version moved
