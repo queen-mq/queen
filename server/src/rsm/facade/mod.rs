@@ -1903,7 +1903,23 @@ pub trait Rsm: Send + Sync {
         EphHome::Here
     }
 
-    /// What a refusal named of a namespace's home ([`EphHome::Elsewhere`]):
+    /// Where ephemeral queue `queue` lives, when it is declared in a namespace
+    /// of another sub-cluster than this node's: asked for a request that
+    /// another sub-cluster relayed here without naming a namespace, and that
+    /// this one's own rows ([`Rsm::ephemeral_home`]) would serve. A group's rows
+    /// know the queues declared in it and no other, and the node that relayed
+    /// it went by a catalog copy that can be older than the declaration. So
+    /// the tenant's catalog is asked, as it is now. `None`: serve it here.
+    async fn ephemeral_declared_elsewhere(
+        &self,
+        _tenant: &str,
+        _queue: &str,
+    ) -> Option<crate::namespaces::WrongGroup> {
+        None
+    }
+
+    /// What a refusal named of a namespace's home ([`EphHome::Elsewhere`]), or
+    /// of a declared queue's ([`Rsm::ephemeral_declared_elsewhere`]):
     /// this node's catalog copy takes it, so its next ephemeral request goes
     /// there (an older placement never replaces a newer one). Nothing to
     /// learn without sub-clusters.

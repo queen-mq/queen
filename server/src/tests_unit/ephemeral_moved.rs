@@ -51,17 +51,34 @@ struct Scripted {
     home: EphHome,
     copy: Mutex<Option<Vec<String>>>,
     after: Option<Vec<String>>,
+    /// Where the tenant's catalog says the queue is declared, when that is
+    /// not this node's sub-cluster.
+    declared: Option<WrongGroup>,
     taught: Mutex<Vec<WrongGroup>>,
 }
 
 impl Scripted {
     fn new(home: EphHome, copy: Option<Vec<String>>, after: Option<Vec<String>>) -> Arc<Self> {
-        Arc::new(Scripted {
+        Arc::new(Self::plain(home, copy, after))
+    }
+
+    fn plain(home: EphHome, copy: Option<Vec<String>>, after: Option<Vec<String>>) -> Self {
+        Scripted {
             stub: NotReady::new(),
             home,
             copy: Mutex::new(copy),
             after,
+            declared: None,
             taught: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A node of the tenant's home, whose own rows know nothing of the queue:
+    /// the catalog has it declared at `at`.
+    fn home_of_another(at: WrongGroup) -> Arc<Self> {
+        Arc::new(Scripted {
+            declared: Some(at),
+            ..Self::plain(EphHome::Here, None, None)
         })
     }
 
@@ -115,6 +132,13 @@ impl Rsm for Scripted {
     }
     fn ephemeral_home(&self, _tenant: &str, _queue: &str, _namespace: Option<&str>) -> EphHome {
         self.home.clone()
+    }
+    async fn ephemeral_declared_elsewhere(
+        &self,
+        _tenant: &str,
+        _queue: &str,
+    ) -> Option<WrongGroup> {
+        self.declared.clone()
     }
     fn learn_placement(&self, _tenant: &str, at: &WrongGroup) {
         self.taught.lock().unwrap().push(at.clone());
@@ -340,4 +364,51 @@ async fn a_relay_the_old_home_refuses_goes_where_the_namespace_lives_now() {
     assert_eq!(held(&asker), 1, "served where the namespace lives now");
     assert_eq!(held(&left), 0, "the old home took nothing");
     assert_eq!(asker_rsm.taught(), vec![at]);
+}
+
+/// A queue declared in another sub-cluster a moment ago, in words the catalog
+/// has and the home's own rows do not.
+fn inbox_in(group: usize) -> WrongGroup {
+    WrongGroup {
+        queue: Some(QUEUE.into()),
+        ..ledger_in(group, 2)
+    }
+}
+
+/// A node whose catalog copy is older than the queue's declaration sends the
+/// push to the tenant's home. The home takes nothing and says where the queue
+/// is declared: the push goes there, and that is where a consumer finds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_for_a_queue_just_declared_elsewhere_is_not_taken_by_the_home() {
+    crate::peerclient::test_token();
+    let owner = node(Scripted::new(EphHome::Here, None, None));
+    let owner_url = serve(&owner).await;
+    let home = node(Scripted::home_of_another(inbox_in(1)));
+    let home_url = serve(&home).await;
+    let behind = Scripted::new(EphHome::Here, Some(vec![home_url]), Some(vec![owner_url]));
+    let at_client = node(behind.clone());
+
+    let (status, body) = push(&at_client, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(held(&home), 0, "acknowledged, and read by nobody");
+    assert_eq!(held(&at_client), 0);
+    assert_eq!(behind.taught(), vec![inbox_in(1)]);
+    let (status, body) = pop(&owner, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"].as_array().map(Vec::len), Some(1), "{body}");
+}
+
+/// The node that is behind is one of the sub-cluster the queue is declared
+/// in: refused by the home, it serves the push itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_behind_its_own_sub_clusters_declaration_serves_the_push_itself() {
+    crate::peerclient::test_token();
+    let home = node(Scripted::home_of_another(inbox_in(1)));
+    let home_url = serve(&home).await;
+    let owner = node(Scripted::new(EphHome::Here, Some(vec![home_url]), None));
+
+    let (status, body) = push(&owner, HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(held(&home), 0, "acknowledged, and read by nobody");
+    assert_eq!(held(&owner), 1);
 }

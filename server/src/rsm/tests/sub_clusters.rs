@@ -43,6 +43,7 @@ use super::retry::{api_until_answered, until_answered};
 mod absent;
 mod acks;
 mod default_home;
+mod eph_declared;
 mod limits;
 mod placed;
 mod pushes;
@@ -2719,14 +2720,25 @@ async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
             .all(|a| a.contains("18004") || a.contains("18005") || a.contains("18006")),
         "expected sub1 HTTP addrs, got {remote:?}"
     );
-    assert!(
-        sub1[0]
+    // The 201 does not wait for every node of sub1. One that has not applied
+    // the declaration yet sends the call to the home, which refuses it and
+    // says where the queue is, as `relay_to_namespace` does with it here.
+    let own = &sub1[0].router;
+    let mut addrs = own
+        .ephemeral_sub_cluster_addrs(TENANT, "eph-in-sc1", None)
+        .await;
+    if addrs.is_some() {
+        let at = sub0[0]
             .router
-            .ephemeral_sub_cluster_addrs(TENANT, "eph-in-sc1", None)
+            .ephemeral_declared_elsewhere(TENANT, "eph-in-sc1")
             .await
-            .is_none(),
-        "sub1 owns eph-in-sc1 locally"
-    );
+            .expect("the home refuses what it is sent for eph-in-sc1");
+        own.learn_placement(TENANT, &at);
+        addrs = own
+            .ephemeral_sub_cluster_addrs(TENANT, "eph-in-sc1", None)
+            .await;
+    }
+    assert_eq!(addrs, None, "sub1 owns eph-in-sc1 locally");
 
     close(sub0.into_iter().chain(sub1).collect()).await;
     let _ = std::fs::remove_dir_all(&root);

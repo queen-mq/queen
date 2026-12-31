@@ -77,6 +77,9 @@ use names::Named;
 /// the background: the stale copy keeps routing meanwhile).
 pub(super) const CATALOG_TTL: Duration = Duration::from_secs(10);
 
+/// The catalog's row of a declared ephemeral queue is this, then its name.
+const EPH_ROW: &str = "eph/";
+
 /// A transaction across namespaces that a sub-cluster of one node would
 /// take part in (PLAN_GROUPS_AND_MOVES.md, part 2).
 pub const SINGLE_NODE_CROSS_STEP: &str = "single_node_cross_step";
@@ -241,7 +244,7 @@ impl Catalog {
                 if let Some(r) = QueueRow::from_json(value) {
                     self.queues.insert(q.to_string(), r.namespace);
                 }
-            } else if let Some(q) = key.strip_prefix("eph/") {
+            } else if let Some(q) = key.strip_prefix(EPH_ROW) {
                 if let Some(r) = QueueRow::from_json(value) {
                     self.eph_queues.insert(q.to_string(), r.namespace);
                 }
@@ -487,6 +490,35 @@ impl Catalogs {
         self.learn_all(tenant, [w])
     }
 
+    /// [`Catalogs::learn`] for a refusal of an ephemeral request: the queue it
+    /// names, if it names one, is a declared ephemeral queue. In the default
+    /// namespace: one that is not declared (any more).
+    fn learn_ephemeral(&self, tenant: &str, w: &WrongGroup) {
+        let place = WrongGroup {
+            queue: None,
+            ..w.clone()
+        };
+        self.learn(tenant, &place);
+        let (Some(queue), Some(ns)) = (&w.queue, &w.namespace) else {
+            return;
+        };
+        let _w = self.writing();
+        let map = self.by_tenant.load();
+        let Some(cached) = map.get(tenant) else {
+            return;
+        };
+        let mut cat = cached.catalog.load_full();
+        let named = (!ns.is_empty()).then_some(ns);
+        if cat.eph_queues.get(queue) != named {
+            let rows = &mut Arc::make_mut(&mut cat).eph_queues;
+            match named {
+                Some(ns) => rows.insert(queue.clone(), ns.clone()),
+                None => rows.remove(queue),
+            };
+            cached.catalog.store(cat);
+        }
+    }
+
     /// [`Catalogs::learn`] for many refusals. The catalog is copied once for
     /// all of them, and not at all when they have nothing to teach: one move
     /// has many calls refused, and each message of a push on its own.
@@ -559,6 +591,34 @@ async fn read_catalog(d: &dyn Rsm, ctx: &ReqCtx) -> Result<Catalog, String> {
             _ => return Ok(cat),
         }
     }
+}
+
+/// Whether the catalog off group `d` has the row `eph/<queue>`: at the
+/// cluster's read index, as [`read_catalog`].
+async fn has_eph_row(d: &dyn Rsm, ctx: &ReqCtx, queue: &str) -> Result<bool, String> {
+    let key = format!("{EPH_ROW}{queue}");
+    let page = d
+        .kv_list(
+            ctx.clone(),
+            KvListReq {
+                namespace: CATALOG_KV_NS.to_string(),
+                // The first key with this prefix is the key itself, if it is
+                // there.
+                prefix: key.clone(),
+                after: None,
+                limit: Some(1),
+                keys_only: true,
+                include_expired: false,
+            },
+        )
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let v: Value = serde_json::from_str(&page).map_err(|e| e.to_string())?;
+    let first = v
+        .get("rows")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first());
+    Ok(first.is_some_and(|row| row.get("key").and_then(Value::as_str) == Some(key.as_str())))
 }
 
 // ---------------------------------------------------------------------------
@@ -2744,14 +2804,8 @@ impl GroupRouter {
                     // Fast local check: if this node's own sub-cluster already
                     // holds an active `EphConfig` row for `(tenant, queue)`,
                     // it owns this queue regardless of catalog cache age.
-                    if let Some(ctl) = self.group(view.me.sub_cluster).ephemeral_control() {
-                        if ctl
-                            .configs
-                            .iter()
-                            .any(|(t, q, _)| t == tenant && q == queue)
-                        {
-                            return None;
-                        }
+                    if self.declares_ephemeral(view.me.sub_cluster, tenant, queue) {
+                        return None;
                     }
                     // On a node of the tenant's default group, refreshing the
                     // catalog is a local read, so a newly declared ephemeral
@@ -2772,6 +2826,66 @@ impl GroupRouter {
         // nobody, and not served. Until 2026-12-25 this node took it for its
         // own, and what it took in found no consumer.
         Some(view.copy().http_addrs_of(g))
+    }
+
+    /// Whether group `g`'s own rows have the declaration of ephemeral queue
+    /// `queue`.
+    fn declares_ephemeral(&self, g: usize, tenant: &str, queue: &str) -> bool {
+        self.group(g).ephemeral_control().is_some_and(|ctl| {
+            ctl.configs
+                .iter()
+                .any(|(t, q, _)| t == tenant && q == queue)
+        })
+    }
+
+    /// [`crate::rsm::facade::Rsm::ephemeral_declared_elsewhere`].
+    ///
+    /// Until 2026-12-31 this was not asked. A queue just declared in a
+    /// namespace of another sub-cluster is unknown to a node whose copy is
+    /// older (up to 10 s), and to a follower of its own sub-cluster that has
+    /// not applied the declaration yet. That node sent a push to the tenant's
+    /// home, and the home, whose rows did not know the queue either, took the
+    /// message into its rings: acknowledged, and read by nobody.
+    pub(super) async fn ephemeral_declared_elsewhere_impl(
+        &self,
+        tenant: &str,
+        queue: &str,
+    ) -> Option<WrongGroup> {
+        let view = self.cluster.as_ref()?;
+        if !self.namespaces_on() || self.declares_ephemeral(view.me.sub_cluster, tenant, queue) {
+            return None;
+        }
+        let ctx = ReqCtx::new(
+            tenant,
+            crate::rsm::facade::Deadline::after(Duration::from_secs(3)),
+        );
+        // Most calls that come here are for an inbox nobody declared, at the
+        // tenant's home: one row answers for them, whatever the catalog holds.
+        let home = self.default_group(tenant);
+        if self.is_local(home)
+            && matches!(
+                has_eph_row(&*self.group(home), &ctx, queue).await,
+                Ok(false)
+            )
+        {
+            return None;
+        }
+        let cat = self.reload_catalog(&ctx).await;
+        let ns = cat.eph_home(queue);
+        let g = self.group_of_ns(&cat, tenant, ns);
+        if self.is_local(g) {
+            return None;
+        }
+        let known = g != UNKNOWN;
+        Some(WrongGroup {
+            // A sub-cluster this node has no way to yet: the caller reads the
+            // catalog itself.
+            group: if known { g } else { home },
+            namespace: Some(ns.to_string()),
+            queue: Some(queue.to_string()),
+            placed: known,
+            version: cat.versions.get(ns).copied(),
+        })
     }
 
     /// What this node's own sub-cluster's rows say of ephemeral queue
@@ -2812,7 +2926,7 @@ impl GroupRouter {
             return;
         }
         if at.placed {
-            self.catalogs.learn(tenant, at);
+            self.catalogs.learn_ephemeral(tenant, at);
         } else {
             self.catalogs.forget(tenant);
         }

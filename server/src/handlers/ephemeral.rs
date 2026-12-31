@@ -530,6 +530,11 @@ async fn relay_to_namespace(
 ///   the namespace is ([`wrong_sub_cluster`]), never relayed again (two
 ///   sub-clusters that disagree for a moment would bounce it); this node's
 ///   own client's request goes there, and the copy learns it.
+/// - Relayed here from another sub-cluster, for a queue these rows do not know
+///   and with no namespace named: the relaying node may not know yet where the
+///   queue was declared, so the catalog is asked
+///   ([`Rsm::ephemeral_declared_elsewhere`](crate::rsm::facade::Rsm)), and the
+///   request is refused in the same words when that is not here.
 #[allow(clippy::too_many_arguments)]
 async fn not_served_here(
     st: &AppState,
@@ -545,6 +550,15 @@ async fn not_served_here(
     deadline_ms: u64,
 ) -> Option<Response> {
     match st.rsm.ephemeral_home(tenant, queue, namespace) {
+        // Relayed inside this sub-cluster: the node that did it has asked.
+        EphHome::Here
+            if namespace.is_none()
+                && !is_forwarded(inbound)
+                && crate::peerclient::sub_cluster_forwarded(inbound) =>
+        {
+            let at = st.rsm.ephemeral_declared_elsewhere(tenant, queue).await?;
+            Some(wrong_sub_cluster(&at))
+        }
         EphHome::Here => None,
         EphHome::Pausing => push.then(namespace_pausing),
         EphHome::Elsewhere { at, addrs } => {

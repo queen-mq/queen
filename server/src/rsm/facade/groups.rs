@@ -1371,6 +1371,14 @@ impl Rsm for GroupRouter {
         self.ephemeral_home_impl(tenant, queue, namespace)
     }
 
+    async fn ephemeral_declared_elsewhere(
+        &self,
+        tenant: &str,
+        queue: &str,
+    ) -> Option<crate::namespaces::WrongGroup> {
+        self.ephemeral_declared_elsewhere_impl(tenant, queue).await
+    }
+
     fn learn_placement(&self, tenant: &str, at: &crate::namespaces::WrongGroup) {
         self.learn_placement_impl(tenant, at);
     }
