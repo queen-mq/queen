@@ -14,13 +14,13 @@
   <a title="Releases" target="_blank" href="https://github.com/queen-mq/queen/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/queen-mq/queen?style=flat-square&color=9CF"></a>
   <a title="JavaScript" target="_blank" href="https://www.npmjs.com/package/queen-mq"><img alt="npm" src="https://img.shields.io/npm/v/queen-mq?label=npm&logo=npm&style=flat-square"></a>
   <a title="Python" target="_blank" href="https://pypi.org/project/queen-mq/"><img alt="PyPI" src="https://img.shields.io/pypi/v/queen-mq?label=pypi&logo=pypi&style=flat-square"></a>
-  <a title="Go" target="_blank" href="https://pkg.go.dev/github.com/smartpricing/queen/clients/client-go/v2"><img alt="Go Reference" src="https://img.shields.io/badge/go-reference-007D9C?logo=go&style=flat-square"></a>
+  <a title="Go" target="_blank" href="https://pkg.go.dev/github.com/smartpricing/queen/clients/client-go/v3"><img alt="Go Reference" src="https://img.shields.io/badge/go-reference-007D9C?logo=go&style=flat-square"></a>
   <a title="Rust" target="_blank" href="https://crates.io/crates/queen-mq"><img alt="Crate" src="https://img.shields.io/crates/v/queen-mq?label=rust&logo=rust&style=flat-square"></a>
   <a title="PHP" target="_blank" href="https://packagist.org/packages/queen-mq/php-client"><img alt="Packagist" src="https://img.shields.io/packagist/v/queen-mq/php-client?label=packagist&logo=packagist&style=flat-square"></a>
   <a title="Apache 2.0" target="_blank" href="https://github.com/queen-mq/queen/blob/master/LICENSE.md"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square"></a>
   <br>
   <a title="Container image" target="_blank" href="https://github.com/queen-mq/queen/pkgs/container/queen"><img alt="Container image" src="https://img.shields.io/badge/ghcr.io-queen--mq%2Fqueen-2496ED?logo=docker&style=flat-square"></a>
-  <a title="Jepsen" target="_blank" href="https://queenmq.com/benchmarks/jepsen/"><img alt="1,006 Jepsen tests passed" src="https://img.shields.io/badge/jepsen-1%2C006%20passed-brightgreen?style=flat-square"></a>
+  <a title="Jepsen" target="_blank" href="https://queenmq.com/benchmarks/jepsen/"><img alt="1,206 Jepsen tests passed" src="https://img.shields.io/badge/jepsen-1%2C206%20passed-brightgreen?style=flat-square"></a>
   <a title="GitHub Pull Requests" target="_blank" href="https://github.com/queen-mq/queen/pulls"><img alt="Closed Pull Requests" src="https://img.shields.io/github/issues-pr-closed/queen-mq/queen.svg?style=flat-square&color=FF9966"></a>
   <a title="GitHub Commits" target="_blank" href="https://github.com/queen-mq/queen/commits/master"><img alt="Monthly Commit Activity" src="https://img.shields.io/github/commit-activity/m/queen-mq/queen.svg?style=flat-square"></a>
   <a title="Last Commit" target="_blank" href="https://github.com/queen-mq/queen/commits/master"><img alt="Last Commit" src="https://img.shields.io/github/last-commit/queen-mq/queen.svg?style=flat-square&color=FF9900"></a>
@@ -66,14 +66,18 @@ All in **one log**. So it's also **a full broker**: multiple consumer groups and
 
 **One Rust binary, replicated with Raft**, Apache-2.0. Nothing else to deploy.
 
-**Proof:** [1,006 Jepsen tests passed](https://queenmq.com/benchmarks/jepsen/) (our own suite built with the Jepsen library) · [3M msg/s](https://queenmq.com/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages) on three nodes across 10 million partitions · [48.9M msg/s](https://queenmq.com/benchmarks/sub-clusters/) for 70 minutes on sixty. Every write is fsynced on two nodes before it's confirmed. Running in production at [Smartness](https://www.smartness.com/en).
+**Proof:** [1,206 Jepsen tests passed](https://queenmq.com/benchmarks/jepsen/) (our own suite built with the Jepsen library) · [3M msg/s](https://queenmq.com/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages) on three nodes across 10 million partitions · [48.9M msg/s](https://queenmq.com/benchmarks/sub-clusters/) for 70 minutes on sixty. Every write is fsynced on two nodes before it's confirmed. Running in production at [Smartness](https://www.smartness.com/en).
 
 Why we built it: head-of-line blocking in Kafka led to a Postgres poller, then a broker in C++, and
 finally this Rust broker with its own on-disk log. [Read the story](https://queenmq.com/introduction/why/).
 
 <div align="center">
 
-<img src="assets/console-overview.png" alt="The QueenMQ console's Overview: a three-node cluster with 10.4 million partitions and 4.26 billion messages stored, taking about 1.15 million messages a second" width="820">
+<img src="assets/console-60-brokers.png" alt="The QueenMQ console's Overview: 60 of 60 nodes are voting, 48,500,068 messages a second come in and 48,499,697 are acked, in 200,000,000 partitions, with 43,920,604,300 messages stored" width="820">
+
+<sub>**48.5 million messages a second** on 60 brokers, in 20 sub-clusters of three: 200 million
+partitions, 43.9 billion messages stored. A pre-release build of 3.0, 65 minutes into
+[its run](https://queenmq.com/benchmarks/sub-clusters/).</sub>
 
 </div>
 
@@ -207,12 +211,17 @@ cluster to try on your laptop: [Scale out with sub-clusters](https://queenmq.com
 
 ## Version
 
+**3.0.0-rc.1 is the newest version, ready to try.** It's the release candidate of 3.0.0, and every
+command on this page runs it. **For production, use 2.12.3** until 3.0.0 is out. Found something
+wrong? [Open an issue](https://github.com/queen-mq/queen/issues).
+
 Each release is on [GitHub Releases](https://github.com/queen-mq/queen/releases) and in the
 [changelog](https://queenmq.com/reference/changelog/). The broker ships as one image,
-`ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64, and `latest` is the current release.
-The clients are versioned on their own, on the registry of their language.
+`ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64, and `latest` is the version for production, 2.12.3 today.
+The clients are versioned on their own, on the registry of their language: 3.0.0 works with a broker
+of 3.0 and of 2.12.
 
-Version 3.0.0 brings sub-clusters. A cluster on 2.12 upgrades to it one node at a time, keeps its
+3.0 brings sub-clusters. A cluster on 2.12 upgrades to it one node at a time, keeps its
 data, and works as before until you add one. The way back stays open until every node runs the new
 release: see [upgrades](https://queenmq.com/manage/upgrades-monitoring/). Version 2.0.0 (2026-10-03)
 replaced the PostgreSQL storage of 1.x with QueenMQ's own log, and 1.x gets no more security fixes.
@@ -223,7 +232,7 @@ replaced the PostgreSQL storage of 1.x with QueenMQ's own log, and 1.x gets no m
 
 - [JavaScript and TypeScript](https://www.npmjs.com/package/queen-mq): `npm install queen-mq`
 - [Python](https://pypi.org/project/queen-mq/): `pip install queen-mq`
-- [Go](https://pkg.go.dev/github.com/smartpricing/queen/clients/client-go/v2): `go get github.com/smartpricing/queen/clients/client-go/v2`
+- [Go](https://pkg.go.dev/github.com/smartpricing/queen/clients/client-go/v3): `go get github.com/smartpricing/queen/clients/client-go/v3`
 - [Rust](https://crates.io/crates/queen-mq): `cargo add queen-mq`
 - [PHP and Laravel](https://packagist.org/packages/queen-mq/php-client): `composer require queen-mq/php-client`
 - [C++](clients/client-cpp/README.md): one header, `queen_client.hpp`
@@ -258,7 +267,7 @@ queenctl cluster status        # every sub-cluster, its leader and its load
 ```
 
 Binaries for Linux, macOS and Windows are on [GitHub Releases](https://github.com/queen-mq/queen/releases),
-or `go install github.com/smartpricing/queen/clients/client-cli/v2/cmd/queenctl@latest`. See
+or `go install github.com/smartpricing/queen/clients/client-cli/v3/cmd/queenctl@latest`. See
 [its README](clients/client-cli/README.md).
 
 ---
@@ -320,7 +329,7 @@ The image is `ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64. To try Q
 settings:
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.1
 ```
 
 Without a volume, the data lives inside the container and is gone when the container is removed.
@@ -329,7 +338,7 @@ For a small production, one node with its data on a volume:
 ```bash
 docker run -d --name queen --restart unless-stopped --stop-timeout 60 \
   -p 6632:6632 -v /var/lib/queen:/var/lib/queen/raft \
-  ghcr.io/queen-mq/queen:3.0.0
+  ghcr.io/queen-mq/queen:3.0.0-rc.1
 ```
 
 Out of the box a node checks nobody: keep port 6632 on a private network, or turn on the
@@ -358,7 +367,7 @@ metadata:
   name: queen
   namespace: queen
 spec:
-  version: "3.0.0"
+  version: "3.0.0-rc.1"
   replicas: 3
   secretName: queen
   storage:
@@ -408,7 +417,7 @@ every step, and more, in the language you pick. Every snippet, here and on the s
 ### 1. Run a node
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.1
 npm install queen-mq
 ```
 
@@ -572,7 +581,7 @@ Full details: [queenmq.com/benchmarks](https://queenmq.com/benchmarks/)
 ## Proven
 
 - Running in production at [Smartness](https://www.smartness.com/en).
-- [1,006 Jepsen tests](https://queenmq.com/benchmarks/jepsen/) (our own suite built with the Jepsen library) passed for 3.0, 429 of them on clusters with several leaders: no acknowledged message lost, no overlapping leases, no transaction applied in one sub-cluster and not in the other.
+- [1,206 Jepsen tests](https://queenmq.com/benchmarks/jepsen/) (our own suite built with the Jepsen library) passed for 3.0, 531 of them on clusters with several leaders: no acknowledged message lost, no overlapping leases, no transaction applied in one sub-cluster and not in the other.
 - Written in Rust, open source under Apache-2.0.
 
 ---

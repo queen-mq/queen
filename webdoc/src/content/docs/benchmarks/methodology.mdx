@@ -310,6 +310,7 @@ txn/deploy.sh && txn/grid.sh && report/report.py --txn runs/txn/*/*
 | Folder under `benchmark-queen/` | What it holds |
 |---|---|
 | `2026-12-28-sub-clusters/` | the 3.0 runs on 3 to 60 brokers: the result of every sub-cluster, the load of every minute, the settings, and the crossing transactions |
+| `2026-12-30-jepsen-full/` | Jepsen on the code of 3.0.0-rc.1: 1,110 tests, then 96 of them again, each with its arguments, verdict and results |
 | `2026-12-28-jepsen-30/` | Jepsen on the code of 3.0: 1,006 tests and 36 repeats, each with its arguments, verdict and results |
 | `2026-10-15-bytes-per-msg/` | QueenMQ 2.4 on the GCP nodes: the 3,000,000 msg/s and 1 KB matrices (`runs/gcp/fm3-*`, `f1k-*`), the ceiling (`fxc-*`), the A/B against 2.3.0, the scripts that made the VMs, and the measurement of what each message writes |
 | `2026-10-12-three-node-new-forms/` | QueenMQ's harness for the GCP runs and QueenMQ 2.4's points of 2026-10-16 (`runs/a24-*`); the 2.3.0 runs: `README.md`, `NIGHT.md`, the DigitalOcean matrix rows (`runs/grid-final.jsonl`), 2.2.0 on the same machines, the transactions, and the probes that found each stall |

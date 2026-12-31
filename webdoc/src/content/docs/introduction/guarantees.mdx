@@ -149,7 +149,7 @@ When a broker promises "all or nothing," that promise only counts when things br
 | Timers | Fires at most once, never after a successful cancel, and never earlier than its scheduled delay. |
 | Every confirmed write (except the two cases below) | Survives `kill -9` and power loss. |
 
-On the code of 3.0 we ran 1,006 tests on 84 machines. 241 of them ran on clusters with sub-clusters, and in 229 of those namespaces moved while nodes were killed, cut off or paused. 1,004 were valid at their first run. The other two led to one fix in the broker and one in a test, and 36 repeats of those tests and their neighbors were all valid. Every campaign, every fault and every bug those runs caught is on [Jepsen](/benchmarks/jepsen/).
+On the code of 3.0.0-rc.1 we ran 1,206 tests on 112 machines, and all were valid. 334 of them ran on clusters with sub-clusters, and in 320 of those namespaces moved while nodes were killed, cut off or paused. Every campaign, every fault and every bug those runs caught is on [Jepsen](/benchmarks/jepsen/).
 
 <Why>Claims like "exactly once" and "zero data loss" are easy to write and hard to keep. Killing, partitioning, and pausing real nodes while checking every recorded history is the only reliable way we know to verify them.</Why>
 

@@ -9,11 +9,12 @@
  * tests that were run (`matrix/rig<n>-all<n>.txt`) and what they said
  * (`saved/all.txt`).
  *
- * The list in the repository is of the last campaign before 3.0, 28 December,
- * 3.0.0-smartness-alpha-5.
+ * The list in the repository is of the campaign of 3.0.0-rc.1, in the night to
+ * 31 December. A part that ran again on a later commit has its own lists
+ * (`matrix2/`, `saved2/`), and each of its tests is one more ring.
  */
 
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WEBDOC } from "./lib/source.mjs";
 
@@ -23,26 +24,11 @@ if (!from) {
   process.exit(1);
 }
 
-/**
- * The page says that every test held, so one that did not stops this script.
- * These two did not hold in the campaign above. Both faults are fixed
- * (9fe8f1099, 4e7d471cb) and both tests held in every repeat since. Empty this
- * list for the release: its campaign has to hold without it.
- */
-const FIXED = ["mv-eph-kill", "ns-pipe-lz-kill"];
-
-/**
- * The upgrade tests of the campaign above upgraded nothing: every broker
- * started on the new release (benchmarks/jepsen.mdx tells it). They ran under
- * load alone, and the page counts them so. Set this to false for the release:
- * its campaign has to upgrade for real.
- */
-const UPGRADED_NOTHING = true;
-
 /** The faults, by the name the page gives them. */
 const GROUPS = [
   ["Broker killed", /^(kill|snap-kill|pause-kill|part-kill)$/],
   ["Queues moved during faults", /^move/],
+  ["Sub-clusters turned on", /^switch/],
   ["Network cut or lossy", /^(partition|bridge|packet)$/],
   ["Leader lost or deaf", /^(leader-deaf|group-quorum|group-leader)$/],
   ["Load only", /^none$/],
@@ -56,26 +42,21 @@ const GROUPS = [
 ];
 
 const rows = [];
-for (const file of readdirSync(join(from, "matrix"))) {
-  if (!/^rig\d+-all\d\.txt$/.test(file)) continue;
-  for (const line of readFileSync(join(from, "matrix", file), "utf8").split("\n")) {
-    if (!line.trim() || line.startsWith("#")) continue;
-    const option = (name) => (line.match(new RegExp(`--${name} (\\S+)`)) ?? [])[1] ?? "";
-    const fault = option("nemesis");
-    rows.push({
-      name: line.trim().split(/\s+/)[0],
-      workload: option("workload"),
-      fault: fault === "upgrade" && UPGRADED_NOTHING ? "none" : fault,
-    });
+for (const [lists, verdicts, again] of [["matrix", "saved", ""], ["matrix2", "saved2", "-again"]]) {
+  if (again && !existsSync(join(from, lists))) continue;
+  const said = readFileSync(join(from, verdicts, "all.txt"), "utf8");
+  for (const file of readdirSync(join(from, lists))) {
+    if (!/^rig\d+-all\d\.txt$/.test(file)) continue;
+    for (const line of readFileSync(join(from, lists, file), "utf8").split("\n")) {
+      if (!line.trim() || line.startsWith("#")) continue;
+      const option = (name) => (line.match(new RegExp(`--${name} (\\S+)`)) ?? [])[1] ?? "";
+      const name = line.trim().split(/\s+/)[0];
+      // The page says that every test held.
+      if (!said.includes(` ${name}: valid `)) throw new Error(`did not hold: ${name}`);
+      rows.push({ name: name + again, workload: option("workload"), fault: option("nemesis") });
+    }
   }
 }
-
-const bad = readFileSync(join(from, "saved", "all.txt"), "utf8")
-  .split("\n")
-  .filter((line) => /INVALID/.test(line))
-  .map((line) => line.split(/\s+/)[2].replace(":", ""))
-  .filter((name) => !FIXED.includes(name));
-if (bad.length) throw new Error(`did not hold: ${bad.join(" ")}`);
 
 const groups = GROUPS.map(([name, faults]) => ({
   name,

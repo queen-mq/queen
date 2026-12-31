@@ -15,7 +15,7 @@ description: "Every HTTP route the broker registers, with its access level and w
       - server/src/handlers/*.rs (Tenant extension)
 */}
 
-QueenMQ's broker serves **141 method + path pairs**. Every row below is read out of the router, the group router and the generic adapter behind it, and the authorization table at build time. `any-role` takes a token of any of the four roles, a write-only one too.
+QueenMQ's broker serves **140 method + path pairs**. Every row below is read out of the router, the group router and the generic adapter behind it, and the authorization table at build time. `any-role` takes a token of any of the four roles, a write-only one too.
 
 ### Message plane
 
@@ -87,8 +87,8 @@ QueenMQ's broker serves **141 method + path pairs**. Every row below is read out
 | `GET` | `/api/v1/analytics/queue-ops` | read-only | yes |
 | `GET` | `/api/v1/analytics/queue-parked-replicas` | read-only | yes |
 | `GET` | `/api/v1/analytics/retention` | read-only | yes |
-| `GET` | `/api/v1/analytics/system-metrics` | read-only | no |
-| `GET` | `/api/v1/analytics/worker-metrics` | read-only | no |
+| `GET` | `/api/v1/analytics/system-metrics` | read-only | yes |
+| `GET` | `/api/v1/analytics/worker-metrics` | read-only | yes |
 | `GET` | `/api/v1/analytics/workload` | read-only | yes |
 | `POST` | `/api/v1/stats/refresh` | admin | no |
 | `GET` | `/api/v1/status` | read-only | yes |
@@ -145,7 +145,6 @@ QueenMQ's broker serves **141 method + path pairs**. Every row below is read out
 | `POST` | `/api/v1/ephemeral/configure` | read-write | yes |
 | `GET` | `/api/v1/ephemeral/pop` | read-write | yes |
 | `POST` | `/api/v1/ephemeral/push` | write-only | yes |
-| `DELETE` | `/api/v1/ephemeral/queue/:_` | read-write | yes |
 | `DELETE` | `/api/v1/ephemeral/queue/:queue` | read-write | yes |
 | `GET` | `/api/v1/ephemeral/queues` | read-only | yes |
 | `GET` | `/api/v1/ephemeral/queues/:queue/depth` | read-only | yes |
@@ -243,4 +242,4 @@ QueenMQ's broker serves **141 method + path pairs**. Every row below is read out
 | --- | --- | --- | --- |
 | `POST` | `/api/v1/kafka/_txn/stage` | read-write | no |
 
-95 of these handlers resolve a tenant from the request; 39 `/api/v1/*` routes do not and are therefore cell-wide reads or operator surfaces.
+96 of these handlers resolve a tenant from the request; 37 `/api/v1/*` routes do not and are therefore cell-wide reads or operator surfaces.

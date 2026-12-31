@@ -57,13 +57,11 @@ A million messages a second is worth nothing if one of them can go missing. We c
 Jepsen: a fresh cluster for every test, clients driving the native API as hard as they can, a
 nemesis that kills, pauses, partitions, skews clocks and cuts power, and checkers that read the
 whole history afterwards looking for a message lost, delivered twice, acked twice or seen out of
-order. The latest campaign, on 2026-12-28 and 29, ran the whole suite on the code of 3.0: 1,006
-tests, 241 of them on a cluster of two [sub-clusters](/manage/sub-clusters/), most with namespaces
-moving from one to the other under load. 1,004 were valid at their first run. One of the other two
-found the last bug [below](#what-the-tests-found), the other a mistake in the test itself. Both are
-fixed, and 36 runs on the fixed code, of these two tests and the ones closest to them, were all
-valid. That is evidence, not proof. Jepsen finds bugs and cannot show there are none, and further
-down are the bugs it found since QueenMQ 2.0.
+order. The latest campaign, in the night to 2026-12-31, ran the whole suite on the code of
+3.0.0-rc.1: 1,206 tests, 334 of them on a cluster of two [sub-clusters](/manage/sub-clusters/), most
+with namespaces moving from one to the other under load. All 1,206 were valid. That is evidence, not
+proof. Jepsen finds bugs and cannot show there are none, and further down are [the
+bugs](#what-the-tests-found) it found since QueenMQ 2.0.
 
 ## How a test runs
 
@@ -187,6 +185,7 @@ nothing, by a [mistake of ours](#what-the-tests-found).
 | 2.9.0 | 2026-11-16 and 17 | `4b641a866`, the server code of 2.9.0-beta.3; its five reruns ran `72d5e6360`, the code of 2.9.0, which adds the ephemeral fix below | 568: every workload of the harness, 35 of them, the standby failovers (58), power loss (60), several raft groups (16), several tenants (18), the Kafka facade (30), the embedded proxy (10) and the binary wire forms (18) among them | 568 valid: 561 at their first run; four ephemeral tests on the fix below and a seek test on a fixed test; two with three wrong answers under clock jumps counted, not judged |
 | 2.10.0, 2.11.0 and 2.12.0 | 2026-11-19 and 20, 11-26 and 27, 12-01 and 02 | `b0d3a5c67`, `04541a304` and `1b0a7ab1c`, each before the last commits of its release | 568 each: the tests of the 2.9.0 campaign; then 59 of them on 2.10.0 itself (`930578e2b`) | all valid; in the 2.12.0 campaign the S3 sink under kills ran twice, because its bucket was missing the first time. The [release notes](/reference/changelog/) say what came after each build |
 | 3.0 | 2026-12-28 and 29 | `20836b19c`, the code of 3.0 before its release; the 36 repeats ran it with the ephemeral fix below | 1,006: every workload of the harness, 37 of them; 577 on one group of nodes, 241 on two sub-clusters (229 with namespaces moving between them, 56 of these with the tenant's home as well), 188 with a raft group for each of two namespaces; the standby failovers (58) and power loss (112) among them | 1,004 valid at their first run; an ephemeral test found the last bug below, and a pipeline test had stopped reading too early. 36 of 36 repeats valid |
+| 3.0.0-rc.1 | 2026-12-30 and 31 | `98069e5f9`, then `61c612f85` with the last change to moves; the release has one change more, to the delete of an ephemeral queue whose name has a slash | 1,110: the 1,006 of the campaign before, with 9 that now upgrade from 2.12.3 for real; 96 that turn a plain cluster into sub-cluster 0 under load; and 8 repeats of the four tests that had failed last. Then 96 again on the second commit: every test that moves a tenant's home (56), 11 with Kafka clients, 22 that stop a move at one of its steps, 7 with placed namespaces | 1,206 valid, all at their first run |
 
 The unknown of 2026-10-02 is W9 under bridge partitions. After the last heal, a follower's pops
 kept timing out for about 90 seconds although it had caught up, so the final reads did not finish
@@ -353,7 +352,7 @@ checkers now count that answer under clock faults instead of failing the run, an
 histories, checked again, are valid. Every verdict, the reruns and the second checks are in
 `benchmark-queen/2026-11-16-jepsen-29/`.
 
-The 3.0 campaign ran every test the harness has, on twelve rigs of a control and six nodes each,
+The first campaign of 3.0 ran every test the harness has, on twelve rigs of a control and six nodes each,
 from 2026-12-28 22:55 to 2026-12-29 07:33 UTC: 102 hours of tests. 577 of them run on one group of
 nodes, the only cluster 2.x had, and all of these were valid at their first run. The other 429 test what 3.0 adds. In 229 the clients push, pop, commit and read while
 their namespaces move between two sub-clusters, with kills, power loss, partitions, pauses and
@@ -362,6 +361,12 @@ answer and was stored twice, 1 push of 27,440: the last bug below. The other cou
 as lost that were still waiting, a mistake of ours told further down. On the fixed code the first
 ran 8 more times, the second 6, and the tests closest to them 22 times: all 36 valid. Every verdict
 is in `benchmark-queen/2026-12-28-jepsen-30/`.
+
+The campaign of 3.0.0-rc.1 ran on sixteen rigs of the same size, 112 machines, from 2026-12-30 22:30
+to 2026-12-31 05:45 UTC, and its second part until 06:32. The clients made 46.6 million calls. 98 tests turn a plain cluster into
+sub-cluster 0, one node after the other, while the clients work and nodes are killed, paused or cut
+off. In 320 namespaces move between two sub-clusters. No node stopped by itself outside the tests
+that damage its files. Every verdict is in `benchmark-queen/2026-12-30-jepsen-full/`.
 
 ## What the tests found
 
@@ -469,7 +474,8 @@ in each were written to upgrade the cluster while the clients work: every node s
 previous release, then they restart on the new one, one at a time. The check that decides which
 release a node starts with looked for the fault's name in the wrong place, so every node started on
 the new one and nothing was left to upgrade. The nine remain valid tests of the new release, six of
-them with a standby's failover, but no Jepsen test has covered an upgrade yet. The upgrades to 2.4,
+them with a standby's failover. In the campaign of 3.0.0-rc.1 all nine upgrade the nodes from
+2.12.3 while the clients work, one of them four nodes of five, and all were valid. The upgrades to 2.4,
 2.5, 2.6 and 2.7 ran under load with scripts of our own, next to the campaigns above. For 3.0 there
 is [one roll of three nodes](/manage/upgrades-monitoring/#upgrade-one-node-at-a-time) from 2.12.2,
 with a client pushing ten messages a second.
@@ -495,13 +501,11 @@ list it under clocks): a leader that takes over with its clock minutes ahead for
 kept for retries, so a transaction a node relayed during the change runs again and is refused (its
 ack was made already, or its push is already there), and the client is told it rolled back
 although its first run committed. Nothing is lost or committed twice. Losing a majority of the
-disks for good can lose acknowledged writes, since raft survives the loss of a minority. The full
-campaign, standby failovers included, last ran on `20836b19c`, before the ephemeral fix, which the
-36 repeats ran. No test sets a completed retention above its queue's
+disks for good can lose acknowledged writes, since raft survives the loss of a minority. No test sets a completed retention above its queue's
 dedup window, so none of them checks the rule of 2.2.0 by which a queue's completed retention no
 longer extends how long a push keeps its row. A standby's failover has its own workload since
 2026-10-08, and since the 2.9.0 campaign it also runs on a seeded standby, but two clusters in
-different places weren't part of it. No test covers a rolling upgrade.
+different places weren't part of it. The upgrade tests start from 2.12.3 only.
 
 What each API guarantees, written for the developer using it, is on
 [guarantees](/introduction/guarantees/).

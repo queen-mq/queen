@@ -67,22 +67,24 @@ When both namespaces live in the same sub-cluster, every call works as if they w
 | Transaction | Commits in both or in neither. [What it can't carry](/architecture/sub-clusters/#a-transaction-across-two-sub-clusters) is a short list. |
 | Push to several queues, ack of messages from several queues | Each sub-cluster stores its own part. If one can't answer, the call returns 503 and the other part may be stored: send it again with the same `transactionId`s. |
 | Lists and searches | One merged list. If a sub-cluster doesn't answer, the list says `"incomplete": true`. |
-| A timers call or a KV call over several namespaces, a [feed](/writing-applications/streams/) over several queues | Rejected with `cross_namespace`. Send one call per namespace, or put the timers and the KV writes in a transaction. |
+| A timers call or a KV call over several namespaces, a [feed](/writing-applications/streams/) over several queues or a pattern | Rejected with `cross_namespace`. Send one call per namespace, or put the timers and the KV writes in a transaction. |
 | A [reading queue](/writing-applications/routing/), a `link`, a stream | The source queue and the target queue must live in the same sub-cluster. A reading queue is rejected with `source_not_found`, a `link` with `cross_step_unsupported`. |
 
 ## Save a hop
 
-Every node accepts every call and forwards it to the right sub-cluster, so clients need no change. If you want to skip that hop, set the client's load balancing strategy to `namespace`: it reads the map of namespaces from the broker and sends each call straight to a node that holds the data.
+Every node accepts every call and forwards it to the right sub-cluster. The clients of 3.0 skip that hop by themselves: they read the map of namespaces from the broker and send each call straight to a node that holds the data. This load balancing strategy is called `namespace`, and it's the default in every client but PHP.
+
+A client sends a call to an address of the map only after that address has answered it once. Until then, and for a call it can't place, it uses the URLs you gave it. On a cluster without sub-clusters, and behind the proxy, it works as `affinity` does.
+
+In PHP each web request is a new process that would have to read the map again, so there you turn it on: `loadBalancingStrategy: 'namespace'`. To turn it off in another client, name the strategy you want:
 
 | Client | Setting |
 | --- | --- |
-| JavaScript, PHP | `loadBalancingStrategy: 'namespace'` |
-| Python | `load_balancing_strategy="namespace"` |
-| Go | `LoadBalancingStrategy: "namespace"` |
-| Rust | `LoadBalancingStrategy::Namespace` |
-| C++ | `load_balancing_strategy = "namespace"` |
-
-The default stays `affinity`. A client that can't place a call sends it to any node, as before.
+| JavaScript | `loadBalancingStrategy: 'affinity'` |
+| Python | `load_balancing_strategy="affinity"` |
+| Go | `LoadBalancingStrategy: "affinity"` |
+| Rust | `Strategy::Affinity` |
+| C++ | `load_balancing_strategy = "affinity"` |
 
 ## Traps
 

@@ -494,23 +494,18 @@ response:
 - A commit says `"groups": 2`, the number of sub-clusters that took part. The results are in the
   same order. A result with `"pending": true` belongs to a part that has committed and that its
   sub-cluster is still applying.
-- A lost KV condition and a duplicate have the reason `cross_vote_no`, and the body has no
-  `failedIndex`, `kvReason`, `version` or `value`. A lost lease is `rejected_ack`, as always.
+- A rollback says what one sub-cluster would say: the same status, `reason` and words, and for a lost
+  KV condition `failedIndex` in your own transaction, `kvReason`, `version` and `value`. When both
+  parts can't commit, you get the reason that one sub-cluster would come to first.
 
 | `reason` or `code` | HTTP | When | What to do |
 |---|---|---|---|
-| `cross_vote_no` | 200 | One part can't commit. `error` starts with the cause: `duplicate`, `kv_precondition`, or `cross_step_too_large` for a part over 1 MiB (`QUEEN_CROSS_STEP_PART_MAX_BYTES`). | What the cause asks for in [the table above](#rollback-reasons). |
+| `cross_step_too_large` | 200 | One part is over 1 MiB (`QUEEN_CROSS_STEP_PART_MAX_BYTES`). | Send less in one transaction, or raise the setting. |
+| `cross_vote_no` | 200 | The answer of a cluster that still runs a pre-release of 3.0 on some node. `error` starts with the cause. | What the cause asks for in [the table above](#rollback-reasons). |
 | `cross_vote_busy` | 200 | Another transaction over two sub-clusters holds a key, a partition or a consumer position this one needs, or a namespace has just moved. Nothing was written. | Send it again. |
 | `cross_step_unsupported` | 400 or 200 | It carries a `link`, a KV read of a key it also writes, a position on a partition that doesn't exist yet, or a position with `offset: null`. | Do that part in a call of its own. |
 | `single_node_cross_step`, `single_node_decider` | 400 | One of the sub-clusters has a single node, so one copy of its data. | Allow it with `QUEEN_SINGLE_NODE_CROSS_STEPS=1`, or keep the two namespaces together. |
 | `outcome_unknown` | 503 | The call ended before its outcome was known. | As after any 503: send it again, with a gate. |
-
-<Aside type="caution">
-{/* FAULT 11, 2026-12-29: remove this when the broker honours a condition without `required` here (planner/cross.rs, `unconditional`). */}
-Over two sub-clusters, a KV condition counts only with `required: true`. An `expect` or a
-`putIfAbsent` without it isn't checked: the write replaces the value that is there, and its result
-says `applied: true`.
-</Aside>
 
 ## Retries
 

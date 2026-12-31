@@ -1349,7 +1349,7 @@
         },
         {
           "call": "Stream.fromFeed(queen, { queues, namespace, partitions, from, since })",
-          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .where(), .pattern(), .join(), .gather(), .joinTable() and .foreachBatch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); run({ queryId }) needs no url. On a cluster with sub-clusters name the namespace: without one it reads the tenant's home only.",
+          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .where(), .pattern(), .join(), .gather(), .joinTable() and .foreachBatch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); run({ queryId }) needs no url. On a cluster with sub-clusters name the namespace: without one it reads the tenant's home, and run() fails when it selects a queue of another sub-cluster.",
           "source": "clients/client-js/client-v2/streams/Stream.js:74"
         },
         {
@@ -1463,7 +1463,7 @@
         },
         {
           "call": "Stream.from_feed(queen, queues=[...], namespace=..., since=...)",
-          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .where(), .pattern(), .join(), .gather(), .join_table() and .foreach_batch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); run(query_id=...) needs no url. On a cluster with sub-clusters name the namespace: without one it reads the tenant's home only.",
+          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .where(), .pattern(), .join(), .gather(), .join_table() and .foreach_batch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); run(query_id=...) needs no url. On a cluster with sub-clusters name the namespace: without one it reads the tenant's home, and run() fails when it selects a queue of another sub-cluster.",
           "source": "clients/client-py/queen/streams/stream.py:114"
         },
         {
@@ -1567,7 +1567,7 @@
       "calls": [
         {
           "call": "streams.From(client.Queue(name).AsStreamSource())",
-          "does": "Entry point; package github.com/smartpricing/queen/clients/client-go/v2/streams.",
+          "does": "Entry point; package github.com/smartpricing/queen/clients/client-go/v3/streams.",
           "source": "clients/client-go/streams/stream.go:71"
         },
         {
@@ -1577,7 +1577,7 @@
         },
         {
           "call": "streams.FromFeed(client, streams.FeedSource{Queues, Namespace, Since})",
-          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .Where(), .Pattern(), .Join(), .Gather(), .JoinTable() and .ForeachBatch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); start it with .RunFeed(ctx, streams.FeedRunOptions{QueryID}). On a cluster with sub-clusters name the namespace: without one it reads the tenant's home only.",
+          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .Where(), .Pattern(), .Join(), .Gather(), .JoinTable() and .ForeachBatch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); start it with .RunFeed(ctx, streams.FeedRunOptions{QueryID}). On a cluster with sub-clusters name the namespace: without one it reads the tenant's home, and run() fails when it selects a queue of another sub-cluster.",
           "source": "clients/client-go/streams/feed.go:123"
         },
         {
@@ -1684,7 +1684,7 @@
       "inTransaction": [],
       "usage": "runner, err := streams.\n    From(client.Queue(requestsQueue).AsStreamSource()).\n    WindowTumbling(windowSeconds, streams.WithIdleFlushMs(800)).\n    Aggregate(map[string]streams.ExtractorFn{\n        \"requests\": func(m interface{}) (float64, error) { return 1, nil },\n        \"cost\":     func(m interface{}) (float64, error) { return cost(m), nil },\n    }, \"requests\", \"cost\").\n    To(client.Queue(usageQueue)).\n    Run(ctx, streams.RunOptions{QueryID: queryID, URL: brokerURL, BatchSize: 200,\n        MaxPartitions: 8, MaxWaitMillis: 200, SubscriptionMode: queen.SubscriptionModeAll})\nif err != nil { return fmt.Errorf(\"start the counter: %w\", err) }\ndefer runner.Stop()",
       "usageTested": "examples/apps/go/rate-limiter/main.go",
-      "notes": "The streams engine is a sub-package (import .../clients/client-go/v2/streams). A queue builder becomes a source with .AsStreamSource(); To takes the queue builder itself. Window sizes are positional seconds, options are With* functions. Pass the Aggregate field order after the map: a Go map has no order, the order is part of the query's identity hash, and without it the names are sorted, which hashes differently from the same query written in JS. Extractors receive the payload as interface{}. Run needs QueryID and URL."
+      "notes": "The streams engine is a sub-package (import .../clients/client-go/v3/streams). A queue builder becomes a source with .AsStreamSource(); To takes the queue builder itself. Window sizes are positional seconds, options are With* functions. Pass the Aggregate field order after the map: a Go map has no order, the order is part of the query's identity hash, and without it the names are sorted, which hashes differently from the same query written in JS. Extractors receive the payload as interface{}. Run needs QueryID and URL."
     },
     "php": {
       "status": "none",
@@ -1722,7 +1722,7 @@
         },
         {
           "call": "Stream::from_feed(&queen, FeedSource::new().queues([...]).namespace(...))",
-          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .where_(), .pattern(), .join(), .gather(), .join_table() and .foreach_batch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); run it with FeedRunOptions. On a cluster with sub-clusters name the namespace: without one it reads the tenant's home only.",
+          "does": "A stream over many queues in the order the log committed them, read from followers. It adds .where_(), .pattern(), .join(), .gather(), .join_table() and .foreach_batch(), any number of steps with state, and a rule for a message that fails (skip, a dead-letter queue or stop); run it with FeedRunOptions. On a cluster with sub-clusters name the namespace: without one it reads the tenant's home, and run() fails when it selects a queue of another sub-cluster.",
           "source": "clients/client-rust/src/streams/mod.rs:129"
         },
         {

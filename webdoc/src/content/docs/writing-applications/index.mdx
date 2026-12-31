@@ -15,8 +15,10 @@ Every feature of the client, one page each, with its reason. The code is in the 
 One binary serves the HTTP API and the dashboard on one port:
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.1
 ```
+
+This is the release candidate of 3.0. For production, use 2.12.3 until 3.0.0 is out.
 
 Open `http://localhost:6632` and watch every step of these pages land in the dashboard.
 
@@ -30,7 +32,7 @@ Open `http://localhost:6632` and watch every step of these pages land in the das
 | --- | --- |
 | JavaScript | `npm install queen-mq` |
 | Python | `pip install queen-mq` |
-| Go | `go get github.com/smartpricing/queen/clients/client-go/v2` |
+| Go | `go get github.com/smartpricing/queen/clients/client-go/v3` |
 | Rust | `cargo add queen-mq serde_json` and `cargo add tokio --features rt-multi-thread,macros` |
 | PHP | `composer require queen-mq/php-client` |
 | C++ | Header only: `clients/client-cpp/queen_client.hpp`, or the CMake target `queen::client`; needs cpp-httplib (nlohmann/json comes with it) |

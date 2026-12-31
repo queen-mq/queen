@@ -122,9 +122,7 @@ QUEEN_SUB_CLUSTER=0
 QUEEN_CATALOG_PEERS="$PEERS"     # the same list as QUEEN_RAFT_PEERS
 ```
 
-Restart one node at a time, and wait until it's healthy before you take the next one. The data stays where it is. When the last node is back, the cluster has a catalog and `queenctl cluster status` shows one sub-cluster.
-
-{/* This needs raft/before_catalog.rs (2026-12-29) in the release: without it the nodes that have restarted answer 503 until the last one is back. */}
+Restart one node at a time, and wait until it's healthy before you take the next one. The data stays where it is. The cluster serves all the while. When the last node is back, it has a catalog and `queenctl cluster status` shows one sub-cluster.
 
 With the [operator](/manage/operator/), set `subCluster0: true` in the `spec`. It restarts the pods one at a time for you.
 
@@ -160,7 +158,7 @@ docker run -d --name queen --hostname queen-sc1-1 \
   -e QUEEN_RAFT_PEERS="$PEERS" \
   -e QUEEN_CATALOG_PEERS="$CATALOG" \
   -e QUEEN_RAFT_TOKEN="$TOKEN" \
-  ghcr.io/queen-mq/queen:3.0.0
+  ghcr.io/queen-mq/queen:3.0.0-rc.1
 ```
 
 Give the new nodes every other setting the old ones have, `QUEEN_ENCRYPTION_KEY` above all. Every node must reach every other node, in all sub-clusters, on both ports.
@@ -199,7 +197,7 @@ The nodes report to the catalog, and the sub-cluster shows up in `queenctl clust
   From then on they belong to `shop` and move with it. A name can be bound once and doesn't change after that.
 - **Name the queues that have no namespace.** Queues created by a push have one already ([the rules](/writing-applications/namespaces/#how-a-queue-gets-its-namespace)): the queue `jobs` moves with `queenctl cluster move jobs --to 1`. A queue configured without a namespace needs one first: `queenctl queue configure letters --namespace mail`. Its messages stay. A namespace with capital letters can't move, so give its queues a lowercase one in the same way.
 - **Keep reading queues with their source.** A [reading queue](/writing-applications/routing/) and the queue it reads must be in the same namespace, or the move ends in `splits_a_route`.
-- **Stop the feed streams that read it.** {/* FAULT 12, 2026-12-29: remove this point when a feed position survives a move (real/phase2/feed.rs). */}A [feed stream](/writing-applications/streams/#streams-from-the-tenant-feed) saves its place as a position in one log, and in the new log that number is another place. It would skip messages without an error. After the move, start it with a `reset`, and with `since` set to the time you stopped it.
+- **Leave the feed streams running.** A [feed stream](/writing-applications/streams/#streams-from-the-tenant-feed) keeps its place: it reads what it had not read yet from the copy the source keeps, then goes on in the new sub-cluster. The copy is kept for an hour (`QUEEN_MOVE_KEEP_S`). A stream that was stopped for longer gets `feed_position_gone` and skips nothing: start it with a `reset`, and with `since` set to the time you stopped it.
 
 ### Move it
 
@@ -237,7 +235,7 @@ queenctl namespace place audit 1 --wait     # or: auto
 
 ## Tenants and their homes
 
-If you run [several tenants](/manage/tenants/), each one has a home sub-cluster, 0 by default. The home holds the tenant's list of namespaces and everything that was never moved by itself. To move a whole tenant, move its home:
+If you run [several tenants](/manage/tenants/), each one has a home sub-cluster, 0 until you move it. The home holds the tenant's list of namespaces and everything that was never moved by itself. To move a whole tenant, move its home:
 
 ```bash
 queenctl cluster homes
@@ -246,7 +244,7 @@ queenctl cluster move-home --tenant 7c9e6679-7425-40de-944b-e07fc1f90ae7 --to 1 
 
 Namespaces you placed one by one stay where you placed them.
 
-`queenctl cluster default-home 1` makes sub-cluster 1 the home of tenants that come later. **Do this only while every tenant that has data also has a home of its own.** A tenant gets one when its home moves for the first time. A tenant without one follows the default: its pushes are refused with `queue_not_configured` and its pops come back empty, until you set the default back. Its data isn't touched.
+A tenant that has no home of its own lives in sub-cluster 0, and that can't change: `queenctl cluster default-home` takes 0 and nothing else (`default_home_fixed`). To start a new tenant somewhere else, move its home there before its first message. The same `move-home` command does it.
 
 ## Let the cluster advise
 

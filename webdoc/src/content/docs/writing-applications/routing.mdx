@@ -167,8 +167,12 @@ The source keeps the message. For the source's retention, every reading queue an
 | Source setting | What a reader gets |
 | --- | --- |
 | `retentionSeconds`, `maxWaitTimeSeconds` | the same limit: past it, a link reads as gone, as a message is gone for a group that is behind |
-| `completedRetentionSeconds` | the source waits for the readers too: it keeps a message until they have consumed their link |
+| `completedRetentionSeconds` | the source waits for the readers too: it keeps a message until they have consumed their link. History is the exception, see below |
 | retention off | everything is kept |
+
+<Aside type="caution">
+`completedRetentionSeconds` on a source doesn't wait for history. When a reading queue starts with `start: "all"`, or a filtered group with `subscriptionMode: all`, the source can delete a message from before that moment while the reader still has to get it, and nothing says so. Leave `completedRetentionSeconds` at 0 until the reader has caught up.
+</Aside>
 
 How far back a source's readers hold its completed retention is the gauge `queen_holder_floor_age_seconds{queue}`: the age of the oldest message they still keep unconsumed. A link whose message is gone is skipped when it is read (the `queen_link_expired_at_source_total` counter). A dead letter is a copy: filed from a reading queue, it holds the message itself and its headers, because a dead letter outlives its source. Past the dead letters' memory budget it is filed without the message ([limits](/reference/limits/#dead-letters)).
 

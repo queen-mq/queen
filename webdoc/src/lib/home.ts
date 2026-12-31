@@ -16,13 +16,12 @@
  * talk are written for the release and measured on alphas of it. On the day:
  *   1. the numbers here and in home-runs.ts, measured again on the release, and
  *      with them benchmarks/sub-clusters.mdx, the README and the talk;
- *   2. the list of tests, from a campaign where all held and whose upgrade tests
- *      upgraded (scripts/home-tests.mjs; those of December didn't), and
- *      benchmarks/jepsen.mdx, which names the commit that was tested;
+ *   2. the list of tests, when a campaign runs on the release (scripts/home-tests.mjs),
+ *      and benchmarks/jepsen.mdx, which names the commit that was tested;
  *   3. the console's picture, taken again from those runs, wide and phone;
- *   4. the image below, which every command of the docs runs: its tag does not
- *      exist yet, so .github/workflows/terraform-provider.yml still starts 2.12.3;
- *   5. CHANGELOG.md: "Unreleased" becomes "3.0.0 - <date>", with the clients;
+ *   4. the image below and in every command of the docs (`git grep 3.0.0-rc.1`), which
+ *      run the release candidate, and the lines that send production to 2.12.3;
+ *   5. CHANGELOG.md: a section "3.0.0 - <date>";
  *   6. reference/queenctl.mdx: the version of the archive it downloads;
  *   7. the book: `book/build.sh --publish`, which takes the version from
  *      server/server.json (edition.json was set to 3.0.0 by hand).
@@ -35,7 +34,7 @@ import { TEST_GROUPS } from "./home-tests";
 import { SITE_NAV, type SiteLink } from "./site-nav";
 
 /** The image the homepage's commands run. */
-export const IMAGE = "ghcr.io/queen-mq/queen:3.0.0";
+export const IMAGE = "ghcr.io/queen-mq/queen:3.0.0-rc.1";
 
 export const GITHUB: SiteLink = { label: "GitHub", href: "https://github.com/queen-mq/queen", external: true };
 
@@ -268,7 +267,7 @@ export const theConsole = {
 export const begin = {
   title: "Start with one broker.",
   text: "One Rust binary, Apache-2.0. It stores and replicates its own data, so there is nothing else to install.",
-  run: { title: "Run it", after: "The console opens at localhost:6632." },
+  run: { title: "Run it", after: "The console opens at localhost:6632. 3.0.0-rc.1 is the release candidate: for production, use 2.12.3 until 3.0.0 is out." },
   write: {
     title: "Write a step",
     after:

@@ -1,0 +1,763 @@
+# rig 1, 5 nodes: 43 tests, about 288 min
+k-assign-txn-kill                 --workload kafka --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-eph-lz-kill                   --workload ephemeral --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-locks-part                    --workload locks --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-pipeline-only                 --workload pipeline --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-pipeline-lz-kill              --workload pipeline --binary --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+d-w6-kill                         --workload dedup --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+diskfull-log                      --workload log --nemesis disk-full --db-targets one,minority --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-kill-filtered-fix          --workload dlqops --w23-filtered --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-kill-t8                       --workload duppush --nemesis kill --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+dup-none-t8                       --workload duppush --nemesis none --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+eph-kill                          --workload ephemeral --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fs-deaf-all4                      --workload feedstream --nemesis leader-deaf --feed-sdks js,python,go,rust --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-kill                     --workload kafka --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+long-queue                        --workload queue --nemesis all --time-limit 1800 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-cache1-kill               --workload bank --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-bank-none                      --workload bank --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-oneport-kill              --workload bank --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-packet                    --workload bank --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-duppush-gquorum                --workload duppush --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-duppush-none                   --workload duppush --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-cache1-kill                --workload log --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-pipe-lz-kill                   --workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-pause                  --workload txnelle --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-oneport-gquorum         --workload txnmix --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-lz-kill                    --workload log --lazyfs --nemesis kill --time-limit 300 --rate 200 --nemesis-interval 10 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-bridge                     --workload register --nemesis bridge --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-lead-pause                 --workload register --kv-route leader --nemesis pause --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsink-kill                       --workload pgsink --nemesis kill --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsource-kill                     --workload pgsource --nemesis kill --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w9-leader-deaf                  --workload streams --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-lz-kill               --workload filtered --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-member                --workload filtered --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-none                  --workload filtered --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-kill                      --workload link --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-pause                     --workload link --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w5-part                        --workload pipeline --w5-partitions 200 --nemesis partition --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-lz-kill                     --workload retention --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+ten3-kill                         --workload tenants --tenants 3 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ten6-g3-none                      --workload tenants --tenants 6 --raft-groups 3 --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w10-intxn-kill                    --workload timers --timers-in-txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-lock-pause                    --workload locks --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w2-extend-part                    --workload queue --w2-extend --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-lock-part-kill                  --workload locks --lazyfs --nemesis part-kill --time-limit 300 --rate 200 --nemesis-interval 5 --composite-phase 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 2, 5 nodes: 45 tests, about 300 min
+sw5-log-part-c8                   --workload log --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-kafka-part                    --workload kafka --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-register-lz-kill              --workload register --rate 100 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-pipeline-none                 --workload pipeline --binary --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-queue-kill                    --workload queue --binary --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fr-reading-kill                   --workload reading --binary --pad-bytes 600 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-deaf                     --workload kafka --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-restart                     --workload kafka --sub-via-kafka subscribe --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+long-log                          --workload log --nemesis all --time-limit 1800 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-gleader                   --workload bank --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-part                      --workload bank --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-restart                   --workload bank --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-elle-gleader                   --workload elle --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-elle-none                      --workload elle --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-cache1-lz-kill             --workload log --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-log-kill                       --workload log --rate 200 --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-pausekill              --workload log --txn --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-gquorum                   --workload pipeline --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-restart                   --workload pipeline --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-queue-kill                     --workload queue --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-queue-qmode-gquorum            --workload queue --w2-group none --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-register-part                  --workload register --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-lz-kill                --workload txnelle --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-gleader                 --workload txnmix --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-gquorum                 --workload txnmix --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-member                  --workload txnmix --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-member-kill                --workload log --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-lz-kill                    --workload queue --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-lead-part                  --workload register --kv-route leader --nemesis partition --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-pause                      --workload register --nemesis pause --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-slow-lz-kill               --workload pipeline --lazyfs --nemesis kill --db-targets one --slow-fsync-nodes n4,n5 --slow-fsync-ms 300 --env QUEEN_RAFT_DURABLE_EVERY_MS=20,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+p11-w9-member-snap                --workload streams --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_LOG_KEEP=16,QUEEN_RAFT_PURGE_HOLD_S=5,QUEEN_STORE_REPACK_EVERY_S=30
+packet-dedup                      --workload dedup --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+proxy-pipeline-part               --workload pipeline --via-proxy --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+qo-maxwait-kill                   --workload queueopts --queue-opt maxwait --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+qo-window-kill                    --workload queueopts --queue-opt window --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w1-clock                        --workload log --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w5-kill                         --workload pipeline --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w9-clock                        --workload streams --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-packet                 --workload reading --nemesis packet --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-clock                       --workload queue --w2-partitions 400 --nemesis clock --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+seek-part                         --workload seek --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+te1-part                          --workload txnelle --nemesis partition --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30
+w10-intxn-none                    --workload timers --timers-in-txn --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-idx-lz-kill                   --workload feed --lazyfs --nemesis kill --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+# rig 3, 5 nodes: 44 tests, about 289 min
+long-pipeline                     --workload pipeline --nemesis all --time-limit 1800 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+s3sink-crash-after_upload         --workload s3sink --nemesis restart --env QUEEN_S3_CRASH_AT=after_upload,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200 --rate 50 --final-time-limit 400
+sw5-elle-lz-kill                  --workload elle --rate 100 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-streams-lz-kill               --workload streams --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-txnmix-part                   --workload txnmix --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w1-member-snap                  --workload log --batch-sends 8 --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_LOG_KEEP=16,QUEEN_RAFT_PURGE_HOLD_S=5,QUEEN_STORE_REPACK_EVERY_S=30
+bin-pipeline-part                 --workload pipeline --binary --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+corrupt2-log                      --workload log --nemesis corrupt --corrupt-nodes 2 --corrupt-remedy mix --time-limit 300 --rate 200 --nemesis-interval 30 --env QUEEN_STORE_REPACK_EVERY_S=30
+enc-queue-kill                    --workload queue --encrypt --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+eph-restart                       --workload ephemeral --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+kvttl-none                        --workload kvttl --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-lz-kill                   --workload bank --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-claim-none                     --workload claim --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-lists-part                     --workload lists --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --rate 50 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-locks-gleader                  --workload locks --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-locks-gquorum                  --workload locks --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-locks-part                     --workload locks --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-lz-kill                    --workload log --rate 200 --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-cache1-gquorum            --workload pipeline --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-pipe-cache1-kill               --workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-queue-pause                    --workload queue --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-register-gquorum               --workload register --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-sem-pause                      --workload semaphore --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3b-pause                     --workload counter --nemesis pause --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3c-restart                   --workload claim --nemesis restart --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-restart                    --workload pipeline --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-part                       --workload retention --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-restart                    --workload retention --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+packet-log                        --workload log --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+proxy-log-kill                    --workload log --via-proxy --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+proxy-pipeline-kill               --workload pipeline --via-proxy --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+proxy-queue-kill                  --workload queue --via-proxy --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+qo-delayed-part                   --workload queueopts --queue-opt delayed --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-none                      --workload link --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-member                 --workload reading --nemesis membership --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-none                   --workload reading --nemesis none --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-slow-lz-kill                --workload queue --w2-partitions 400 --lazyfs --nemesis kill --db-targets one --slow-fsync-nodes n4,n5 --slow-fsync-ms 300 --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_DURABLE_EVERY_MS=20,QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w7-kill                        --workload dlq --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w5-kill                        --workload pipeline --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+ten6-g3-lz-kill                   --workload tenants --tenants 6 --raft-groups 3 --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-lock-kill                     --workload locks --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-lock-membership               --workload locks --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+w2-fanout3-kill                   --workload queue --w2-groups 3 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w2-qmode-kill                     --workload queue --w2-group none --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 4, 5 nodes: 49 tests, about 307 min
+sw5-dedup-part                    --workload dedup --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-kafka-only                    --workload kafka --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-streams-only                  --workload streams --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w1-pause                        --workload log --batch-sends 8 --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+corrupt2-queue                    --workload queue --nemesis corrupt --corrupt-nodes 2 --corrupt-remedy mix --time-limit 300 --rate 200 --nemesis-interval 30 --env QUEEN_STORE_REPACK_EVERY_S=30
+d-w2-part                         --workload queue --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+diskfull-queue                    --workload queue --nemesis disk-full --db-targets one,minority --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-part                       --workload dlqops --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-pause-t8                      --workload duppush --nemesis pause --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+fr-reading-part                   --workload reading --binary --pad-bytes 600 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fs-runner-pause-js-py             --workload feedstream --nemesis runner,pause --feed-sdks js,python --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-none                     --workload kafka --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-txn-deaf                 --workload kafka --txn --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-cache1-part               --workload bank --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-counter-part                   --workload counter --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-dedup-part                     --workload dedup --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-duppush-lz-kill                --workload duppush --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-elle-cache1-gquorum            --workload elle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-pipe-binary-kill               --workload pipeline --binary --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-packet                    --workload pipeline --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-segment-gquorum           --workload pipeline --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-queue-lz-kill                  --workload queue --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-oneport-kill           --workload txnelle --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-deaf                    --workload txnmix --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-packet                  --workload txnmix --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w10-bridge                    --workload timers --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w10-pause                     --workload timers --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3b-membership                --workload counter --nemesis membership --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w6-bridge                     --workload dedup --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w6-lz-kill                    --workload dedup --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w7-membership                 --workload dlq --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w9-bridge                     --workload streams --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsource-lz-kill                  --workload pgsource --lazyfs --nemesis kill --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w2-leader-deaf                  --workload queue --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w2-pause                        --workload queue --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-packet                --workload filtered --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-part                  --workload filtered --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-member                    --workload link --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-deaf                   --workload reading --nemesis leader-deaf --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-part                   --workload reading --nemesis partition --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-pause                  --workload reading --nemesis pause --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w5-kill                        --workload pipeline --w5-partitions 200 --nemesis kill --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+s3sink-none                       --workload s3sink --nemesis none --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+te8-pause                         --workload txnelle --nemesis pause --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+ten6-g3-kill                      --workload tenants --tenants 6 --raft-groups 3 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-lock-many-kill                --workload locks --w11-locks 12 --nemesis kill --time-limit 300 --rate 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-lz-kill                       --workload feed --lazyfs --nemesis kill --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-part-kill                     --workload feed --nemesis part-kill --time-limit 300 --rate 200 --concurrency 3n --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+w2-qmode-part                     --workload queue --w2-group none --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 5, 5 nodes: 51 tests, about 312 min
+ns-pipe-lz-kill-c8                --workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-pause                      --workload retention --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-timers-lz-kill                --workload timers --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-txnmix-only                   --workload txnmix --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-kill                       --workload dlqops --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-pause-filtered-fix         --workload dlqops --w23-filtered --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-txn-multi-kill-t8             --workload duppush --dup-kinds txn,multi,multi-twice --nemesis kill --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+enc-pipeline-lz-kill              --workload pipeline --encrypt --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fs-clock-js-go                    --workload feedstream --nemesis clock --feed-sdks js,go --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fs-restart-all4                   --workload feedstream --nemesis restart --feed-sdks js,python,go,rust --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-member                   --workload kafka --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-pause                    --workload kafka --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-txn-packet                  --workload kafka --sub-via-kafka assign,subscribe --txn --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+kvttl-deaf                        --workload kvttl --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-clock                     --workload bank --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-pausekill                 --workload bank --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-claim-gleader                  --workload claim --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-dedup-gquorum                  --workload dedup --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-locks-none                     --workload locks --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-kill                      --workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-oneport-gquorum           --workload pipeline --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-queue-gleader                  --workload queue --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-sem-kill                       --workload semaphore --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-sem-part                       --workload semaphore --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-none                   --workload txnelle --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-cache1-lz-kill          --workload txnmix --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-txnmix-kill                    --workload txnmix --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-member-lz-kill             --workload log --lazyfs --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-slow-lz-kill               --workload log --lazyfs --nemesis kill --db-targets one --slow-fsync-nodes n4,n5 --slow-fsync-ms 300 --env QUEEN_RAFT_DURABLE_EVERY_MS=20,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+p11-w10-part                      --workload timers --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-clock                      --workload queue --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-membership                 --workload queue --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-lz-kill                    --workload register --lazyfs --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-membership                 --workload register --nemesis membership --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3b-part                      --workload counter --nemesis partition --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w4-part                       --workload elle --nemesis partition --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w6-restart                    --workload dedup --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w9-membership                 --workload streams --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+proxy-queue-part                  --workload queue --via-proxy --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+qo-maxwait-part                   --workload queueopts --queue-opt maxwait --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w5-part                         --workload pipeline --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-lz-kill                --workload reading --lazyfs --nemesis kill --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-restart                     --workload queue --w2-partitions 400 --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w5-member-snap                 --workload pipeline --w5-partitions 200 --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --dedup-window 2 --env QUEEN_RAFT_LOG_KEEP=16,QUEEN_RAFT_PURGE_HOLD_S=5,QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-part                        --workload retention --nemesis partition --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+scoped-kill                       --workload scoped --via-proxy --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+scoped-restart                    --workload scoped --via-proxy --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sf-w2-restart                     --workload queue --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w8-part                        --workload retention --nemesis partition --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+te8-lz-kill                       --workload txnelle --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+ten3-part                         --workload tenants --tenants 3 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 6, 5 nodes: 48 tests, about 294 min
+ns-pipe-lz-kill-c9                --workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+s3sink-crash-after_upload-c1      --workload s3sink --nemesis restart --env QUEEN_S3_CRASH_AT=after_upload,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200 --rate 50 --final-time-limit 400
+sw5-dedup-lz-kill                 --workload dedup --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-eph-part                      --workload ephemeral --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-log-kill                      --workload log --binary --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+d-w3-kill                         --workload register --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-front0-part                   --workload duppush --nemesis partition --env QUEEN_RAFT_DEDUP_FRONT=0,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+dup-kill-t1                       --workload duppush --nemesis kill --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+dup-part-t8                       --workload duppush --nemesis partition --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+dup-restart-t1                    --workload duppush --nemesis restart --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200 --nemesis-interval 20
+fs-runner-js-go                   --workload feedstream --nemesis runner --feed-sdks js,go --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+fs-runner-kill-all4               --workload feedstream --nemesis runner,kill --feed-sdks js,python,go,rust --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-txn-part                 --workload kafka --txn --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-txn-restart              --workload kafka --txn --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-txn-part                    --workload kafka --sub-via-kafka assign,subscribe --txn --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+kvttl-kill                        --workload kvttl --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-elle-kill                      --workload elle --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-deaf                   --workload log --txn --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-segment-kill              --workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-register-cache1-kill           --workload register --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-register-pause                 --workload register --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-sem-gquorum                    --workload semaphore --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-oneport-gquorum        --workload txnelle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-part                   --workload txnelle --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-partkill               --workload txnelle --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-restart                 --workload txnmix --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-clock                      --workload log --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w10-kill                      --workload timers --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-kill                       --workload queue --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-clock                      --workload register --nemesis clock --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w4-lz-kill                    --workload elle --lazyfs --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w7-kill                       --workload dlq --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w7-lz-kill                    --workload dlq --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsink-lz-kill                    --workload pgsink --lazyfs --nemesis kill --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+qo-delayed-kill                   --workload queueopts --queue-opt delayed --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w1-kill                         --workload log --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w9-pause                        --workload streams --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-kill                        --workload queue --w2-partitions 400 --nemesis kill --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-kill-2000                   --workload queue --w2-partitions 2000 --nemesis kill --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-member-snap                 --workload queue --w2-partitions 400 --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --dedup-window 2 --env QUEEN_RAFT_LOG_KEEP=16,QUEEN_RAFT_PURGE_HOLD_S=5,QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-restart                     --workload retention --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+scoped-none                       --workload scoped --via-proxy --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+seek-pause                        --workload seek --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sf-w2-lz-kill                     --workload queue --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w8-lz-kill                     --workload retention --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+tm8-kill                          --workload txnmix --nemesis kill --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+w11-lock-smoke                    --workload locks --nemesis none --time-limit 120 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-lock-lanes1-kill                --workload locks --lanes 1 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 7, 5 nodes: 46 tests, about 280 min
+s3sink-pause-c1                   --workload s3sink --nemesis pause --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-locks-lz-kill                 --workload locks --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-log-part                      --workload log --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w1-rw-kill                      --workload log --batch-sends 8 --nemesis kill --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+d-w2-kill                         --workload queue --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-restart-t8                    --workload duppush --nemesis restart --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200 --nemesis-interval 20
+enc-pipeline-kill                 --workload pipeline --encrypt --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fr-reading-none                   --workload reading --binary --pad-bytes 600 --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-txn-member               --workload kafka --txn --nemesis membership --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-txn-restart                 --workload kafka --sub-via-kafka assign,subscribe --txn --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-cache1-gquorum            --workload bank --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-claim-gquorum                  --workload claim --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-dedup-kill                     --workload dedup --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-duppush-gleader                --workload duppush --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-gleader                    --workload log --rate 200 --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-segment-part              --workload pipeline --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-register-gleader               --workload register --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-sem-lz-kill                    --workload semaphore --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-cache1-part            --workload txnelle --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-txnmix-lz-kill                 --workload txnmix --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-bridge                     --workload log --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-corrupt-all                --workload log --nemesis corrupt --corrupt-remedy mix --time-limit 300 --rate 200 --nemesis-interval 10 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-leader-deaf                --workload log --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-pause                      --workload log --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3b-kill                      --workload counter --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3c-pause-3                   --workload claim --nemesis pause --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-bridge                     --workload pipeline --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w7-restart                    --workload dlq --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w9-pause                      --workload streams --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w9-restart                    --workload streams --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w1-restart                      --workload log --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w2-part                         --workload queue --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w9-kill                         --workload streams --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-deaf                      --workload link --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-lz-kill                   --workload link --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-kill                   --workload reading --nemesis kill --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+s-w2-rows                         --workload queue --w2-partitions 400 --nemesis kill --time-limit 60 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+seek-kill                         --workload seek --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sh-rw-w5-part                     --workload pipeline --w5-partitions 200 --nemesis partition --time-limit 300 --rate 200 --queues 8 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+te8-deaf                          --workload txnelle --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+ten6-g3-part                      --workload tenants --tenants 6 --raft-groups 3 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-lock-clock                    --workload locks --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-sem-part                      --workload semaphore --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-bridge                        --workload feed --nemesis bridge --time-limit 300 --rate 200 --concurrency 3n --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-pause-kill                    --workload feed --nemesis pause-kill --time-limit 300 --rate 200 --concurrency 3n --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+w2-qmode-pause                    --workload queue --w2-group none --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 8, 5 nodes: 39 tests, about 234 min
+sw5-queue-only                    --workload queue --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-register-part                 --workload register --rate 100 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w6-kill                         --workload dedup --batch-sends 6 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+d-w4-kill                         --workload elle --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-pause                      --workload dlqops --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-packet                   --workload kafka --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+lc-restart                        --workload lifecycle --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-member                    --workload bank --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-claim-pause                    --workload claim --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-dedup-gleader                  --workload dedup --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-cache1-lz-kill            --workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-pipe-member                    --workload pipeline --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-cache1-kill            --workload txnelle --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-txnelle-cache1-lz-kill         --workload txnelle --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-txnelle-clock                  --workload txnelle --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-kill                   --workload txnelle --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-restart                    --workload register --nemesis restart --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3c-membership                --workload claim --nemesis membership --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w6-membership                 --workload dedup --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w7-leader-deaf                --workload dlq --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-leader-deaf                --workload retention --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+packet-pipeline                   --workload pipeline --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsink-restart                    --workload pgsink --nemesis restart --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsource-part                     --workload pgsource --nemesis partition --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsource-pause                    --workload pgsource --nemesis pause --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w5-clock                        --workload pipeline --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-restart                --workload reading --nemesis restart --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-leader-deaf                 --workload queue --w2-partitions 400 --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-part                        --workload queue --w2-partitions 400 --nemesis partition --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-pause                       --workload queue --w2-partitions 400 --nemesis pause --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-kill                        --workload retention --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w2-part                        --workload queue --nemesis partition --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+te8-none                          --workload txnelle --nemesis none --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+w11-sem-kill                      --workload semaphore --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-sem-smoke                     --workload semaphore --nemesis none --time-limit 120 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-membership                    --workload feed --nemesis membership --time-limit 300 --rate 200 --concurrency 3n --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-pause                         --workload feed --nemesis pause --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_STORE_REPACK_EVERY_S=30
+w2-fanout3-pause                  --workload queue --w2-groups 3 --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-lock-pause-kill                 --workload locks --lazyfs --nemesis pause-kill --time-limit 300 --rate 200 --nemesis-interval 5 --composite-phase 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 9, 5 nodes: 48 tests, about 294 min
+k-assign-txn-lz-kill              --workload kafka --txn --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+s3sink-pause                      --workload s3sink --nemesis pause --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+s3sink-restart-c1                 --workload s3sink --nemesis restart --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-queue-part                    --workload queue --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-streams-part                  --workload streams --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-log-lz-kill                   --workload log --binary --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-log-part                      --workload log --binary --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-deaf-t1                       --workload duppush --nemesis leader-deaf --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+eph-pause                         --workload ephemeral --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fs-runner-part-all4               --workload feedstream --nemesis runner,partition --feed-sdks js,python,go,rust --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+lc-kill                           --workload lifecycle --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-gquorum                   --workload bank --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-pause                     --workload bank --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-counter-lz-kill                --workload counter --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-duppush-part                   --workload duppush --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-elle-pause                     --workload elle --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-segment-kill               --workload log --dedup-index segment --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-clock                  --workload log --txn --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-part                   --workload log --txn --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-deaf                      --workload pipeline --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-part                      --workload pipeline --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-pause                     --workload pipeline --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-sem-gleader                    --workload semaphore --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-member                 --workload txnelle --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-packet                 --workload txnelle --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-pausekill              --workload txnelle --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-segment-kill            --workload txnmix --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-corrupt-store              --workload log --nemesis corrupt --corrupt-classes store --corrupt-remedy mix --time-limit 300 --rate 200 --nemesis-interval 10 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w10-lz-kill                   --workload timers --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3b-lz-kill                   --workload counter --lazyfs --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3c-part                      --workload claim --nemesis partition --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w4-leader-deaf                --workload elle --nemesis leader-deaf --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-pause                      --workload pipeline --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w6-leader-deaf                --workload dedup --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w7-clock                      --workload dlq --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+qo-window-part                    --workload queueopts --queue-opt window --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w2-restart                      --workload queue --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w7-part                        --workload dlq --nemesis partition --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w6-kill                        --workload dedup --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sh-w2-kill                        --workload queue --nemesis kill --time-limit 300 --rate 200 --queues 8 --env QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+te8-part                          --workload txnelle --nemesis partition --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+ten6-g3-clock                     --workload tenants --tenants 6 --raft-groups 3 --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ten6-g3-deaf                      --workload tenants --tenants 6 --raft-groups 3 --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+upgrade-log                       --workload log --nemesis upgrade --bin-old /root/bin/queen-old --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+upgrade-pipeline                  --workload pipeline --nemesis upgrade --bin-old /root/bin/queen-old --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w10-intxn-part                    --workload timers --timers-in-txn --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-shards4-part                  --workload feed --nemesis partition --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+x-sem-clock                       --workload semaphore --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 10, 5 nodes: 49 tests, about 295 min
+s3sink-restart                    --workload s3sink --nemesis restart --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-elle-only                     --workload elle --rate 100 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-timers-part                   --workload timers --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w6-lz-kill                      --workload dedup --batch-sends 6 --lazyfs --nemesis kill --time-limit 300 --rate 200 --nemesis-interval 10 --env QUEEN_STORE_REPACK_EVERY_S=30
+corrupt2-pipeline                 --workload pipeline --nemesis corrupt --corrupt-nodes 2 --corrupt-remedy mix --time-limit 300 --rate 200 --nemesis-interval 30 --env QUEEN_STORE_REPACK_EVERY_S=30
+d-w6-part                         --workload dedup --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-lz-kill-filtered-fix       --workload dlqops --w23-filtered --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-deaf-t8                       --workload duppush --nemesis leader-deaf --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+k-assign-txn-clock                --workload kafka --txn --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-txn-pause                --workload kafka --txn --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+kvttl-part                        --workload kvttl --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+kvttl-pause                       --workload kvttl --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+lc-part                           --workload lifecycle --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-deaf                      --workload bank --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-locks-lz-kill                  --workload locks --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-pause                      --workload log --rate 200 --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-lz-kill                --workload log --txn --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-cache1-part               --workload pipeline --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-pipe-clock                     --workload pipeline --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-pausekill                 --workload pipeline --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-queue-qmode-kill               --workload queue --w2-group none --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-register-lz-kill               --workload register --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-gleader                --workload txnelle --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-clock                   --workload txnmix --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-part                    --workload txnmix --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-pausekill               --workload txnmix --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-part                       --workload log --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w10-membership                --workload timers --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-bridge                     --workload queue --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-clock-3                    --workload queue --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-part                       --workload queue --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-kvdefault-kill             --workload register --no-kv-lift --kv-route leader --nemesis kill --time-limit 300 --rate 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3b-restart                   --workload counter --nemesis restart --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w4-restart                    --workload elle --nemesis restart --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-clock-2                    --workload pipeline --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-kill                       --workload retention --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsink-part                       --workload pgsink --nemesis partition --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+qo-maxwait-none                   --workload queueopts --queue-opt maxwait --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-restart               --workload filtered --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-restart                   --workload link --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-bridge                      --workload queue --w2-partitions 400 --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w5-restart                     --workload pipeline --w5-partitions 200 --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w1-kill                        --workload log --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sh-w2-lz-kill                     --workload queue --lazyfs --nemesis kill --time-limit 300 --rate 200 --queues 8 --env QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+tm8-none                          --workload txnmix --nemesis none --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+w13-onleader-part                 --workload feed --nemesis partition --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_FEED_ON_LEADER=true,QUEEN_STORE_REPACK_EVERY_S=30
+w13-restart                       --workload feed --nemesis restart --time-limit 300 --rate 200 --concurrency 3n --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-lock-all                        --workload locks --nemesis all --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-lock-part-nooffload             --workload locks --no-offload --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 11, 5 nodes: 52 tests, about 318 min
+sw5-eph-only                      --workload ephemeral --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-txnmix-lz-kill                --workload txnmix --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w1-leader-deaf                  --workload log --batch-sends 8 --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w1-restart                      --workload log --batch-sends 8 --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-queue-none                    --workload queue --binary --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+d-w5-kill                         --workload pipeline --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-part-filtered-fix          --workload dlqops --w23-filtered --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-fresh-kill-t8                 --workload duppush --dup-fresh 1.0 --nemesis kill --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+enc-log-kill                      --workload log --encrypt --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+enc-log-lz-kill                   --workload log --encrypt --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+enc-queue-lz-kill                 --workload queue --encrypt --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-restart                  --workload kafka --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-kill                      --workload bank --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-claim-kill                     --workload claim --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-dedup-none                     --workload dedup --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-elle-lz-kill                   --workload elle --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-part                       --workload log --rate 200 --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-packet                 --workload log --txn --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-partkill               --workload log --txn --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-oneport-kill              --workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-queue-gquorum                  --workload queue --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-cache1-gquorum         --workload txnelle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-txnmix-cache1-kill             --workload txnmix --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-txnmix-cache1-part             --workload txnmix --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-txnmix-oneport-kill            --workload txnmix --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-oneport-part            --workload txnmix --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-partkill                --workload txnmix --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-member-snap                --workload log --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_LOG_KEEP=16,QUEEN_RAFT_PURGE_HOLD_S=5,QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-restart                    --workload log --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-clock-2                    --workload queue --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3c-pause                     --workload claim --nemesis pause --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-part                       --workload pipeline --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w7-pause                      --workload dlq --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsink-pause                      --workload pgsink --nemesis pause --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+proxy-log-part                    --workload log --via-proxy --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+qo-window-none                    --workload queueopts --queue-opt window --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w1-leader-deaf                  --workload log --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w1-pause                        --workload log --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w5-pause                        --workload pipeline --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w5-leader-deaf                 --workload pipeline --w5-partitions 200 --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sh-w5-kill                        --workload pipeline --nemesis kill --time-limit 300 --rate 200 --queues 8 --env QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+te8-clock                         --workload txnelle --nemesis clock --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+te8-restart                       --workload txnelle --nemesis restart --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+tm8-deaf                          --workload txnmix --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+tm8-lz-kill                       --workload txnmix --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+upgrade-queue                     --workload queue --nemesis upgrade --bin-old /root/bin/queen-old --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-sem-restart                   --workload semaphore --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-idx-part                      --workload feed --nemesis partition --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+w13-kill                          --workload feed --nemesis kill --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-shards4-kill                  --workload feed --nemesis kill --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+w2-extend-clock                   --workload queue --w2-extend --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-sem-bridge                      --workload semaphore --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 12, 5 nodes: 49 tests, about 301 min
+sw5-dedup-only                    --workload dedup --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-register-only                 --workload register --rate 100 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w1-clock                        --workload log --batch-sends 8 --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w6-restart                      --workload dedup --batch-sends 6 --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-restart                    --workload dlqops --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-front0-kill                   --workload duppush --nemesis kill --env QUEEN_RAFT_DEDUP_FRONT=0,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+dup-lz-kill-t8                    --workload duppush --lazyfs --nemesis kill --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+fr-filtered-none                  --workload filtered --binary --pad-bytes 600 --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fr-filtered-part                  --workload filtered --binary --pad-bytes 600 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-txn-packet               --workload kafka --txn --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-counter-gleader                --workload counter --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-lists-gquorum                  --workload lists --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --rate 50 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-lists-kill                     --workload lists --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 50 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-kill                   --workload log --txn --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-none                      --workload pipeline --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-register-none                  --workload register --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-restart                --workload txnelle --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-pause                   --workload txnmix --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-segment-part            --workload txnmix --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w1-kill                       --workload log --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w10-leader-deaf               --workload timers --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w10-restart                   --workload timers --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-restart                    --workload queue --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-slow-lz-kill               --workload queue --lazyfs --nemesis kill --db-targets one --slow-fsync-nodes n4,n5 --slow-fsync-ms 300 --env QUEEN_RAFT_DURABLE_EVERY_MS=20,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+p11-w3b-leader-deaf               --workload counter --nemesis leader-deaf --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w4-pause                      --workload elle --nemesis pause --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-kill                       --workload pipeline --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-leader-deaf                --workload pipeline --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-lz-kill                    --workload pipeline --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w7-bridge                     --workload dlq --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w9-lz-kill                    --workload streams --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w9-part                       --workload streams --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+packet-queue                      --workload queue --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsource-restart                  --workload pgsource --nemesis restart --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w2-clock                        --workload queue --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w9-restart                      --workload streams --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-pause                 --workload filtered --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-clock                     --workload link --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w1-kill                        --workload log --nemesis kill --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-kill-200                    --workload retention --w2-partitions 200 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sh-rw-w8-kill                     --workload retention --nemesis kill --time-limit 300 --rate 200 --queues 8 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+te8-member                        --workload txnelle --nemesis membership --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+te8-packet                        --workload txnelle --nemesis packet --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+ten6-g3-restart                   --workload tenants --tenants 6 --raft-groups 3 --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+tm8-pause                         --workload txnmix --nemesis pause --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+w10-intxn-pause                   --workload timers --timers-in-txn --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-lock-bridge                   --workload locks --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-lock-lz-kill                  --workload locks --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-leader-deaf                   --workload feed --nemesis leader-deaf --time-limit 300 --rate 200 --concurrency 3n --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 13, 5 nodes: 47 tests, about 294 min
+sw5-log-part-c9                   --workload log --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-lz-kill                     --workload queue --w2-partitions 400 --lazyfs --nemesis kill --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sw5-elle-part                     --workload elle --rate 100 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-pipeline-part                 --workload pipeline --rate 200 --nemesis switch,partition --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w1-part                         --workload log --batch-sends 8 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w6-part                         --workload dedup --batch-sends 6 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-queue-lz-kill                 --workload queue --binary --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-front0-none                   --workload duppush --nemesis none --env QUEEN_RAFT_DEDUP_FRONT=0,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+dup-lz-kill-t1                    --workload duppush --lazyfs --nemesis kill --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+k-assign-part                     --workload kafka --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-pause                       --workload kafka --sub-via-kafka subscribe --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-txn-pause                   --workload kafka --sub-via-kafka assign,subscribe --txn --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+lc-none                           --workload lifecycle --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-counter-gquorum                --workload counter --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-elle-gquorum                   --workload elle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-elle-part                      --workload elle --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-gquorum                    --workload log --rate 200 --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-gleader                --workload log --txn --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-member                 --workload log --txn --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-pause                  --workload log --txn --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-binary-gquorum            --workload pipeline --binary --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-queue-extend-kill              --workload queue --w2-extend --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-register-kill                  --workload register --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-cache1-gquorum          --workload txnmix --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+p11-w1-membership                 --workload log --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w10-clock                     --workload timers --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-member-snap                --workload pipeline --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_LOG_KEEP=16,QUEEN_RAFT_PURGE_HOLD_S=5,QUEEN_STORE_REPACK_EVERY_S=30
+p11-w9-clock                      --workload streams --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w9-kill                       --workload streams --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsource-none                     --workload pgsource --nemesis none --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w5-leader-deaf                  --workload pipeline --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w1-restart                     --workload log --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w5-lz-kill                     --workload pipeline --w5-partitions 200 --lazyfs --nemesis kill --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w5-pause                       --workload pipeline --w5-partitions 200 --nemesis pause --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-pause                       --workload retention --nemesis pause --time-limit 300 --rate 200 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+s3sink-crash-before_commit        --workload s3sink --nemesis restart --env QUEEN_S3_CRASH_AT=before_commit,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200 --rate 50 --final-time-limit 400
+s3sink-lz-kill                    --workload s3sink --lazyfs --nemesis kill --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+scoped-part                       --workload scoped --via-proxy --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sf-w2-kill                        --workload queue --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w5-lz-kill                     --workload pipeline --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sh-rw-w2-lz-kill                  --workload queue --w2-partitions 400 --lazyfs --nemesis kill --time-limit 300 --rate 200 --queues 8 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+te1-none                          --workload txnelle --nemesis none --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30
+tm8-restart                       --workload txnmix --nemesis restart --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+w11-lock-restart                  --workload locks --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-idx-kill                      --workload feed --nemesis kill --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+w13-onleader-deaf                 --workload feed --nemesis leader-deaf --time-limit 300 --rate 200 --concurrency 3n --nemesis-interval 20 --env QUEEN_FEED_ON_LEADER=true,QUEEN_STORE_REPACK_EVERY_S=30
+x-sem-leader-deaf                 --workload semaphore --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 14, 5 nodes: 50 tests, about 311 min
+diskfull-pipeline                 --workload pipeline --nemesis disk-full --db-targets one,minority --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-kafka-lz-kill                 --workload kafka --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-locks-only                    --workload locks --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w1-kill                         --workload log --batch-sends 8 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-log-none                      --workload log --binary --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-pipeline-kill                 --workload pipeline --binary --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-part-t1                       --workload duppush --nemesis partition --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+dup-pause-t1                      --workload duppush --nemesis pause --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+eph-part                          --workload ephemeral --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fs-runner-py-rust                 --workload feedstream --nemesis runner --feed-sdks python,rust --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-clock                    --workload kafka --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-txn-none                 --workload kafka --txn --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-kill                        --workload kafka --sub-via-kafka subscribe --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-txn-kill                    --workload kafka --sub-via-kafka assign,subscribe --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-oneport-part              --workload bank --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-counter-kill                   --workload counter --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-duppush-pause                  --workload duppush --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-locks-kill                     --workload locks --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-gquorum                --workload log --txn --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-gleader                   --workload pipeline --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-partkill                  --workload pipeline --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-deaf                   --workload txnelle --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-gquorum                --workload txnelle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-member-snap                --workload queue --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_LOG_KEEP=16,QUEEN_RAFT_PURGE_HOLD_S=5,QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-pause                      --workload queue --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-part                       --workload register --nemesis partition --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3c-kill                      --workload claim --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-member-kill                --workload pipeline --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w6-part                       --workload dedup --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w6-pause                      --workload dedup --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w7-part                       --workload dlq --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-bridge                     --workload retention --nemesis bridge --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-membership                 --workload retention --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w1-part                         --workload log --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-clock                 --workload filtered --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-deaf                  --workload filtered --nemesis leader-deaf --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-packet                    --workload link --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-link-part                      --workload link --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w8-leader-deaf                 --workload retention --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+s3sink-kill                       --workload s3sink --nemesis kill --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+s3sink-part                       --workload s3sink --nemesis partition --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+seek-none                         --workload seek --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sh-w1-part                        --workload log --nemesis partition --time-limit 300 --rate 200 --queues 8 --env QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+tm1-kill                          --workload txnmix --nemesis kill --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30
+tm8-clock                         --workload txnmix --nemesis clock --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+tm8-member                        --workload txnmix --nemesis membership --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+w13-clock                         --workload feed --nemesis clock --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_STORE_REPACK_EVERY_S=30
+w2-extend-pause                   --workload queue --w2-extend --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-lock-kill-nooffload             --workload locks --no-offload --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-sem-wide-kill                   --workload semaphore --w11-limit 8 --w11-locks 2 --nemesis kill --time-limit 300 --rate 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 15, 5 nodes: 42 tests, about 255 min
+sw5-pipeline-lz-kill              --workload pipeline --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-queue-lz-kill                 --workload queue --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+b-w1-lz-kill                      --workload log --batch-sends 8 --lazyfs --nemesis kill --time-limit 300 --rate 200 --nemesis-interval 10 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-restart-filtered-fix       --workload dlqops --w23-filtered --nemesis restart --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-assign-lz-kill                  --workload kafka --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-part                        --workload kafka --sub-via-kafka subscribe --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-cache1-lz-kill            --workload bank --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-bank-oneport-gquorum           --workload bank --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-counter-none                   --workload counter --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-counter-pause                  --workload counter --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-duppush-kill                   --workload duppush --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-locks-pause                    --workload locks --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-segment-gquorum            --workload log --dedup-index segment --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-none                   --workload log --txn --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-none                    --workload txnmix --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnmix-segment-gquorum         --workload txnmix --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w2-leader-deaf                --workload queue --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-kill                       --workload register --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-lead-deaf                  --workload register --kv-route leader --nemesis leader-deaf --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-lead-kill                  --workload register --kv-route leader --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w4-bridge                     --workload elle --nemesis bridge --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w4-membership                 --workload elle --nemesis membership --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-corrupt-store              --workload pipeline --nemesis corrupt --corrupt-classes store --corrupt-remedy mix --time-limit 300 --rate 200 --nemesis-interval 10 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-membership                 --workload pipeline --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w6-kill                       --workload dedup --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-clock                      --workload retention --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w8-lz-kill                    --workload retention --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w9-leader-deaf                --workload streams --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+qo-delayed-none                   --workload queueopts --queue-opt delayed --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w2-kill                         --workload queue --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-reading-clock                  --workload reading --nemesis clock --time-limit 300 --rate 200 --final-time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w2-membership                  --workload queue --w2-partitions 400 --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w8-kill                        --workload retention --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+te1-kill                          --workload txnelle --nemesis kill --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30
+te8-kill                          --workload txnelle --nemesis kill --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+tm1-part                          --workload txnmix --nemesis partition --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30
+tm8-packet                        --workload txnmix --nemesis packet --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+w11-lock-leader-deaf              --workload locks --nemesis leader-deaf --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+w11-lock-part                     --workload locks --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w13-part                          --workload feed --nemesis partition --time-limit 300 --rate 200 --concurrency 3n --env QUEEN_STORE_REPACK_EVERY_S=30
+w2-fanout3-part                   --workload queue --w2-groups 3 --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-sem-membership                  --workload semaphore --nemesis membership --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 16, 5 nodes: 45 tests, about 269 min
+sw5-log-lz-kill                   --workload log --rate 200 --nemesis switch,kill --lazyfs --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-log-only                      --workload log --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw5-timers-only                   --workload timers --rate 200 --nemesis switch --time-limit 300 --switch-interval 35 --env QUEEN_STORE_REPACK_EVERY_S=30
+bin-queue-part                    --workload queue --binary --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+d-w2-member-snap                  --workload queue --nemesis membership,kill --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_RAFT_LOG_KEEP=16,QUEEN_RAFT_PURGE_HOLD_S=5,QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-lz-kill                    --workload dlqops --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-none                       --workload dlqops --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dlqops-none-filtered-fix          --workload dlqops --w23-filtered --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+dup-none-t1                       --workload duppush --nemesis none --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30 --time-limit 300 --rate 200
+eph-none                          --workload ephemeral --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fr-filtered-kill                  --workload filtered --binary --pad-bytes 600 --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+k-sub-packet                      --workload kafka --sub-via-kafka subscribe --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-partkill                  --workload bank --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-claim-lz-kill                  --workload claim --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-claim-part                     --workload claim --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-dedup-lz-kill                  --workload dedup --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-dedup-pause                    --workload dedup --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-none                       --workload log --rate 200 --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-log-txn-restart                --workload log --txn --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-pipe-oneport-part              --workload pipeline --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-queue-none                     --workload queue --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-queue-part                     --workload queue --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-sem-none                       --workload semaphore --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-txnelle-oneport-part           --workload txnelle --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3-leader-deaf                --workload register --nemesis leader-deaf --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3c-leader-deaf               --workload claim --nemesis leader-deaf --time-limit 300 --rate 100 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3c-lz-kill                   --workload claim --lazyfs --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w3c-pause-2                   --workload claim --nemesis pause --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w4-kill                       --workload elle --nemesis kill --time-limit 300 --rate 100 --env QUEEN_STORE_REPACK_EVERY_S=30
+p11-w5-clock                      --workload pipeline --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+packet-elle                       --workload elle --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+packet-register                   --workload register --nemesis packet --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+pgsink-none                       --workload pgsink --nemesis none --time-limit 300 --rate 200 --rate 50 --final-time-limit 400 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w5-restart                      --workload pipeline --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+r-w9-part                         --workload streams --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rt-filtered-kill                  --workload filtered --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+rw-w1-part                        --workload log --nemesis partition --time-limit 300 --rate 200 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sf-w1-lz-kill                     --workload log --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_STORE_REPACK_EVERY_S=30
+sh-rw-w2-kill                     --workload queue --w2-partitions 400 --nemesis kill --time-limit 300 --rate 200 --queues 8 --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000,QUEEN_RAFT_SEGMENT_BYTES=262144,QUEEN_QLOG_SEAL_AGE_S=10,QUEEN_QLOG_SHARDS=4,QUEEN_STORE_REPACK_EVERY_S=30
+ten6-g3-pause                     --workload tenants --tenants 6 --raft-groups 3 --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+tm1-none                          --workload txnmix --nemesis none --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=1,QUEEN_STORE_REPACK_EVERY_S=30
+tm8-part                          --workload txnmix --nemesis partition --time-limit 300 --rate 200 --env QUEEN_PLANNER_THREADS=8,QUEEN_STORE_REPACK_EVERY_S=30 --require-planner-spread
+w11-sem-pause                     --workload semaphore --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+w2-extend-kill                    --workload queue --w2-extend --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+x-sem-lz-kill                     --workload semaphore --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30

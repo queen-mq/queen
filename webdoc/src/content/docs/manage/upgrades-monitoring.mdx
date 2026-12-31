@@ -243,7 +243,7 @@ echo "QUEEN_VERSION=<new-version>" >> .env
 for n in 1 2 3; do docker compose up -d --wait queen-$n; done
 ```
 
-We rolled three nodes from 2.12.2 to 3.0 this way while a client pushed a message every 100 ms. All 425 were stored, 423 of them at the first try, and the longest gap between two was one second. Pushing an old one again returned `duplicate`: the deduplication memory survived too. That was one roll by hand: our [Jepsen tests](/benchmarks/jepsen/) don't cover an upgrade yet.
+We rolled three nodes from 2.12.2 to 3.0 this way while a client pushed a message every 100 ms. All 425 were stored, 423 of them at the first try, and the longest gap between two was one second. Pushing an old one again returned `duplicate`: the deduplication memory survived too. Nine of our [Jepsen tests](/benchmarks/jepsen/) upgrade a cluster from 2.12.3 while clients work, and all were valid.
 
 On your own machines, do the same by hand, one machine at a time:
 
@@ -268,6 +268,8 @@ A cluster with [sub-clusters](/manage/sub-clusters/) is upgraded the same way, o
 <Why>Two nodes of three must be up for anything to commit. One node at a time, each one healthy before the next, keeps two up at every moment, and the clients see at most a slower answer.</Why>
 
 ## From 2.12 to 3.0
+
+3.0.0-rc.1 is a release candidate, ready to try. For production stay on 2.12.3 until 3.0.0 is out.
 
 The upgrade is the same roll, and your clients can stay as they are. Four things are different:
 
@@ -334,7 +336,7 @@ The same problems head the Nodes tab, over its rows, each with why. The six numb
 
 ```bash
 curl -s http://10.0.0.13:6632/health
-{"status":"healthy","engine":"raft","version":"3.0.0",
+{"status":"healthy","engine":"raft","version":"3.0.0-rc.1",
  "raft":{"role":"leader","leader":true,"term":1,"applied":5,"commit":5,"lag":0,
   "quorumAckMs":8,"storageReady":true,"clusterVersion":10,"kinds":10,
   "apply":{"failure":null,"skipped":[]}}}

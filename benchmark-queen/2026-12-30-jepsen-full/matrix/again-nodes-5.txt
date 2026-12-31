@@ -1,0 +1,16 @@
+ns-bank-cache1-gquorum            --workload bank --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-bank-cache1-kill               --workload bank --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-bank-cache1-lz-kill            --workload bank --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-bank-cache1-part               --workload bank --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+ns-bank-clock                     --workload bank --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-deaf                      --workload bank --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+ns-bank-gleader                   --workload bank --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,97 @@
+start	end	cluster	test	verdict	arguments
+2026-12-31T05:23:07Z	2026-12-31T05:28:56Z	16	mv-home-bank-crash-cutover	valid	--workload bank --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active --move-home
+2026-12-31T05:29:07Z	2026-12-31T05:34:56Z	16	mv-home-elle-move-c	valid	--workload elle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:31:23Z	2026-12-31T05:36:58Z	8	mv-bank-step	valid	--workload bank --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T05:31:52Z	2026-12-31T05:38:16Z	12	mv-dlq-step	valid	--workload dlq --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T05:32:17Z	2026-12-31T05:37:46Z	5	ns-bank-clock	valid	--workload bank --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T05:33:25Z	2026-12-31T05:39:30Z	15	mv-eph-step	valid	--workload ephemeral --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T05:35:00Z	2026-12-31T05:40:39Z	10	mv-counter-step	valid	--workload counter --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T05:35:07Z	2026-12-31T05:40:41Z	16	mv-home-queue-kill-c	valid	--workload queue --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:35:22Z	2026-12-31T05:41:41Z	6	ns-bank-deaf	valid	--workload bank --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T05:35:54Z	2026-12-31T05:41:37Z	1	ns-bank-cache1-gquorum	valid	--workload bank --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+2026-12-31T05:35:57Z	2026-12-31T05:41:46Z	7	ns-bank-gleader	valid	--workload bank --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30
+2026-12-31T05:36:08Z	2026-12-31T05:41:57Z	14	mv-elle-step	valid	--workload elle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T05:37:08Z	2026-12-31T05:42:43Z	8	mv-home-dedup-move-c	valid	--workload dedup --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:37:56Z	2026-12-31T05:43:36Z	5	mv-home-claim-kill-c3	valid	--workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+2026-12-31T05:38:02Z	2026-12-31T05:43:37Z	9	mv-claim-step	valid	--workload claim --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+2026-12-31T05:38:18Z	2026-12-31T05:44:02Z	2	ns-bank-cache1-kill	valid	--workload bank --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+2026-12-31T05:38:27Z	2026-12-31T05:44:51Z	12	mv-home-dlq-move-c2	valid	--workload dlq --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:39:21Z	2026-12-31T05:44:54Z	3	ns-bank-cache1-lz-kill	valid	--workload bank --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+2026-12-31T05:39:40Z	2026-12-31T05:45:35Z	15	mv-home-duppush-move-c	valid	--workload duppush --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:40:50Z	2026-12-31T05:47:09Z	10	mv-home-dlq-kill	valid	--workload dlq --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:40:52Z	2026-12-31T05:47:47Z	16	mv-home-txnelle-kill-c	valid	--workload txnelle --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:41:50Z	2026-12-31T05:48:08Z	1	mv-home-bank-lz-kill-c	valid	--workload bank --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:41:52Z	2026-12-31T05:47:31Z	6	mv-home-claim-move	valid	--workload claim --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+2026-12-31T05:41:57Z	2026-12-31T05:47:31Z	7	mv-home-counter-step-c	valid	--workload counter --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:42:08Z	2026-12-31T05:48:22Z	14	mv-home-dlq-step	valid	--workload dlq --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:42:53Z	2026-12-31T05:48:28Z	8	mv-home-kvttl-move-c2	valid	--workload kvttl --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:43:47Z	2026-12-31T05:49:22Z	9	mv-home-dedup-step-c	valid	--workload dedup --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:43:47Z	2026-12-31T05:51:07Z	5	mv-home-k-txn-step-c	valid	--workload kafka --txn --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+2026-12-31T05:44:13Z	2026-12-31T05:49:53Z	2	mv-home-bank-move-c	valid	--workload bank --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:44:17Z	2026-12-31T05:49:56Z	11	mv-dedup-step	valid	--workload dedup --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T05:45:02Z	2026-12-31T05:50:41Z	12	mv-home-log-move-c	valid	--workload log --rate 200 --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:45:08Z	2026-12-31T05:50:49Z	3	mv-home-claim-kill-c1	valid	--workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+2026-12-31T05:45:46Z	2026-12-31T05:52:05Z	15	mv-home-pipe-step	valid	--workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:46:50Z	2026-12-31T05:52:15Z	4	ns-bank-cache1-part	valid	--workload bank --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_REPACK_EVERY_S=30,QUEEN_STORE_CACHE_BYTES=1
+2026-12-31T05:46:51Z	2026-12-31T05:53:31Z	13	mv-duppush-step	valid	--workload duppush --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T05:47:21Z	2026-12-31T05:52:59Z	10	mv-home-kvttl-step-c	valid	--workload kvttl --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:47:42Z	2026-12-31T05:53:16Z	7	mv-home-kvttl-move-c1	valid	--workload kvttl --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:47:42Z	2026-12-31T05:53:21Z	6	mv-home-kvttl-kill	valid	--workload kvttl --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:47:58Z	2026-12-31T05:55:37Z	16	mv-k-txn-step	valid	--workload kafka --txn --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T05:48:20Z	2026-12-31T05:54:23Z	1	mv-home-eph-move-c	valid	--workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+2026-12-31T05:48:33Z	2026-12-31T05:55:08Z	14	mv-home-pipe-kill-c	valid	--workload pipeline --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:48:38Z	2026-12-31T05:54:24Z	8	mv-home-seek-move-c1	valid	--workload seek --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:49:33Z	2026-12-31T05:55:07Z	9	mv-home-kvttl-move-c3	valid	--workload kvttl --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:50:03Z	2026-12-31T05:56:23Z	2	mv-home-k-move-c	valid	--workload kafka --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+2026-12-31T05:50:07Z	2026-12-31T05:56:27Z	11	mv-home-dlq-move-c1	valid	--workload dlq --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:50:52Z	2026-12-31T05:56:22Z	12	mv-home-sem-kill-c	valid	--workload semaphore --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:51:02Z	2026-12-31T05:58:40Z	3	mv-home-k-txn-kill-c	valid	--workload kafka --txn --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+2026-12-31T05:51:17Z	2026-12-31T05:56:52Z	5	mv-home-register-move-c	valid	--workload register --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+2026-12-31T05:52:16Z	2026-12-31T05:58:00Z	15	mv-home-timers-step-c	valid	--workload timers --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:52:30Z	2026-12-31T05:58:05Z	4	mv-home-claim-kill-c2	valid	--workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+2026-12-31T05:53:11Z	2026-12-31T05:58:54Z	10	mv-home-seek-move-c3	valid	--workload seek --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:53:27Z	2026-12-31T05:59:31Z	7	mv-home-seek-kill	valid	--workload seek --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:53:32Z	2026-12-31T05:59:06Z	6	mv-home-register-step	valid	--workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+2026-12-31T05:53:46Z	2026-12-31T06:00:11Z	13	mv-home-dlq-move-c3	valid	--workload dlq --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:54:34Z	2026-12-31T06:00:44Z	8	mv-k-none	valid	--workload kafka --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T05:54:36Z	2026-12-31T06:00:18Z	1	mv-home-queue-move	valid	--workload queue --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:55:18Z	2026-12-31T06:01:03Z	14	mv-home-timers-move-c	valid	--workload timers --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:55:19Z	2026-12-31T06:01:02Z	9	mv-home-seek-move-c2	valid	--workload seek --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:55:48Z	2026-12-31T06:02:08Z	16	mv-txnmix-step	valid	--workload txnmix --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T05:56:32Z	2026-12-31T06:05:02Z	12	mv-k-txn-move	valid	--workload kafka --txn --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T05:56:33Z	2026-12-31T06:02:18Z	2	mv-home-queue-skip-step-c	valid	--workload queue --nemesis move-step --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:56:37Z	2026-12-31T06:02:12Z	11	mv-home-locks-move-c	valid	--workload locks --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:57:03Z	2026-12-31T06:03:22Z	5	mv-home-txnmix-step-c	valid	--workload txnmix --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:58:11Z	2026-12-31T06:04:31Z	15	mv-k-txn-pause	valid	--workload kafka --txn --nemesis move,pause --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T05:58:20Z	2026-12-31T06:08:40Z	4	mv-home-k-txn-move-c	valid	--workload kafka --txn --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+2026-12-31T05:58:53Z	2026-12-31T06:04:35Z	3	mv-home-queue-step	valid	--workload queue --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T05:59:06Z	2026-12-31T06:06:35Z	10	mv-k-txn-kill	valid	--workload kafka --txn --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T05:59:18Z	2026-12-31T06:06:57Z	6	mv-k-kill	valid	--workload kafka --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T05:59:43Z	2026-12-31T06:06:02Z	7	mv-k-move	valid	--workload kafka --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T06:00:26Z	2026-12-31T06:06:46Z	13	mv-home-logtxn-clock	valid	--workload log --txn --rate 200 --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T06:00:32Z	2026-12-31T06:07:08Z	1	mv-home-txnelle-move-c	valid	--workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T06:00:54Z	2026-12-31T06:06:34Z	8	mv-register-step	valid	--workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+2026-12-31T06:01:13Z	2026-12-31T06:09:23Z	9	mv-k-sub-txn-move	valid	--workload kafka --sub-via-kafka assign,subscribe --txn --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T06:01:14Z	2026-12-31T06:08:13Z	14	mv-k-txn-part	valid	--workload kafka --txn --nemesis move,partition --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T06:02:24Z	2026-12-31T06:08:07Z	11	mv-home-seek-step	valid	--workload seek --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T06:02:30Z	2026-12-31T06:08:48Z	2	mv-home-txnelle-part-c	valid	--workload txnelle --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T06:03:34Z	2026-12-31T06:09:22Z	5	mv-logtxn-step	valid	--workload log --txn --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:04:42Z	2026-12-31T06:11:01Z	15	mv-txnelle-step	valid	--workload txnelle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:04:48Z	2026-12-31T06:11:06Z	3	mv-home-txnelle-pause	valid	--workload txnelle --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T06:05:13Z	2026-12-31T06:12:07Z	12	mv-streams-home-move	valid	--workload streams --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+2026-12-31T06:06:13Z	2026-12-31T06:11:52Z	7	mv-queue-step	valid	--workload queue --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:06:46Z	2026-12-31T06:12:30Z	10	mv-sem-step	valid	--workload semaphore --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:07:02Z	2026-12-31T06:13:27Z	13	mv-home-timers-lz-crash	valid	--workload timers --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active,move.apply_unindex --move-home
+2026-12-31T06:07:08Z	2026-12-31T06:13:32Z	6	mv-pipe-step	valid	--workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:07:21Z	2026-12-31T06:12:49Z	1	mv-kvttl-step	valid	--workload kvttl --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:08:19Z	2026-12-31T06:16:03Z	11	mv-k-txn-lz-kill	valid	--workload kafka --txn --lazyfs --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T06:08:24Z	2026-12-31T06:14:08Z	14	mv-timers-step	valid	--workload timers --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:08:56Z	2026-12-31T06:14:36Z	4	mv-home-register-kill-c	valid	--workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+2026-12-31T06:08:59Z	2026-12-31T06:14:28Z	2	mv-lists-step	valid	--workload lists --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+2026-12-31T06:09:33Z	2026-12-31T06:15:23Z	9	mv-seek-step	valid	--workload seek --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:11:18Z	2026-12-31T06:16:56Z	3	mv-locks-step	valid	--workload locks --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:13:43Z	2026-12-31T06:24:42Z	13	mv-k-txn-none	valid	--workload kafka --txn --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+2026-12-31T06:14:51Z	2026-12-31T06:21:31Z	4	mv-home-txnelle-step-c	valid	--workload txnelle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+2026-12-31T06:16:14Z	2026-12-31T06:23:13Z	11	mv-streams-home-kill	valid	--workload streams --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+2026-12-31T06:21:47Z	2026-12-31T06:27:36Z	4	mv-log-step	valid	--workload log --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+2026-12-31T06:25:01Z	2026-12-31T06:32:08Z	13	mv-streams-step	valid	--workload streams --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200

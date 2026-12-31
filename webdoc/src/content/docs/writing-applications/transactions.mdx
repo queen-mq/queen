@@ -160,11 +160,10 @@ On a cluster with [sub-clusters](/architecture/sub-clusters/), the queues, keys 
 
 <Fig id="cross-sub-clusters" caption="Prepare in both, decide once, apply in both. Then the client gets its response." />
 
-Four things are different:
+Three things are different:
 
 - **It takes longer.** Three writes one after the other instead of one. Keep in one [namespace](/writing-applications/namespaces/) what commits together all day.
-- **A duplicate and a lost condition have the reason `cross_vote_no`.** The `error` text starts with the cause, `duplicate` or `kv_precondition`. The clients don't recognize it as a lost condition, so `commit()` throws where it would return for one sub-cluster. The reason `cross_vote_busy` means another transaction held the same key or partition: send yours again.
-- **Put `required: true` on every condition.** {/* FAULT 11, 2026-12-29: remove this point when the broker honours a condition without `required` here (planner/cross.rs, `unconditional`). */}Without it the condition isn't checked, and the write replaces what is there. `once` and `.guard(lock)` always set it.
+- **It can say `cross_vote_busy`.** Another transaction held the same key or partition: send yours again. Every other reason is the one you'd get in one sub-cluster.
 - **Three things don't fit**: a `link`, a KV read of a key the same transaction writes, and a position on a partition that doesn't exist yet. The broker rejects them with `cross_step_unsupported`.
 
 <Why>A service that outgrows one leader still takes money and sends the receipt in one step. Without this you'd add an outbox between the two on the day you add machines.</Why>
@@ -179,7 +178,7 @@ A rollback returns HTTP 200 with `success: false`, a `reason`, and nothing writt
 | `kv_precondition` | A condition with `required: true` failed: a `once` marker that exists, an `expect` that missed, a lock that is gone. |
 | `duplicate` | A pushed `transactionId` is already in its partition's dedup window: the step already committed. |
 | `reserved` | Another write held that cursor for the whole wait: the broker already tried again until shortly before the deadline. Try again. |
-| `cross_vote_no`, `cross_vote_busy` | Only [over two sub-clusters](#when-it-touches-two-sub-clusters): a duplicate or a lost condition, or another transaction holds what this one needs. |
+| `cross_vote_busy` | Only [over two sub-clusters](#when-it-touches-two-sub-clusters): another transaction holds what this one needs. Try again. |
 | `bad_request`, `too_large` | A malformed operation, or a part over the entry limit. |
 
 The JavaScript client returns a lost condition from `commit()` and throws for the other reasons. A 503 is not a rollback: `retry`, `timeout`, `no_leader` and `outcome_unknown` mean the outcome is not known, so the call may still commit. Make every step safe to send twice, with a `once` marker or a push with a fixed `transactionId`.

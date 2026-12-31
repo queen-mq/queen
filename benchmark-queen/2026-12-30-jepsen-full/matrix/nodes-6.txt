@@ -1,0 +1,319 @@
+# rig 1, 6 nodes: 21 tests, about 125 min
+mv-txnmix-kill                    --workload txnmix --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-lz-kill                 --workload txnmix --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-kill                     --workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-duppush-kill                   --workload duppush --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-home-kvttl-kill                --workload kvttl --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-locks-move-c              --workload locks --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-register-kill-c           --workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+mv-home-sem-kill-c                --workload semaphore --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-txnelle-step-c            --workload txnelle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-pipe-cache1-step               --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-pipe-clock                     --workload pipeline --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-step                  --workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-sem-part                       --workload semaphore --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-streams-move                   --workload streams --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+sc-lists-kill                     --workload lists --nemesis kill --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+fo-crash-kill                     --workload failover --standby-nodes 3 --failover crash --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-crash-kill-2                   --workload failover --standby-nodes 3 --failover crash --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-crash-part-2                   --workload failover --standby-nodes 3 --failover crash --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-crash-pause                    --workload failover --standby-nodes 3 --failover crash --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-groups-planned-smoke           --workload failover --standby-nodes 3 --failover planned --tenants 4 --raft-groups 2 --txn --nemesis none --time-limit 180 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-seed-crash-pause               --workload failover --standby-nodes 3 --failover crash --standby-seed --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 2, 6 nodes: 18 tests, about 109 min
+mv-bank-clock                     --workload bank --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-part                      --workload bank --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-step                     --workload claim --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-dedup-move                     --workload dedup --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-step                      --workload elle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-eph-kill                       --workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-eph-pause                      --workload ephemeral --nemesis move,pause --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-home-register-move-c           --workload register --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+mv-home-seek-move-c1              --workload seek --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-logtxn-kill                    --workload log --txn --rate 200 --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-move                      --workload pipeline --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-restart                   --workload pipeline --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-queue-move                     --workload queue --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-sem-move                       --workload semaphore --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-timers-step                    --workload timers --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-t1-step                --workload txnelle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_PLANNER_THREADS=1
+fo-crash-lz-kill                  --workload failover --standby-nodes 3 --failover crash --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-groups-crash-pause             --workload failover --standby-nodes 3 --failover crash --tenants 4 --raft-groups 2 --txn --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 3, 6 nodes: 20 tests, about 125 min
+mv-logtxn-clock-c3                --workload log --txn --rate 200 --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-lz-kill                 --workload log --txn --rate 200 --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-lz-kill               --workload register --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-bank-lz-kill                   --workload bank --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-pause                     --workload bank --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-counter-kill                   --workload counter --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-eph-move                       --workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-home-claim-kill-c1             --workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+mv-home-duppush-move-c            --workload duppush --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-txnmix-step-c             --workload txnmix --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-locks-part                     --workload locks --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-move                    --workload log --txn --rate 200 --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-segment-kill              --workload pipeline --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-queue-lz-kill                  --workload queue --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-queue-part                     --workload queue --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-streams-none                   --workload streams --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-txnelle-kill                   --workload txnelle --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-pause                   --workload txnmix --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+fo-planned-restart                --workload failover --standby-nodes 3 --failover planned --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-groups-seed-kv-kill            --workload failover --standby-nodes 3 --failover crash --tenants 4 --raft-groups 2 --txn --standby-seed --w12-kv --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 4, 6 nodes: 18 tests, about 107 min
+mv-bank-crash-cutover             --workload bank --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active
+mv-counter-step                   --workload counter --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-lz-kill                   --workload elle --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-move                      --workload elle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-home-dlq-move-c3               --workload dlq --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-kvttl-step-c              --workload kvttl --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-seek-kill                 --workload seek --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-kvttl-step                     --workload kvttl --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-locks-step                     --workload locks --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-log-segment-kill               --workload log --rate 200 --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-queue-skip-step                --workload queue --nemesis move-step --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-seek-step                      --workload seek --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-timers-lz-crash-c1             --workload timers --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active,move.apply_unindex
+fo-behind-txn                     --workload failover --standby-nodes 3 --failover crash-behind --txn --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-crash-smoke                    --workload failover --standby-nodes 3 --failover crash --nemesis none --time-limit 180 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-planned-txn-kill               --workload failover --standby-nodes 3 --failover planned --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-kv-crash-pause                 --workload failover --standby-nodes 3 --failover crash --w12-kv --txn --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-up-kv-planned                  --workload failover --standby-nodes 3 --failover planned --failover-at 250 --w12-kv --txn --nemesis upgrade --bin-old /root/bin/queen-old --upgrade-mode standby-first --upgrade-interval 20 --time-limit 400 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 5, 6 nodes: 15 tests, about 96 min
+mv-home-kvttl-move-c1             --workload kvttl --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-bank-lz-step                   --workload bank --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-counter-move                   --workload counter --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-counter-part                   --workload counter --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-eph-none                       --workload ephemeral --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-home-pipe-kill-c               --workload pipeline --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-queue-move                --workload queue --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-txnelle-kill-c            --workload txnelle --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-k-sub-txn-move                 --workload kafka --sub-via-kafka assign,subscribe --txn --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-kvttl-move                     --workload kvttl --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-part                    --workload log --txn --rate 200 --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-packet                    --workload pipeline --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-sem-step                       --workload semaphore --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-timers-lz-crash-c3             --workload timers --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active,move.apply_unindex
+sb-kv-crash-lz-kill               --workload failover --standby-nodes 3 --failover crash --w12-kv --txn --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 6, 6 nodes: 19 tests, about 116 min
+mv-home-kvttl-move-c3             --workload kvttl --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-bank-cache1-kill               --workload bank --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-bank-kill                      --workload bank --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-duppush-part                   --workload duppush --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-duppush-step                   --workload duppush --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-home-eph-move-c                --workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+mv-home-seek-step                 --workload seek --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-txnelle-part-c            --workload txnelle --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-txnelle-pause             --workload txnelle --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-timers-move                    --workload timers --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-step                   --workload txnelle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-move                    --workload txnmix --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-part                    --workload txnmix --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+fo-planned-pause                  --workload failover --standby-nodes 3 --failover planned --nemesis pause --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-groups-crash-kill              --workload failover --standby-nodes 3 --failover crash --tenants 4 --raft-groups 2 --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-kv-crash-part                  --workload failover --standby-nodes 3 --failover crash --w12-kv --txn --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-kv-planned-smoke               --workload failover --standby-nodes 3 --failover planned --w12-kv --nemesis none --time-limit 180 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-seed-crash-part                --workload failover --standby-nodes 3 --failover crash --standby-seed --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-up-sbfirst-crash               --workload failover --standby-nodes 3 --failover crash --failover-at 250 --nemesis upgrade --bin-old /root/bin/queen-old --upgrade-mode standby-first --upgrade-interval 20 --time-limit 400 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 7, 6 nodes: 21 tests, about 129 min
+mv-dlq-skip-step                  --workload dlq --nemesis move-step --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-part                      --workload elle --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-eph-step                       --workload ephemeral --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-home-claim-move                --workload claim --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+mv-home-counter-step-c            --workload counter --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-dlq-move-c1               --workload dlq --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-elle-move-c               --workload elle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-queue-step                --workload queue --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-k-none                         --workload kafka --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-pause                    --workload kafka --txn --nemesis move,pause --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-lists-kill                     --workload lists --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+mv-pipe-lz-step                   --workload pipeline --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-skip-step                 --workload pipeline --nemesis move-step --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-t1-step                   --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_PLANNER_THREADS=1
+mv-register-cache1-kill           --workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1 --concurrency 10
+mv-txnelle-move                   --workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-clock                   --workload txnmix --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+fo-behind-txn-part                --workload failover --standby-nodes 3 --failover crash-behind --txn --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-crash-txn-kill-2               --workload failover --standby-nodes 3 --failover crash --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-groups-crash-part              --workload failover --standby-nodes 3 --failover crash --tenants 4 --raft-groups 2 --txn --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-kv-crash-smoke                 --workload failover --standby-nodes 3 --failover crash --w12-kv --nemesis none --time-limit 180 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 8, 6 nodes: 28 tests, about 176 min
+mv-sem-lz-kill-c8                 --workload semaphore --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-streams-part                   --workload streams --nemesis move,partition --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-bank-move                      --workload bank --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-packet                    --workload bank --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-move                     --workload claim --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-counter-lz-kill                --workload counter --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dlq-move                       --workload dlq --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-kill                      --workload elle --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-home-log-move-c                --workload log --rate 200 --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-queue-skip-step-c         --workload queue --nemesis move-step --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-timers-move-c             --workload timers --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-k-txn-none                     --workload kafka --txn --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-lists-part                     --workload lists --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+mv-log-cache1-kill                --workload log --rate 200 --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-seek-move                      --workload seek --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-streams-crash-cutover          --workload streams --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --crash-points move.apply_frozen,move.apply_moved,move.apply_active
+mv-txnelle-lz-kill                --workload txnelle --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-lz-step                --workload txnelle --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+sc-lists-none                     --workload lists --nemesis none --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+sc-txnmix-clock-fix               --workload txnmix --nemesis clock --sub-clusters 3,3 --queues 3 --time-limit 300
+fo-behind-kill                    --workload failover --standby-nodes 3 --failover crash-behind --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-crash-clock                    --workload failover --standby-nodes 3 --failover crash --nemesis clock --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-planned-smoke                  --workload failover --standby-nodes 3 --failover planned --nemesis none --time-limit 180 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-kv-behind                      --workload failover --standby-nodes 3 --failover crash-behind --w12-kv --txn --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-kv-crash-kill                  --workload failover --standby-nodes 3 --failover crash --w12-kv --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-kv-planned-kill                --workload failover --standby-nodes 3 --failover planned --w12-kv --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-seed-kv-crash-kill             --workload failover --standby-nodes 3 --failover crash --standby-seed --w12-kv --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-up-srcfirst-crash              --workload failover --standby-nodes 3 --failover crash --failover-at 250 --nemesis upgrade --bin-old /root/bin/queen-old --upgrade-mode source-first --upgrade-interval 20 --time-limit 400 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 9, 6 nodes: 18 tests, about 115 min
+mv-sem-lz-kill-c9                 --workload semaphore --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-restart                 --workload txnmix --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-step                      --workload bank --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-duppush-move                   --workload duppush --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-home-k-txn-step-c              --workload kafka --txn --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+mv-k-txn-part                     --workload kafka --txn --nemesis move,partition --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-lists-step                     --workload lists --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+mv-log-move                       --workload log --rate 200 --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-step                    --workload log --txn --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-cache1-kill               --workload pipeline --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-pipe-pause                     --workload pipeline --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-skip-kill                 --workload pipeline --nemesis move,kill --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-sem-kill                       --workload semaphore --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-streams-home-kill              --workload streams --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+mv-txnelle-restart                --workload txnelle --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+sc-lists-lz-kill                  --workload lists --lazyfs --nemesis kill --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+fo-crash-part                     --workload failover --standby-nodes 3 --failover crash --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-up-mid-crash                   --workload failover --standby-nodes 3 --failover crash --failover-at 130 --nemesis upgrade --bin-old /root/bin/queen-old --upgrade-mode standby-first --upgrade-interval 40 --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 10, 6 nodes: 17 tests, about 113 min
+mv-eph-kill-c8                    --workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-logtxn-clock-c2                --workload log --txn --rate 200 --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-lz-step                 --workload log --txn --rate 200 --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-cache1-step               --workload bank --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-home-dlq-kill                  --workload dlq --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-dlq-move-c2               --workload dlq --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-pipe-step                 --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-k-move                         --workload kafka --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-lz-kill                  --workload kafka --txn --lazyfs --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-log-part                       --workload log --rate 200 --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-pause                   --workload log --txn --rate 200 --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-kill                      --workload pipeline --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-part                      --workload pipeline --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-queue-skip-move                --workload queue --nemesis move --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-streams-restart                --workload streams --nemesis move,restart --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-timers-lz-crash                --workload timers --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active,move.apply_unindex
+mv-txnelle-clock                  --workload txnelle --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+# rig 11, 6 nodes: 14 tests, about 90 min
+mv-dlq-step                       --workload dlq --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-duppush-lz-kill                --workload duppush --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-home-dedup-move-c              --workload dedup --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-k-txn-kill-c              --workload kafka --txn --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+mv-home-seek-move-c2              --workload seek --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-locks-lz-kill                  --workload locks --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-restart                 --workload log --txn --rate 200 --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-lz-crash-cutover          --workload pipeline --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active
+mv-sem-lz-kill                    --workload semaphore --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-streams-home-move              --workload streams --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+mv-txnelle-pause                  --workload txnelle --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-t1-step                 --workload txnmix --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_PLANNER_THREADS=1
+fo-crash-txn-lz-kill              --workload failover --standby-nodes 3 --failover crash --txn --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-crash-txn-part                 --workload failover --standby-nodes 3 --failover crash --txn --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 12, 6 nodes: 17 tests, about 108 min
+mv-eph-kill-c9                    --workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-bank-restart                   --workload bank --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dedup-segment-step             --workload dedup --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-dedup-step                     --workload dedup --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-home-claim-kill-c3             --workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+mv-home-queue-kill-c              --workload queue --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-register-step             --workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+mv-k-txn-move                     --workload kafka --txn --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-streams-kill                   --workload streams --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-streams-pause                  --workload streams --nemesis move,pause --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-txnelle-part                   --workload txnelle --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-lz-step                 --workload txnmix --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+fo-crash-all                      --workload failover --standby-nodes 3 --failover crash --nemesis all --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-crash-txn-kill                 --workload failover --standby-nodes 3 --failover crash --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-seed-crash-snapkill            --workload failover --standby-nodes 3 --failover crash --standby-seed --nemesis snap-kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-seed-planned-kill              --workload failover --standby-nodes 3 --failover planned --standby-seed --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-up-sbfirst-planned             --workload failover --standby-nodes 3 --failover planned --failover-at 250 --nemesis upgrade --bin-old /root/bin/queen-old --upgrade-mode standby-first --upgrade-interval 20 --time-limit 400 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 13, 6 nodes: 19 tests, about 114 min
+mv-logtxn-clock                   --workload log --txn --rate 200 --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-eph-part                       --workload ephemeral --nemesis move,partition --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-home-bank-crash-cutover        --workload bank --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active --move-home
+mv-home-dedup-step-c              --workload dedup --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-logtxn-clock              --workload log --txn --rate 200 --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-seek-move-c3              --workload seek --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-k-txn-step                     --workload kafka --txn --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-log-cache1-step                --workload log --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-log-segment-step               --workload log --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-queue-kill                     --workload queue --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-cache1-step           --workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1 --concurrency 10
+mv-register-kill                  --workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-seek-kill                      --workload seek --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-timers-kill                    --workload timers --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+sc-lists-pause                    --workload lists --nemesis pause --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+fo-crash-lz-kill-2                --workload failover --standby-nodes 3 --failover crash --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-crash-restart                  --workload failover --standby-nodes 3 --failover crash --nemesis restart --time-limit 300 --rate 200 --nemesis-interval 20 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-seed-crash-lz-kill             --workload failover --standby-nodes 3 --failover crash --standby-seed --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-seed-crash-smoke               --workload failover --standby-nodes 3 --failover crash --standby-seed --nemesis none --time-limit 240 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 14, 6 nodes: 16 tests, about 97 min
+mv-txnelle-packet                 --workload txnelle --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dedup-segment-kill             --workload dedup --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-dlq-kill                       --workload dlq --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-kvttl-kill                     --workload kvttl --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-lists-move                     --workload lists --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+mv-locks-kill                     --workload locks --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-log-kill                       --workload log --rate 200 --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-log-step                       --workload log --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-packet                  --workload log --txn --rate 200 --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-lz-kill                   --workload pipeline --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-segment-step              --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-register-move                  --workload register --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-streams-step                   --workload streams --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+sb-groups-behind                  --workload failover --standby-nodes 3 --failover crash-behind --tenants 4 --raft-groups 2 --txn --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-seed-crash-kill                --workload failover --standby-nodes 3 --failover crash --standby-seed --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-seed-planned-smoke             --workload failover --standby-nodes 3 --failover planned --standby-seed --nemesis none --time-limit 240 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 15, 6 nodes: 24 tests, about 153 min
+mv-home-kvttl-move-c2             --workload kvttl --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-log-lz-kill                    --workload log --rate 200 --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-clock-c1                --workload log --txn --rate 200 --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-part                     --workload claim --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-home-bank-lz-kill-c            --workload bank --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-bank-move-c               --workload bank --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-dlq-step                  --workload dlq --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-home-k-txn-move-c              --workload kafka --txn --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+mv-home-timers-lz-crash           --workload timers --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active,move.apply_unindex --move-home
+mv-home-timers-step-c             --workload timers --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-k-kill                         --workload kafka --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-kill                     --workload kafka --txn --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-locks-move                     --workload locks --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-step                      --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-part                  --workload register --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-txnmix-packet                  --workload txnmix --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-step                    --workload txnmix --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+sc-lists-packet                   --workload lists --nemesis packet --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+sc-logtxn-clock-fix               --workload log --txn --rate 200 --nemesis clock --sub-clusters 3,3 --queues 3 --time-limit 300
+fo-planned-kill                   --workload failover --standby-nodes 3 --failover planned --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-planned-lz-kill                --workload failover --standby-nodes 3 --failover planned --lazyfs --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-planned-part                   --workload failover --standby-nodes 3 --failover planned --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-groups-planned-kill            --workload failover --standby-nodes 3 --failover planned --tenants 4 --raft-groups 2 --txn --nemesis kill --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-up-srcfirst-planned            --workload failover --standby-nodes 3 --failover planned --failover-at 250 --nemesis upgrade --bin-old /root/bin/queen-old --upgrade-mode source-first --upgrade-interval 20 --time-limit 400 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 16, 6 nodes: 18 tests, about 110 min
+mv-streams-lz-kill                --workload streams --lazyfs --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-claim-lz-kill                  --workload claim --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-dedup-kill                     --workload dedup --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dedup-lz-kill                  --workload dedup --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dedup-part                     --workload dedup --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-eph-restart                    --workload ephemeral --nemesis move,restart --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-home-claim-kill-c2             --workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10 --move-home
+mv-home-k-move-c                  --workload kafka --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200 --move-home
+mv-home-txnelle-move-c            --workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --move-home
+mv-queue-step                     --workload queue --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-lz-crash-all          --workload register --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_arriving,move.apply_import,move.apply_frozen,move.apply_moved,move.apply_active,move.apply_drop --concurrency 10
+mv-timers-lz-crash-c2             --workload timers --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active,move.apply_unindex
+mv-txnelle-crash-freeze           --workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved
+mv-txnelle-crash-take             --workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_import,move.apply_active,move.apply_unindex
+sc-lists-part                     --workload lists --nemesis partition --sub-clusters 3,3 --queues 3 --time-limit 300 --rate 50
+fo-behind                         --workload failover --standby-nodes 3 --failover crash-behind --nemesis none --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+fo-planned-txn-part               --workload failover --standby-nodes 3 --failover planned --txn --nemesis partition --time-limit 300 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30
+sb-groups-crash-smoke             --workload failover --standby-nodes 3 --failover crash --tenants 4 --raft-groups 2 --txn --nemesis none --time-limit 180 --rate 200 --env QUEEN_STORE_REPACK_EVERY_S=30

@@ -29,10 +29,11 @@ const queen = new Queen({ url: 'http://localhost:6632' })
 await queen.close()
 ```
 
-Node.js 24 or later. With `urls: [...]` instead of `url`, the client sends each consumer's pops to
-the node that a consistent hash of its queue, partition and group picks (the default `affinity`
-strategy; `round-robin`, `session` and [`namespace`](/writing-applications/namespaces/#save-a-hop) are
-the others), and fails over to another node on a network error or a 5xx.
+Node.js 24 or later. With `urls: [...]` instead of `url`, the client sends each call to a node of the
+sub-cluster that holds its [namespace](/writing-applications/namespaces/#save-a-hop). On a cluster
+without sub-clusters each consumer stays on the node that a consistent hash of its queue, partition
+and group picks, as with the `affinity` strategy (`round-robin` and `session` are the others). On a
+network error or a 5xx it fails over to another node.
 [README](https://github.com/queen-mq/queen/tree/master/clients/client-js)
 
 </TabItem>
@@ -58,11 +59,11 @@ Python 3.9 or later. The client is asyncio from end to end, and `url` is a keywo
 <TabItem label="Go">
 
 ```bash
-go get github.com/smartpricing/queen/clients/client-go/v2
+go get github.com/smartpricing/queen/clients/client-go/v3
 ```
 
 ```go
-import queen "github.com/smartpricing/queen/clients/client-go/v2"
+import queen "github.com/smartpricing/queen/clients/client-go/v3"
 
 client, err := queen.New("http://localhost:6632")
 if err != nil {
@@ -323,7 +324,7 @@ that kept its data in PostgreSQL.)
 
 ```toml
 [dependencies]
-queen-engine = { git = "https://github.com/queen-mq/queen", tag = "v3.0.0", default-features = false }
+queen-engine = { git = "https://github.com/queen-mq/queen", tag = "v3.0.0-rc.1", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```

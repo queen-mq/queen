@@ -259,6 +259,8 @@ The `code` of the first shape.
 | `too_many_items` | 400 | A push carries more than `QUEEN_PUSH_MAX_ITEMS` (10,000) messages. | Split the push. |
 | `memory_pressure` | 503 | Answered by a node of 2.11 or older near its memory limit (past 80 % for large reads, past 90 % for writes that grow the stored state). From 2.12 the same refusals answer `overloaded`, 429. `Retry-After` is 1 to 5 s. | Retry after `Retry-After`. |
 | `busy` | 503 | Every one of the node's large-read slots (`QUEEN_HEAVY_READS_MAX`, 32; feed and fetch have their own, `QUEEN_DATA_READS_MAX`, 64) stayed taken for 2 s. `Retry-After` is 1 to 5 s. | Retry after `Retry-After`. |
+| `read_too_large` | 400 | A dashboard or analytics read needs more memory than one read may hold: half of the budget for answers (`QUEEN_ANSWER_BUDGET_MB`). | Ask for a shorter time or for one queue, or raise the setting. |
+| `catch_up_behind` | 503 | A `configure` of a reading queue would have ended the reading of its sources' history too early. `error` names the queue and the source. | Retry. |
 | `queue_still_written` | 503 | A queue delete that kept finding new partitions, more than 8 pages past what it counted at its start (`QUEEN_QUEUE_DELETE_EXTRA_PAGES`). The partitions it reached are deleted; `partitionsLeft` says how many are not. | Stop writing to the queue, then delete it again. |
 | `tenant_still_written` | 503 | The same, for the purge of a tenant. | Stop its clients, then purge it again. |
 | `reserved_tenant` | 403 | The call names a tenant the broker or the proxy keeps for itself. | Use the tenant's own id. |
@@ -284,7 +286,8 @@ goes to where its queue lives. These codes are for the calls that can't.
 
 | Code | Status | When | Client |
 |---|---|---|---|
-| `cross_namespace` | 400 | One KV call, timers call or feed names things that live in two sub-clusters. For KV and timers it is the `reason`, under `kv_bad_request` and `timers_bad_request`. | Send one call for each namespace, or a [transaction](/reference/transaction/#over-two-sub-clusters), which can write in both. |
+| `cross_namespace` | 400 | One KV call, timers call or feed names things that live in two sub-clusters, or a feed without a namespace picks a queue that lives outside the tenant's home. For KV and timers it is the `reason`, under `kv_bad_request` and `timers_bad_request`. | Send one call for each namespace, or a [transaction](/reference/transaction/#over-two-sub-clusters), which can write in both. |
+| `feed_position_gone` | 400 | A feed position from before its namespace moved, and the copy it would be read from is gone (an hour, `QUEEN_MOVE_KEEP_S`). Also a position of the tenant's home, used in a namespace that was placed elsewhere. | Start from `"earliest"` with `since`, and skip what you have by `id`. |
 | `source_not_found` | 400 | A reading queue's source lives in another sub-cluster. | Put both queues in one namespace. |
 | `namespace_conflict` | 400, 409 | The queue is in another namespace, and one of the two doesn't live in the tenant's home. Also an alias that belongs to another namespace. | Leave the queue where it is, or make a new one. |
 | `namespace_has_data` | 409 | The queue has messages in the home, and the namespace you configure it into lives elsewhere. | Move the queue's old namespace instead, or make a new queue. |

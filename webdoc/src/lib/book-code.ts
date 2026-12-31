@@ -98,7 +98,7 @@ export const SDK_LANGS: SdkLang[] = [
     label: "Go",
     lang: "go",
     files: ["go/five-minutes/main.go", "go/book-client-guide/main.go", "go/book-use-cases/main.go"],
-    install: "go get github.com/smartpricing/queen/clients/client-go/v2",
+    install: "go get github.com/smartpricing/queen/clients/client-go/v3",
     missing: {},
   },
   {

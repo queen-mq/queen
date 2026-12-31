@@ -3,9 +3,14 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
-## Unreleased
+## 3.0.0-rc.1 - 2026-12-31
 
-**Upgrading from 2.12: a rolling restart, and three things to check first.** 3.0.0 reads the data of
+**The release candidate of 3.0.0.** 3.0 brings sub-clusters: several leaders in one cluster. Every
+feature of 3.0.0 is in it, and what comes before 3.0.0 is fixes. Try it, and [tell
+us](https://github.com/queen-mq/queen/issues) what breaks. For production use 2.12.3 until 3.0.0 is
+out: the image's `latest` stays there. This one is `ghcr.io/queen-mq/queen:3.0.0-rc.1`.
+
+**Upgrading from 2.12: a rolling restart, and three things to check first.** 3.0 reads the data of
 2.12 where it is, nodes of the two releases replicate to each other while the roll runs, and your
 clients can stay as they are. Check these before you start:
 
@@ -29,8 +34,9 @@ node restarts for it, and clients still use any node. We ran 20 of them on 60 no
 builds: 205 billion messages in 70 minutes, 48.9 million a second on average, and one billion
 partitions at 20 million messages a second for an hour ([scaling
 out](https://queenmq.com/benchmarks/sub-clusters/)). A cluster you already run becomes sub-cluster 0
-and keeps its data. It can't go back to being a plain one, and one with `QUEEN_RAFT_GROUPS` above 1
-can't take this step. See [how it works](https://queenmq.com/architecture/sub-clusters/) and [every
+and keeps its data. It takes one restart of each node, and the cluster serves all the while. It can't
+go back to being a plain one, and one with `QUEEN_RAFT_GROUPS` above 1 can't take this step. See [how
+it works](https://queenmq.com/architecture/sub-clusters/) and [every
 step](https://queenmq.com/manage/sub-clusters/).
 
 **Server: a namespace moves to another sub-cluster while its clients work.** A
@@ -45,7 +51,8 @@ group has already read. A busy cluster suggests moves and never starts one by it
 
 **Server: a transaction over two sub-clusters is all or nothing.** The client sends the same call.
 The broker prepares both parts, writes one decision and applies both: three log writes one after the
-other, where a transaction inside one sub-cluster is still one. On 8-vCPU nodes under load it took
+other, where a transaction inside one sub-cluster is still one. A duplicate or a lost condition gets
+the answer it would get in one sub-cluster. On 8-vCPU nodes under load it took
 58 to 64 ms at the median, against 17 to 18. A `link` and a KV read of a key that the same
 transaction writes are rejected there. If the node that runs it dies, the sub-clusters settle it by
 themselves.
@@ -53,7 +60,8 @@ themselves.
 **Server: everything else follows its namespace.** With sub-clusters, new Kafka topics are spread
 over 32 namespaces by their name (`QUEEN_KAFKA_BUCKETS`), or go where the topic's `queen.namespace`
 says. A connector takes a `namespace` and runs in the sub-cluster that holds it. Feed streams, locks
-and ephemeral queues can live in a namespace and move with it. Lists, searches and the health score
+and ephemeral queues can live in a namespace and move with it. A feed stream keeps its place when its
+namespace moves, and a feed that would leave out a queue of another sub-cluster is rejected. Lists, searches and the health score
 cover every sub-cluster, and a list says `"incomplete": true` when one of them doesn't answer. The
 new routes are `/api/v1/cluster` and `/api/v1/namespaces` ([HTTP
 reference](https://queenmq.com/reference/http/)). Through the proxy they are for operators only.
@@ -64,35 +72,6 @@ advice), `lock`, `namespace get|place|aliases|routes` and a global `--tenant`. T
 operator runs sub-clusters from one object: `spec.subClusters` adds them, scales them between 3 and
 5 nodes and retires them, `spec.subCluster0: true` prepares a cluster for the first one, and
 `spec.hostNetwork: true` takes the pods off the pod network.
-
-**queenctl: `apply` shows what it changes, and refuses the file that breaks a queue by silence.** An
-option that a manifest leaves out goes back to its default, and nothing said so: a file without
-`encryptionEnabled` turned off the encryption of an encrypted queue and answered `applied`. Now
-`apply` reads every document and the broker's queues before the first write, and prints each option
-that changes. `--dry-run` stops there. It refuses, with nothing written, a manifest that weakens
-`encryptionEnabled`, the S3 sink's hold or a reading queue's `from` only by not mentioning it, a
-retention window without `retentionEnabled`, and the mistakes that the file or the queue list shows.
-A file is still not one transaction: on a failure in the middle `apply` lists what is applied and
-what is not.
-
-What a script may notice: `apply --dry-run` needs the broker, prints another text and exits 4 when
-nothing changes; a document without a `name` and a queue described twice are errors. A manifest may
-also set `ttl`, `minPopWaitTime`, `retentionSinkHold` and `retentionSinkHoldMaxSeconds`. The help was
-wrong: turning dead-lettering off takes `dlqAfterMaxRetries: false` too.
-
-**Clients: a message the broker refuses is sent again, then reported.** A push can return 201 and
-still refuse single messages in it. The buffers of the Python, PHP, Go, Rust and C++ clients took
-the 201 for all of them, and a refused message was lost without a word. Now a buffer sends it again,
-as the JavaScript client did. After five refusals it drops the message, counts it
-(`droppedMessages`) and reports it to `on_buffer_error`, or on stderr if you gave none. A direct
-push with refused messages throws in Python (`PushRejectedError`) and PHP (`PushRejectedException`),
-and Go, Rust and C++ return each message's status. `queenctl push` and `queenctl bench` end with an
-error when it happens.
-
-**Clients: the `namespace` strategy.** Every node takes every call and passes it on. With
-`namespace` as the load balancing strategy, a client reads the map of namespaces from the broker and
-sends each call straight to a node that holds the data. The default stays `affinity`. All six
-clients have it, and their locks take a `namespace`.
 
 **Server: the state on disk can be larger than the memory.** The rows of partitions, cursors, KV
 keys and timers used to be in memory, all of them. Now memory is a cache of the store on disk: 30%
@@ -117,6 +96,35 @@ end. They now work through them in parallel, and skip what can't have changed.
 partitions, its messages came back with status `error` inside a 201, and a client that didn't read
 each status lost them. The broker now sends that part again until it's stored or the deadline
 passes, and stores the others meanwhile.
+
+**Server: who may call what.** Everything under `/api/v1/cluster` and every write on namespaces take
+an `admin` token. A call's level is judged by the path and the query exactly as the broker reads
+them: written with escaped letters, a call could get past the level of its key or token. It needed a
+valid key or token. All releases up to 2.12.3 have this fault. To turn `JWT_ENABLED` on for services
+that already run, set `JWT_REPORT_ONLY=true` with it first: the broker checks every token, refuses
+nothing, and counts and logs who would be refused ([how](https://queenmq.com/manage/security/#broker-jwt)).
+The operator sends the brokers an admin token of its own, `QUEEN_ADMIN_TOKEN` in the Secret
+`queen-operator`.
+
+**Server: the dead letters of an encrypted queue are encrypted.** They lay in clear in the log and in
+the dead-letter table of every node. Those filed before the upgrade stay in clear until you delete
+them. The dead-letter list says of each one whether it's encrypted, in `isEncrypted`.
+
+**Server: a reading queue reads the history of a source once.** With `start: "all"`, every new
+`configure` read it again, and delivered twice what was older than the dedup window. Now a source's
+history is read when the source is added, and `start: "all"` can stay in a manifest. A `configure`
+that would end that reading too early returns 503 `catch_up_behind`, and the client asks again.
+
+**Server: the dashboard's reads have a limit of memory.** A page over seven days could use up the
+memory of a small node and stop it. A dashboard read now takes at most half of the budget for
+answers (`QUEEN_ANSWER_BUDGET_MB`), and one that needs more returns 400 `read_too_large`: ask for a
+shorter time or for one queue.
+
+**Server: Openraft 0.10.2, and four faults of its author's review fixed.** An entry is logged right
+after the one it was planned on, or not at all. An entry that timed out and never reached the log no
+longer stops the leader from planning. A follower's read waits for the entry that the leader names,
+not only for its number. A read of log entries that are gone is an error, where it was an empty
+answer.
 
 **Server: a wrong value is rejected, not ignored.** Each of these did something you hadn't asked
 for:
@@ -173,14 +181,73 @@ with the old code: the stages `apply_other` and `apply_segment`, `durable_dir_fs
 `durable_seg_fsync`. The [metrics page](https://queenmq.com/reference/metrics/) has them all.
 `deploy/prometheus/queen-sub-clusters.rules.yml` has alerts for sub-clusters.
 
-**Tests.** The whole suite of our own tests, written with the Jepsen library, ran on the code of 3.0
-before its release (`20836b19c`): 1,006 tests, 429 of them on clusters with several leaders, with
-nodes killed, paused, cut off and out of power while namespaces moved. 1,004 were valid. One of the
-other two found an ephemeral push that was stored twice when a node died while passing it on, fixed
-in `9fe8f1099`. The other was a mistake in the test. 36 more runs of these two and the tests closest
-to them were all valid. The runs on the way there had found more faults in the new parts, all fixed
-before any release had them, and [the Jepsen
+**Known problem: `completedRetentionSeconds` doesn't wait for history.** When a reading queue starts
+with `start: "all"`, or a filtered group with `subscriptionMode: all`, the source can delete a
+message from before that moment while the reader still has to get it, and nothing says so. Leave
+`completedRetentionSeconds` at 0 on the source until the reader has caught up.
+
+**Tests.** The whole suite of our own tests, written with the Jepsen library, ran on this code in the
+night before the release, on 112 machines: 1,110 tests on `98069e5f9`, then 96 of them again on the
+last change to moves (`61c612f85`). All 1,206 are valid. 334 ran on two sub-clusters, 320 of these
+with namespaces moving while nodes were killed, paused, cut off or out of power. 98 turned a plain
+cluster into sub-cluster 0 under load, and 9 upgraded it from 2.12.3. After them came one change, to
+the delete of an ephemeral queue whose name has a slash. The runs on the way there had found more
+faults in the new parts, all fixed before any release had them, and [the Jepsen
 page](https://queenmq.com/benchmarks/jepsen/#what-the-tests-found) lists them.
+
+## Clients 3.0.0 - 2026-12-31
+
+JavaScript, Python, Go, Rust, PHP and C++. **They work with a broker of 2.12 as well**: we ran the
+tests of all six against 2.12.3. So you can upgrade the clients or the brokers first, and clients of
+2.12 can stay as they are with a broker of 3.0.
+
+**What to change in your code:**
+
+- **Go**: the path ends in `/v3` now, `github.com/smartpricing/queen/clients/client-go/v3`.
+- **Python and PHP**: a direct push throws when the broker refuses a message in it (below).
+- **The others**: nothing.
+
+**Clients: a message the broker refuses is sent again, then reported.** A push can return 201 and
+still refuse single messages in it. The buffers of the Python, PHP, Go, Rust and C++ clients took
+the 201 for all of them, and a refused message was lost without a word. Now a buffer sends it again,
+as the JavaScript client did. After five refusals it drops the message, counts it
+(`droppedMessages`) and reports it to `on_buffer_error`, or on stderr if you gave none. A direct
+push with refused messages throws in Python (`PushRejectedError`) and PHP (`PushRejectedException`),
+and Go, Rust and C++ return each message's status. `queenctl push` and `queenctl bench` end with an
+error when it happens.
+
+**A client finds the sub-cluster by itself.** Every node takes every call and passes it on. The
+clients now read the map of namespaces from the broker and send each call straight to a node that
+holds the data. This load balancing strategy is called `namespace`, and it's the default. On a
+cluster without sub-clusters, and on a broker of 2.12, it works as `affinity`, the default until now.
+In PHP, where each web request would read the map again, `affinity` stays the default. A client uses
+an address of the map only after it has answered once. All six clients have it, and their locks take
+a `namespace`.
+
+**A feed stream that would miss a queue fails when it starts.** When its queues live in two
+sub-clusters, `run()` fails with `cross_namespace` (JavaScript, Python, Go, Rust).
+
+**JavaScript without axios.** It was still listed as a dependency, and nothing used it.
+
+## queenctl 3.0.0 - 2026-12-31
+
+**For sub-clusters:** `cluster` (status, moves, homes, advice), `lock`, `namespace
+get|place|aliases|routes`, and a global `--tenant`. Built on the Go client 3.0.0.
+
+**`apply` shows what it changes, and refuses the file that breaks a queue by silence.** An
+option that a manifest leaves out goes back to its default, and nothing said so: a file without
+`encryptionEnabled` turned off the encryption of an encrypted queue and answered `applied`. Now
+`apply` reads every document and the broker's queues before the first write, and prints each option
+that changes. `--dry-run` stops there. It refuses, with nothing written, a manifest that weakens
+`encryptionEnabled`, the S3 sink's hold or a reading queue's `from` only by not mentioning it, a
+retention window without `retentionEnabled`, and the mistakes that the file or the queue list shows.
+A file is still not one transaction: on a failure in the middle `apply` lists what is applied and
+what is not.
+
+What a script may notice: `apply --dry-run` needs the broker, prints another text and exits 4 when
+nothing changes; a document without a `name` and a queue described twice are errors. A manifest may
+also set `ttl`, `minPopWaitTime`, `retentionSinkHold` and `retentionSinkHoldMaxSeconds`. The help was
+wrong: turning dead-lettering off takes `dlqAfterMaxRetries: false` too.
 
 ## 2.12.3 - 2026-12-11
 

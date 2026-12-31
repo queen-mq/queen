@@ -232,14 +232,17 @@ A feed reads one log, so on a cluster with [sub-clusters](/architecture/sub-clus
 of them. Name the application with `namespace`: `Stream.fromFeed(queen, { namespace: 'billing' })`
 reads the queues of `billing` wherever they live, and keeps its position and its lock beside them
 (`queen-feed.billing`, `queen-locks.billing`). Without a namespace it reads the tenant's home
-sub-cluster and nothing of the others. Queues that live in two are rejected with `cross_namespace`.
+sub-cluster. If the queues it asks for live in two, or a pattern picks one that lives outside the
+home, `run()` fails at once with `cross_namespace`.
+
+You can move a namespace while a feed stream reads it: the stream reads what it had not read yet from
+the copy the old sub-cluster keeps for an hour, then goes on in the new one. If it was stopped for
+longer than that, it ends with `feed_position_gone`. Start it with a `reset`, and with `since` on
+`fromFeed` set to the time you stopped it.
 
 <Aside type="caution">
-{/* FAULT 12, 2026-12-29: remove this when a feed position survives a move (real/phase2/feed.rs). */}
-Don't move a namespace while a feed stream reads it. The saved position is a place in the old log.
-In the new log the same number is another place, and the stream skips messages or reads them again,
-without an error. Stop the stream before the move. Afterwards start it with a `reset`, and with
-`since` on `fromFeed` set to the time you stopped it.
+A stream with time windows that starts from `'earliest'` on a namespace that has moved can close
+windows too early. Start it from `since`, a time after the move.
 </Aside>
 
 <Why>A router or a mirror over many queues should not need a consumer group for each queue, and

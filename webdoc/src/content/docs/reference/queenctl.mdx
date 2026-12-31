@@ -77,7 +77,7 @@ source <(queenctl completion zsh)    # completion for this shell
 With Go 1.24 or later:
 
 ```bash
-go install github.com/smartpricing/queen/clients/client-cli/v2/cmd/queenctl@latest
+go install github.com/smartpricing/queen/clients/client-cli/v3/cmd/queenctl@latest
 ```
 
 The module keeps the path it had before the repository moved to `queen-mq`. A path under
@@ -237,16 +237,16 @@ manifest can also carry a `ConsumerGroup` document (`queue`, `seek-to: beginning
 it seeks an existing group's cursor and registers nothing, so on a queue nobody has pushed to yet
 the seek answers 404. It seeks at every run, so in a file that a job applies again and again
 `seek-to: beginning` delivers the whole queue each time, and `seek-to: end` skips what the group has
-not read yet. `start: all` on a reading queue delivers again too: every apply reads the history of the sources again, and delivers twice what is older than the
-dedup window (an hour by default). Apply it once, then take the line out. Both always count as a
-change.
+not read yet. `start: all` on a reading queue can stay in the file: the broker reads
+the history of a source once, when the source is added, and never again. A broker before 3.0 reads
+it again at every apply and delivers twice what is older than the dedup window (an hour by default),
+so there apply it once and take the line out.
 
 The broker reads that history for ten seconds and answers. If there is more, `apply` says so in a
 note, and the queue takes no new message until the rest is read. `queenctl queue configure <queue>
 -o json` goes on from there, for ten seconds each time: repeat it until it answers
-`"catchingUp": false`. Until then `apply` refuses the file, because a replacement loses the place
-the reading got to. A source that you add later is read from that moment on, unless the file says
-`start: all` once more.
+`"catchingUp": false`. A source that you add later is read from that moment on, unless the file says
+`start: all`.
 
 Before the first write `apply` reads every document and the broker's queues, and prints what
 changes. A line marked `not in the manifest` is an option that changes because the file is silent

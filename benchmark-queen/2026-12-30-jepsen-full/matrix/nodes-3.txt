@@ -1,0 +1,76 @@
+# rig 1, 3 nodes: 3 tests, about 16 min
+sw3-dedup-only                    --workload dedup --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-kafka-part                    --workload kafka --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-pipeline-lz-kill              --workload pipeline --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 2, 3 nodes: 4 tests, about 22 min
+sw3-locks-lz-kill                 --workload locks --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-log-part                      --workload log --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-queue-pause                   --workload queue --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-streams-kill                  --workload streams --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 3, 3 nodes: 3 tests, about 16 min
+sw3-elle-lz-kill                  --workload elle --rate 100 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-register-kill                 --workload register --rate 100 --threads-per-key 3 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-register-part                 --workload register --rate 100 --threads-per-key 3 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 4, 3 nodes: 3 tests, about 16 min
+sw3-locks-kill                    --workload locks --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-txnmix-only                   --workload txnmix --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-txnmix-part                   --workload txnmix --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 5, 3 nodes: 4 tests, about 22 min
+sw3-dedup-lz-kill                 --workload dedup --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-eph-lz-kill                   --workload ephemeral --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-streams-only                  --workload streams --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-txnmix-kill                   --workload txnmix --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 6, 3 nodes: 4 tests, about 22 min
+sw3-elle-kill                     --workload elle --rate 100 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-kafka-kill                    --workload kafka --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-kafka-pause                   --workload kafka --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-locks-only                    --workload locks --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 7, 3 nodes: 4 tests, about 22 min
+sw3-eph-only                      --workload ephemeral --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-locks-pause                   --workload locks --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-log-kill                      --workload log --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-pipeline-kill                 --workload pipeline --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 8, 3 nodes: 4 tests, about 22 min
+sw3-elle-pause                    --workload elle --rate 100 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-log-pause                     --workload log --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-queue-part                    --workload queue --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-register-lz-kill              --workload register --rate 100 --threads-per-key 3 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 9, 3 nodes: 4 tests, about 22 min
+sw3-eph-part                      --workload ephemeral --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-streams-lz-kill               --workload streams --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-timers-only                   --workload timers --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-timers-part                   --workload timers --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 10, 3 nodes: 4 tests, about 22 min
+sw3-dedup-pause                   --workload dedup --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-pipeline-part                 --workload pipeline --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-register-only                 --workload register --rate 100 --threads-per-key 3 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-register-pause                --workload register --rate 100 --threads-per-key 3 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 11, 3 nodes: 4 tests, about 22 min
+sw3-elle-part                     --workload elle --rate 100 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-queue-kill                    --workload queue --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-streams-part                  --workload streams --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-timers-lz-kill                --workload timers --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 12, 3 nodes: 4 tests, about 22 min
+sw3-eph-kill                      --workload ephemeral --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-kafka-only                    --workload kafka --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-streams-pause                 --workload streams --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-timers-kill                   --workload timers --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 13, 3 nodes: 4 tests, about 22 min
+sw3-locks-part                    --workload locks --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-pipeline-only                 --workload pipeline --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-txnmix-lz-kill                --workload txnmix --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-txnmix-pause                  --workload txnmix --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 14, 3 nodes: 4 tests, about 22 min
+sw3-dedup-kill                    --workload dedup --rate 200 --nemesis switch,kill --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-kafka-lz-kill                 --workload kafka --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-pipeline-pause                --workload pipeline --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-timers-pause                  --workload timers --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 15, 3 nodes: 4 tests, about 22 min
+sw3-elle-only                     --workload elle --rate 100 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-eph-pause                     --workload ephemeral --rate 200 --nemesis switch,pause --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-queue-lz-kill                 --workload queue --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-queue-only                    --workload queue --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+# rig 16, 3 nodes: 3 tests, about 16 min
+sw3-dedup-part                    --workload dedup --rate 200 --nemesis switch,partition --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-log-lz-kill                   --workload log --rate 200 --nemesis switch,kill --lazyfs --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30
+sw3-log-only                      --workload log --rate 200 --nemesis switch --time-limit 240 --switch-interval 40 --env QUEEN_STORE_REPACK_EVERY_S=30

@@ -27,7 +27,7 @@ digest: >-
   (with SDKs for JavaScript, Python, Go, Rust, C++, and PHP), and Kafka clients can connect through
   a built-in wire-protocol port. Built-in connectors stream PostgreSQL tables in and out, and an S3
   sink exports queues as JSONL or Parquet. Open source under Apache 2.0; container image
-  ghcr.io/queen-mq/queen:3.0.0 for linux/amd64 and linux/arm64.
+  ghcr.io/queen-mq/queen:3.0.0-rc.1 for linux/amd64 and linux/arm64.
 # sourceOfTruth re-read 2026-11-06 (JS push across partitions, buffer per queue): TransactionBuilder.js lets a pushed item name its own partition. Nothing this page states changes.
 # sourceOfTruth re-read 2026-11-07 (the feed through the proxy): routes.rs classifies POST /api/v1/feed as consume,
 # gateway.rs and config.rs ask the broker to relay it, handlers/raft.rs relays a feed read that asks from the

@@ -93,7 +93,7 @@ metadata:
   name: queen
   namespace: queen
 spec:
-  version: "3.0.0"
+  version: "3.0.0-rc.1"
   replicas: 3
   secretName: queen
   storage:
@@ -105,8 +105,8 @@ kubectl -n queen get queencluster
 ```
 
 ```text
-NAME    VERSION   VOTERS    COMMITS   PHASE   AGE
-queen   3.0.0     [1,2,3]   true      Ready   40s
+NAME    VERSION      VOTERS    COMMITS   PHASE   AGE
+queen   3.0.0-rc.1   [1,2,3]   true      Ready   40s
 ```
 
 The pods and the Services have the names of the [manifest](/manage/kubernetes/)
@@ -294,6 +294,10 @@ namespace, and what the pods have:
   `QUEEN_ENCRYPTION_KEY`, and the proxy's and the Kafka facade's when they are on) holding the
   values the pods use now. The operator cannot read a Secret to compare it: a node restarted with
   another raft token cannot talk to the others.
+
+A broker that checks tokens (`JWT_ENABLED`) asks the operator for one of the `admin` role. Put it in
+the Secret `queen-operator`, in the operator's own namespace, under the key `QUEEN_ADMIN_TOKEN`, and
+restart the operator. Without that key nothing changes.
 
 Before you apply it, stop whatever made the cluster from changing it again. With Helm, mark the
 StatefulSet, the Services and the disruption budget `helm.sh/resource-policy: keep` in one upgrade,

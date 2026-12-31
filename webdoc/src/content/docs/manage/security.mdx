@@ -111,10 +111,13 @@ A token's roles come from its `role` or `roles` claim. Each route has an access 
 | public | `/health`, the metrics, the dashboard's files, `/auth/*` | none |
 | read-only | listings, status, messages, groups, the DLQ, traces, KV and timer reads, reads by offset | `read-only`, `read-write`, `admin` |
 | write-only | push, timer schedules, the ephemeral push | `write-only`, `read-write`, `admin` |
-| read-write | everything else: pop, ack, transactions, KV writes, locks, configure, and every call on [sub-clusters and namespaces](/manage/sub-clusters/) | `read-write`, `admin` |
-| admin | `/api/v1/system/*`, deletes of queues, groups and dead letters | `admin` |
+| read-write | everything else: pop, ack, transactions, KV writes, locks, configure | `read-write`, `admin` |
+| admin | `/api/v1/system/*`, deletes of queues, groups and dead letters, every call on [sub-clusters](/manage/sub-clusters/), every write on namespaces | `admin` |
+| any role | the map of namespaces, `GET /api/v1/namespaces`, which clients route by | any of the four |
 
 JWKS keys are cached and refreshed every hour, and `exp`, `nbf` and `iat` are checked with 30 seconds of skew. A token without `exp` is accepted, so issue tokens that expire. The [HTTP reference](/reference/http/) has every route's level.
+
+**Turning it on for services that already run.** Add `JWT_REPORT_ONLY=true` next to `JWT_ENABLED=true` first. The broker then checks every token and refuses nothing. It counts the calls that wouldn't pass in `queen_auth_failures_total`, by reason, and logs one line a minute for each address that sends them, with the call's path and its `User-Agent`. Give those services their tokens, wait until the lines stop, then take the setting out. The Kubernetes operator needs an admin token too: [its page](/manage/operator/) says where it goes.
 
 <Why>Write-only exists for services that must push and read nothing: a producer that leaks its token leaks no data.</Why>
 
@@ -144,7 +147,7 @@ A standby reads on the same port with its own token, `QUEEN_LINK_TOKEN`. It open
 QUEEN_ENCRYPTION_KEY="$(openssl rand -hex 32)"    # 64 hex characters, the same on every node
 ```
 
-Then turn `encryptionEnabled` on for the queues that need it. Their payloads are stored AES-256-GCM encrypted, including what transactions and timers push into them. Names, KV keys and KV values stay in clear.
+Then turn `encryptionEnabled` on for the queues that need it. Their payloads are stored AES-256-GCM encrypted, including what transactions and timers push into them, and so are their dead letters. Names, headers, error texts, KV keys and KV values stay in clear. Dead letters filed before 3.0 stay as they were, in clear, until you delete them: the list shows `isEncrypted` on each one.
 
 Check the boot line `encryption service initialized (AES-256-GCM)`. Without a key the node says so only in its `config:` lines, with a malformed one it logs a warning, and in both cases it stores flagged queues in plain text. A changed key makes the old payloads unreadable, and consumers get the ciphertext as data, with no error.
 

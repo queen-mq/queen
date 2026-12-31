@@ -259,11 +259,18 @@ the role names themselves are settings (`JWT_ROLE_ADMIN` and its siblings):
 | `read-only` | read-only routes |
 | `write-only` | write-only routes: `POST /api/v1/push`, `POST /api/v1/timers`, `POST /api/v1/ephemeral/push` |
 
+Every route under `/api/v1/cluster`, the reads too, and every write under `/api/v1/namespaces` need
+`admin`: they decide where other services' data lives. `GET /api/v1/namespaces`, the map a client
+routes by, takes a token of any of the four roles.
+
 Write-only is deliberately not a step on a ladder: a producer token can push into a queue it can
 never read. A missing or invalid token answers 401, a valid one with too little access 403. The
 paths in `JWT_SKIP_PATHS` (default `/health,/metrics/prometheus,/metrics,/`) skip authentication.
 An entry longer than `/` that ends in `/` skips the paths under it as well; `/` alone matches only
 the root path, so the default does not open the API.
+
+`JWT_REPORT_ONLY=true` next to `JWT_ENABLED=true` checks every token and refuses nothing: see
+[turning it on for services that already run](/manage/security/#broker-jwt).
 
 ### Tenancy header
 
@@ -588,7 +595,7 @@ is at its source: a reader of every queue can tell a message it already has.
 | `from` | A position (included), `"now"` (the default: only what comes next) or `"earliest"`. Send an answer's `next` back to read on. |
 | `since` | Only messages created at or after this time (ISO-8601). Files holding only older messages are not read. |
 | `queues` | Names or patterns (`*` any run of characters, `?` one); every queue of the tenant when absent. At most 256. |
-| `namespace` | From 3.0: the [namespace](/writing-applications/namespaces/) to read. Needed when it lives in another sub-cluster than the tenant's home: without `namespace` and `queues` the feed reads the home only, and says nothing about the rest. |
+| `namespace` | From 3.0: the [namespace](/writing-applications/namespaces/) to read. Needed when it lives in another sub-cluster than the tenant's home. A call without it reads the home, and answers 400 `cross_namespace` when it selects a queue that lives in another sub-cluster. |
 | `partitions` | Partition names, in whichever queue is read. At most 1000. |
 | `where` | Conditions that must all hold: a list of `{field, op, value}`, or one string in the [where language](/writing-applications/routing/) (`data.country = 'IT' and headers.type = 'order.paid'`). Fields: `queue`, `partition`, `transactionId`, `offset`, `position`, `data` and `data.<path>` (a number in the path indexes an array), `headers.<name>`. Ops: `=`, `!=`, `<`, `<=`, `>`, `>=`, `in` (the value is an array), `exists`, `prefix`, `!prefix` (a string that does not start with it). A field the message does not have holds for no op, `!=` and `!prefix` included. At most 16. |
 | `kinds` | `["push"]`, the one kind served so far. |
@@ -598,13 +605,11 @@ is at its source: a reader of every queue can tell a message it already has.
 | `shard` | `{count, index, queues?}`: only the partitions whose name hashes to `index` of `count` (FNV-1a, 32 bit, over the name's UTF-8 bytes, modulo `count`), left out before their payload is read. In each sealed file of a queue log the broker reads only the shard's records, through the file's index; the file still being written is read through. With `queues` (names or patterns), only those queues are split and the others are read whole. `count` from 1 to 4096. |
 | An unknown field | 400: a typo would widen the read. |
 
-<Aside type="caution">
-{/* FAULT 12, 2026-12-29: remove this when a feed position survives a move (real/phase2/feed.rs). */}
-A position counts entries in the log of one sub-cluster. After a namespace has moved to another one,
-an old `next` points to the wrong place there, and the answer doesn't say so. Start again with
-`"from": "earliest"` and `since`, a time a little before the move, and skip the messages you already
-have by their `id`.
-</Aside>
+A position stays good when its namespace moves to another sub-cluster. What is left from before the
+move is read from the copy the old one keeps for an hour (`QUEEN_MOVE_KEEP_S`), then the answer goes
+on in the new one. When that copy is gone, a position from before the move answers 400
+`feed_position_gone`, never a page with a hole: start again with `"from": "earliest"` and `since`, a
+time a little before the move, and skip the messages you already have by their `id`.
 
 An answer holds whole positions: a cap that falls inside a transaction's pushes lets that position
 through and stops before the next. `next` is where to read on; `caughtUp` says the answer reached
@@ -749,7 +754,7 @@ are on [Run sub-clusters](/manage/sub-clusters/).
 | `POST /api/v1/cluster/moves/:id/release` | No body. Frees a namespace that a restored sub-cluster holds back. |
 | `GET /api/v1/cluster/homes` | `defaultHome`, and each tenant's `subCluster`. |
 | `POST /api/v1/cluster/homes/move` | `{"tenant": "7c9e…", "to": 1}`, or `"auto"`. |
-| `PUT /api/v1/cluster/homes/default` | `{"subCluster": 1}`: the home of tenants that have none of their own. |
+| `PUT /api/v1/cluster/homes/default` | `{"subCluster": 0}`. A tenant without a home of its own lives in sub-cluster 0, so any other number is a 409 `default_home_fixed`. |
 | `GET /api/v1/cluster/advice`, `POST …/advice/:id/start`, `/dismiss` | What the cluster would move, and your answer to it. |
 | `GET /api/v1/cluster/history` | `nodes` and `subClusters`, each with one value a minute per measure (CPU, memory, disk and network; push, pop and ack rates, pending), between `from` and `to`: the last hour when you name none. |
 
