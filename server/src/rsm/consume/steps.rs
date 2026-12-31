@@ -264,6 +264,13 @@ impl Engine {
         )
     }
 
+    /// Whether this engine serves as the leader's: [`Engine::on_leader`] ended,
+    /// so the pins are read (test-only).
+    #[cfg(test)]
+    pub(crate) fn leads_for_test(&self) -> bool {
+        self.leader.load(Ordering::Acquire)
+    }
+
     /// Every pin goes (this incarnation ends: [`Engine::reset`]).
     pub(crate) fn clear_pins(&self) {
         *lock(&self.pins) = Pins::default();

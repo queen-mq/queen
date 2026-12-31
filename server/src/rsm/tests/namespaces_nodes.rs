@@ -574,6 +574,13 @@ async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
         .as_ref()
         .expect("the leader runs group 1")
         .engine_for_test();
+    // A node's role is "leader" a moment before its engine is: the engine
+    // reads the pins first and serves nothing until it has them.
+    let end = Instant::now() + Duration::from_secs(30);
+    while !engine.leads_for_test() {
+        assert!(Instant::now() < end, "the new leader's engine never led");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         engine.step_settled(&step_id),
         "the new leader holds no pin of the step: {}",
