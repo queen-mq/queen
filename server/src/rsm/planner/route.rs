@@ -373,6 +373,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         cmd: &PushCommand,
         survivors: &[usize],
     ) -> Result<Vec<Effect>, Refusal> {
+        crate::rsm::maintenance::note_late_link(tenant, holder, self.now_us);
         let mut pids: Vec<Pid> = Vec::new();
         for &i in survivors {
             if let Some(f) =
@@ -732,6 +733,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     /// configure had none: with `start: "all"` it read everything again each
     /// time, and without, during a reading, it was refused for ever. A merge
     /// that changed the list of sources read all of them again.
+    ///
+    /// `history_us` is decided here too: this entry's clock for every change
+    /// while history is read, its beginning and its end included. After that
+    /// it stays.
     fn keep_place(
         &self,
         ov: &Overlay,
@@ -748,6 +753,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             return Ok(());
         };
         let asked = std::mem::take(&mut r.marks);
+        r.history_us = 0;
         if !r.is_reader() {
             r.catching_up = false;
             return Ok(());
@@ -755,7 +761,15 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let Some(before) = old.and_then(QueueConfig::route).filter(|b| b.is_reader()) else {
             // It read nothing until now: every source is read whole, or from
             // now on, as asked.
+            if r.catching_up {
+                r.history_us = self.now_us;
+            }
             return Ok(());
+        };
+        r.history_us = match before.catching_up {
+            true => self.now_us,
+            false if same_queue => before.history_us,
+            false => 0,
         };
         let mut marks: BTreeMap<u64, u64> = BTreeMap::new();
         if same_queue {
@@ -826,6 +840,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 Ok(())
             })?;
         }
+        r.history_us = self.now_us;
         r.marks = marks.into_iter().collect();
         Ok(())
     }

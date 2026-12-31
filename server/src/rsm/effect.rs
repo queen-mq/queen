@@ -565,7 +565,19 @@ pub struct RouteCfg {
     /// the last word on them (`planner/route.rs`, `keep_place`): when a source
     /// is added to a queue that had read its others, those start at their heads.
     pub marks: Vec<(u64, u64)>,
+    /// The planner's clock when this queue's reading of history last began,
+    /// moved on or ended, in microseconds; 0: it has read none. A link made by
+    /// that reading has the stamp of its writing, later than its message's.
+    /// Retention goes by this to tell such links from the ones written with
+    /// their message ([`crate::rsm::maintenance`], the floor a reader puts on
+    /// its source). The planner's own, as `marks` is.
+    pub history_us: i64,
 }
+
+/// `history_us` is stored as one more mark, with a partition id no partition
+/// has. A 3.0.0-rc.1 node reads it as a mark and does nothing with it, so it
+/// needs no catalogue version of its own.
+const HISTORY_MARK: u64 = u64::MAX;
 
 impl RouteCfg {
     pub fn is_reader(&self) -> bool {
@@ -580,6 +592,7 @@ impl RouteCfg {
             && self.readers.is_empty()
             && self.holders.is_empty()
             && self.marks.is_empty()
+            && self.history_us == 0
     }
 
     pub(crate) fn write<O: Out>(&self, w: &mut Writer<O>) {
@@ -593,8 +606,9 @@ impl RouteCfg {
         w.bool(self.catching_up);
         w.vec_str(&self.readers);
         w.vec_str(&self.holders);
-        w.u32(self.marks.len() as u32);
-        for (pid, next) in &self.marks {
+        let history = (self.history_us > 0).then_some((HISTORY_MARK, self.history_us as u64));
+        w.u32((self.marks.len() + usize::from(history.is_some())) as u32);
+        for (pid, next) in self.marks.iter().chain(&history) {
             w.u64(*pid);
             w.u64(*next);
         }
@@ -609,22 +623,24 @@ impl RouteCfg {
                 where_json: r.str("route.source.where")?,
             });
         }
-        Ok(RouteCfg {
+        let mut route = RouteCfg {
             sources,
             partition_by: r.str("route.partition_by")?,
             hidden_group: r.str("route.hidden_group")?,
             catching_up: r.bool("route.catching_up")?,
             readers: r.vec_str("route.readers")?,
             holders: r.vec_str("route.holders")?,
-            marks: {
-                let n = r.u32("route.marks")? as usize;
-                let mut m = Vec::with_capacity(n.min(4096));
-                for _ in 0..n {
-                    m.push((r.u64("route.mark.pid")?, r.u64("route.mark.next")?));
-                }
-                m
-            },
-        })
+            ..Default::default()
+        };
+        let n = r.u32("route.marks")? as usize;
+        route.marks.reserve(n.min(4096));
+        for _ in 0..n {
+            match (r.u64("route.mark.pid")?, r.u64("route.mark.next")?) {
+                (HISTORY_MARK, at) => route.history_us = at as i64,
+                mark => route.marks.push(mark),
+            }
+        }
+        Ok(route)
     }
 }
 

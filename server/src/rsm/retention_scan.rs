@@ -41,7 +41,7 @@
 //! work ([`crate::rsm::retention_due`]), in two walks with a pace each, the
 //! `txns` rows (RAM) and the partition rows (disk, in a big store).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -112,7 +112,9 @@ pub(crate) struct ScanShared {
     /// the gate was shut ([`round_wait`]).
     leaderships: AtomicU64,
     stop: AtomicBool,
-    queue: Mutex<VecDeque<Proposal>>,
+    /// Each with the clock of the last entry its snapshot had
+    /// ([`still_holds`]).
+    queue: Mutex<VecDeque<(i64, Proposal)>>,
     /// Most proposals waiting: the scanner pauses while the planner catches up.
     cap: usize,
     /// The partition-cleanup settings [`judge`] runs `partition_dead` with:
@@ -156,6 +158,7 @@ impl ScanShared {
         // between the two started a round under the old count, then a second
         // one at once under the new. (One caller: the batcher's driver.)
         if on && !self.leading.load(Ordering::Acquire) {
+            maintenance::note_leadership();
             self.leaderships.fetch_add(1, Ordering::AcqRel);
         }
         self.leading.store(on, Ordering::Release);
@@ -172,14 +175,25 @@ impl ScanShared {
         self.lock().len()
     }
 
-    /// Up to `max` proposals, oldest first.
-    pub(crate) fn take(&self, max: usize) -> Vec<Proposal> {
+    /// Up to `max` proposals, oldest first, each with the clock of the last
+    /// entry its snapshot had.
+    pub(crate) fn take(&self, max: usize) -> Vec<(i64, Proposal)> {
         let mut q = self.lock();
         let n = max.min(q.len());
         q.drain(..n).collect()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Proposal>> {
+    /// Queue what was `found` in a snapshot whose last entry was at `as_of_us`,
+    /// unless this node leads no more.
+    fn propose(&self, as_of_us: i64, found: Vec<Proposal>) {
+        self.proposed
+            .fetch_add(found.len() as u64, Ordering::Relaxed);
+        if !found.is_empty() && self.leading.load(Ordering::Acquire) {
+            self.lock().extend(found.into_iter().map(|p| (as_of_us, p)));
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(i64, Proposal)>> {
         self.queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -384,17 +398,13 @@ fn run<S: Store>(
         }
         if !due.is_empty() {
             let result = store.read(|r| {
-                let now_us = wall_now_us().max(r.last_now_us()?);
-                maintenance::scan_pids(r, now_us, &cfg, &due)
+                let as_of_us = r.last_now_us()?;
+                let now_us = wall_now_us().max(as_of_us);
+                Ok((as_of_us, maintenance::scan_pids(r, now_us, &cfg, &due)?))
             });
             match result {
-                Ok(found) => {
-                    shared
-                        .proposed
-                        .fetch_add(found.proposals.len() as u64, Ordering::Relaxed);
-                    if !found.proposals.is_empty() && shared.leading.load(Ordering::Acquire) {
-                        shared.lock().extend(found.proposals);
-                    }
+                Ok((as_of_us, found)) => {
+                    shared.propose(as_of_us, found.proposals);
                     let again = Instant::now() + HOT_DELAY;
                     hot.extend(found.more.into_iter().map(|pid| (pid, again)));
                 }
@@ -428,14 +438,15 @@ fn run<S: Store>(
             let result = store.read(|r| {
                 // The RSM clock: this node's wall clock, never behind the last
                 // applied entry's (D5), as the planner's.
-                let now_us = wall_now_us().max(r.last_now_us()?);
-                if is_rows {
-                    dues.step_rows(r, now_us, &cfg, pace, slice)
-                } else {
-                    dues.step_txns(r, now_us, &cfg, pace, slice)
-                }
+                let as_of_us = r.last_now_us()?;
+                let now_us = wall_now_us().max(as_of_us);
+                let found = match is_rows {
+                    true => dues.step_rows(r, now_us, &cfg, pace, slice)?,
+                    false => dues.step_txns(r, now_us, &cfg, pace, slice)?,
+                };
+                Ok((as_of_us, found))
             });
-            let found = match result {
+            let (as_of_us, found) = match result {
                 Ok(found) => found,
                 Err(e) => {
                     tracing::warn!(target: "rsm", error = %e, "rsm retention scan failed; retrying");
@@ -450,12 +461,7 @@ fn run<S: Store>(
             shared
                 .visited
                 .fetch_add(found.visited as u64, Ordering::Relaxed);
-            shared
-                .proposed
-                .fetch_add(found.proposals.len() as u64, Ordering::Relaxed);
-            if !found.proposals.is_empty() && shared.leading.load(Ordering::Acquire) {
-                shared.lock().extend(found.proposals);
-            }
+            shared.propose(as_of_us, found.proposals);
             if hot.len() < HOT_MAX {
                 let again = Instant::now() + HOT_DELAY;
                 hot.extend(found.more.iter().map(|pid| (*pid, again)));
@@ -511,6 +517,67 @@ fn wall_now_us() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0)
+}
+
+/// Whether a watermark that was judged for partition `pid` in a snapshot whose
+/// last entry was at `as_of_us` may still be planned: no queue that keeps links
+/// to its messages has begun, moved on or ended a reading of their history
+/// since. What such a reading links can be older than anything the snapshot
+/// knew a reader of, and the watermark would take it away. `known` keeps the
+/// answer for each queue. The partition is judged again at its next visit.
+pub(crate) fn still_holds<R: Reads + ?Sized>(
+    r: &R,
+    ov: &Overlay,
+    as_of_us: i64,
+    pid: Pid,
+    known: &mut HashMap<(String, String), i64>,
+) -> Result<bool> {
+    let Some(part) = r.partition(pid)? else {
+        return Ok(true);
+    };
+    let key = (part.tenant, part.queue);
+    if let Some(read_us) = known.get(&key) {
+        return Ok(*read_us <= as_of_us);
+    }
+    let mut config = |queue: &str| match ov.queue_in_flight(&key.0, queue) {
+        Some(row) => Ok(row),
+        None => r.queue(&key.0, queue),
+    };
+    let read_us = match config(&key.1)?.as_ref().and_then(|c| c.route()) {
+        Some(route) => crate::rsm::route::keepers(route, &mut config)?
+            .iter()
+            .map(|k| k.history_us)
+            .max()
+            .unwrap_or(0),
+        None => 0,
+    };
+    known.insert(key, read_us);
+    Ok(read_us <= as_of_us)
+}
+
+/// The proposals of `taken` that [`still_holds`] lets through; the others count
+/// as dropped.
+pub(crate) fn still_good<R: Reads + ?Sized>(
+    r: &R,
+    ov: &Overlay,
+    scan: &ScanShared,
+    taken: Vec<(i64, Proposal)>,
+) -> Result<Vec<Proposal>> {
+    let mut known = HashMap::new();
+    let mut good = Vec::with_capacity(taken.len());
+    for (as_of_us, p) in taken {
+        let holds = match p {
+            Proposal::Watermark { pid, .. } => still_holds(r, ov, as_of_us, pid, &mut known)?,
+            // Of a partition that holds nothing.
+            Proposal::Delete { .. } => true,
+        };
+        if holds {
+            good.push(p);
+        } else {
+            scan.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ok(good)
 }
 
 /// The effects to plan for `proposals`, judged again against committed state

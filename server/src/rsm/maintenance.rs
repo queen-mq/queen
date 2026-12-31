@@ -936,7 +936,7 @@ impl Cutoffs {
     /// rule can — retention off and no max wait). The txns watermark never
     /// passes the log one ([`judge_partition`]'s `.min(log_target)`), so with
     /// none of these it can only catch up to where the log already starts.
-    fn log_cut(&self) -> Option<i64> {
+    pub(crate) fn log_cut(&self) -> Option<i64> {
         [self.all, self.max_wait, self.completed]
             .into_iter()
             .flatten()
@@ -996,10 +996,10 @@ pub(crate) fn queue_cutoffs<R: Reads + ?Sized>(
     let all = (qcfg.retention_enabled && qcfg.retention_seconds > 0)
         .then(|| now_us.saturating_sub(qcfg.retention_seconds as i64 * 1_000_000))
         .map(|v| v.min(sink_floor));
-    // A queue others read (PLAN_ROUTING.md §3.5): its readers and holders
-    // count as consumer groups of it, so its completed retention waits for
-    // the oldest link any of them still keeps. Its time limits (`all`,
-    // `max_wait`) bind them as they bind a lagging group.
+    // A queue others read (PLAN_ROUTING.md §3.5): the queues that keep links
+    // to its messages count as consumer groups of it, so its completed
+    // retention waits for them. Its time limits (`all`, `max_wait`) bind them
+    // as they bind a lagging group.
     let holder_floor = holder_floor(r, now_us, tenant, queue, qcfg);
     let completed = (qcfg.retention_enabled && qcfg.completed_retention_seconds > 0)
         .then(|| now_us.saturating_sub(qcfg.completed_retention_seconds as i64 * 1_000_000))
@@ -1887,9 +1887,64 @@ fn stale_boundary_n(
     (target, taken)
 }
 
-/// How long a computed holder floor is used before it is read again: a floor
-/// only rises as the holders consume, so an older one is the safer one.
+/// How long a computed holder floor is used before it is read again, when
+/// nothing says sooner that it is out of date ([`HolderFloor`]).
 const HOLDER_FLOOR_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How much later than its message a link can be stamped that was written in
+/// the message's own entry: each append's stamp is at least a microsecond past
+/// the one before it in its partition.
+const LINK_STAMP_SLACK_US: i64 = 1_000_000;
+
+/// The floor that keeps every message.
+const HOLD_ALL: i64 = i64::MIN + 1;
+
+/// A floor as it was read once. The links a queue had then only go, so its
+/// floor only rises. What was linked since is not in it, so an old floor is
+/// used only where it also covers that:
+///
+/// - a message pushed since is younger than `applied_us`, and the floor used
+///   is never past that;
+/// - a reading of history changes `keepers`, as a new reader does;
+/// - a transaction's `link` can name a message of any age: the leader notes
+///   each one as it plans it ([`note_late_link`]), and a floor whose snapshot
+///   is from before the last one is read again;
+/// - another leader planned what this node did not: `leadership`.
+struct HolderFloor {
+    at: std::time::Instant,
+    leadership: u64,
+    keepers: Vec<crate::rsm::route::Keeper>,
+    /// The clock of the last entry in the snapshot it was read from.
+    applied_us: i64,
+    floor: i64,
+}
+
+/// When the leader last planned a transaction's `link` into a queue, by the
+/// entry's clock, in one of a few slots: two queues that share one only have
+/// their floors read more often. No lock, as it is in the way of a push.
+static LATE_LINKS: [std::sync::atomic::AtomicI64; 1024] =
+    [const { std::sync::atomic::AtomicI64::new(0) }; 1024];
+
+fn late_links(tenant: &str, queue: &str) -> &'static std::sync::atomic::AtomicI64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (tenant, queue).hash(&mut h);
+    &LATE_LINKS[h.finish() as usize % LATE_LINKS.len()]
+}
+
+/// The leader plans, in an entry at `now_us`, a link into `queue` that can be
+/// younger than its message ([`HolderFloor`]).
+pub(crate) fn note_late_link(tenant: &str, queue: &str, now_us: i64) {
+    late_links(tenant, queue).fetch_max(now_us, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Counts the times this node began to lead ([`HolderFloor`]).
+static LEADERSHIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// This node begins to lead: floors from before are not used again.
+pub(crate) fn note_leadership() {
+    LEADERSHIPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
 
 /// `(tenant, queue)` -> when its floor was last read, and the age in seconds
 /// of the oldest message its readers and holders keep unconsumed.
@@ -1915,10 +1970,25 @@ pub fn holder_floor_ages() -> Vec<(String, u64)> {
     out.into_iter().collect()
 }
 
-/// The completed-retention floor a queue's readers and holders put on it: the
-/// stamp of the oldest link any of their partitions still keeps (a link has
-/// its message's stamp), `i64::MAX` when none keeps any. Leader-side and
-/// conservative: a holder not read yet holds everything.
+/// The completed-retention floor of a queue whose messages others keep links to
+/// ([`crate::rsm::route::keepers`]): a message is held until every link to it
+/// has left its queue. `i64::MAX` when none keeps any.
+///
+/// A link has a stamp of its own, not its message's, and only a reader's live
+/// link is written with the message. So the oldest link of a partition says how
+/// old its message is only when it cannot be one of these, and holds every
+/// message otherwise:
+///
+/// - a link that a reading of history wrote: anything stamped up to the end of
+///   the reading. While the reading goes on, what it has still to link is held
+///   too;
+/// - a link that a transaction's `link` made.
+///
+/// Until 2026-12-31 a reading was not looked at, and a floor was used for two
+/// seconds whatever happened meanwhile: completed messages left before a queue
+/// that reads them with `start: "all"` had them.
+///
+/// Leader-side and conservative: what cannot be read holds everything.
 fn holder_floor<R: Reads + ?Sized>(
     r: &R,
     now_us: i64,
@@ -1926,61 +1996,74 @@ fn holder_floor<R: Reads + ?Sized>(
     queue: &str,
     cfg: &crate::rsm::effect::QueueConfig,
 ) -> i64 {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
     let Some(route) = cfg.route() else {
         return i64::MAX;
     };
     if route.readers.is_empty() && route.holders.is_empty() {
         return i64::MAX;
     }
-    // (tenant, queue) -> (when it was read, the floor).
-    type Floors = HashMap<(String, String), (std::time::Instant, i64)>;
+    read_holder_floor(r, now_us, tenant, queue, route).unwrap_or(HOLD_ALL)
+}
+
+/// [`holder_floor`] of a queue that has readers or holders.
+fn read_holder_floor<R: Reads + ?Sized>(
+    r: &R,
+    now_us: i64,
+    tenant: &str,
+    queue: &str,
+    route: &crate::rsm::effect::RouteCfg,
+) -> Result<i64> {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, OnceLock};
+    type Floors = HashMap<(String, String), HolderFloor>;
     static CACHE: OnceLock<Mutex<Floors>> = OnceLock::new();
+
+    let leadership = LEADERSHIPS.load(Ordering::Acquire);
+    let keepers = crate::rsm::route::keepers(route, &mut |q| r.queue(tenant, q))?;
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (tenant.to_string(), queue.to_string());
-    if let Some((at, floor)) = cache.lock().expect("holder floor cache").get(&key) {
-        if at.elapsed() < HOLDER_FLOOR_TTL {
-            return *floor;
+    if let Some(had) = cache.lock().expect("holder floor cache").get(&key) {
+        let linked_since = || {
+            let mut late = had.keepers.iter().filter(|k| k.late);
+            late.any(|k| late_links(tenant, &k.queue).load(Ordering::Acquire) > had.applied_us)
+        };
+        if had.at.elapsed() < HOLDER_FLOOR_TTL
+            && had.leadership == leadership
+            && had.keepers == keepers
+            && !linked_since()
+        {
+            return Ok(had.floor.min(had.applied_us));
         }
     }
     let mut floor = i64::MAX;
     let mut oldest: Option<i64> = None;
-    // A reader's link is written in its message's own entry, a few
-    // microseconds from its stamp: a second covers that. A holder's link (a
-    // transaction's `link`) was written later, so its stamp says nothing of
-    // its message's: while a holder keeps anything, it holds everything.
-    let readers = route.readers.iter().map(|q| (q, true));
-    let holders = route.holders.iter().map(|q| (q, false));
-    for (holder, is_reader) in readers.chain(holders) {
+    for k in &keepers {
+        if k.reading {
+            floor = HOLD_ALL;
+        }
+        // Links stamped up to here can be younger than their messages. The
+        // entry that ends a reading is later than every stamp before it
+        // (`Overlay::plan_now`), so all the links of the reading are.
+        let unsure = if k.late { i64::MAX } else { k.history_us };
         let mut pids = Vec::new();
-        if r.scan_queue_partitions(tenant, holder, None, usize::MAX, &mut |pid| {
+        r.scan_queue_partitions(tenant, &k.queue, None, usize::MAX, &mut |pid| {
             pids.push(pid);
             true
-        })
-        .is_err()
-        {
-            return i64::MIN + 1;
-        }
+        })?;
         for pid in pids {
-            match r.partition(pid) {
-                Ok(Some(p)) => {
-                    if let Some(t) = p.oldest_live_at_us {
-                        oldest = Some(oldest.map_or(t, |o| o.min(t)));
-                        floor = if is_reader {
-                            floor.min(t.saturating_sub(1_000_000))
-                        } else {
-                            i64::MIN + 1
-                        };
-                    }
-                }
-                Ok(None) => {}
-                // Unknown: keep everything this round.
-                Err(_) => return i64::MIN + 1,
-            }
+            let Some(t) = r.partition(pid)?.and_then(|p| p.oldest_live_at_us) else {
+                continue;
+            };
+            oldest = Some(oldest.map_or(t, |o| o.min(t)));
+            floor = floor.min(match t <= unsure {
+                true => HOLD_ALL,
+                false => t.saturating_sub(LINK_STAMP_SLACK_US),
+            });
         }
     }
     let age = oldest.map_or(0, |t| (now_us.saturating_sub(t).max(0) / 1_000_000) as u64);
+    let at = std::time::Instant::now();
     {
         let mut ages = HOLDER_AGES
             .get_or_init(Default::default)
@@ -1989,14 +2072,21 @@ fn holder_floor<R: Reads + ?Sized>(
         if ages.len() > 65_536 {
             ages.clear();
         }
-        ages.insert(key.clone(), (std::time::Instant::now(), age));
+        ages.insert(key.clone(), (at, age));
     }
+    let read = HolderFloor {
+        at,
+        leadership,
+        keepers,
+        applied_us: r.last_now_us()?,
+        floor,
+    };
     let mut g = cache.lock().expect("holder floor cache");
     if g.len() > 65_536 {
         g.clear();
     }
-    g.insert(key, (std::time::Instant::now(), floor));
-    floor
+    g.insert(key, read);
+    Ok(floor)
 }
 
 fn sink_floor<R: Reads + ?Sized>(

@@ -33,7 +33,7 @@ async fn source_with_window(facade: &RaftFacade, queue: &str, ids: std::ops::Ran
 }
 
 /// Messages `<queue>-<n>` into the one partition of `queue`.
-async fn say(facade: &RaftFacade, queue: &str, ids: std::ops::Range<u32>) {
+pub(super) async fn say(facade: &RaftFacade, queue: &str, ids: std::ops::Range<u32>) {
     let items: Vec<Value> = ids
         .map(|n| {
             json!({"queue": queue, "partition": "p0", "transactionId": format!("{queue}-{n}"),
@@ -72,7 +72,7 @@ fn pid(facade: &RaftFacade, queue: &str) -> u64 {
         .expect("the partition")
 }
 
-async fn config(facade: &RaftFacade, queue: &str) -> QueueConfig {
+pub(super) async fn config(facade: &RaftFacade, queue: &str) -> QueueConfig {
     facade
         .queue_config_of(TENANT, queue)
         .await
@@ -109,7 +109,7 @@ fn reading(like: &QueueConfig, source: &str) -> QueueConfig {
 
 /// `queue` as a reading that ran out of its ten seconds leaves it: it reads
 /// `source`, has got to message `to`, and has more to read.
-async fn half_read(facade: &RaftFacade, source: &str, queue: &str, to: u64) {
+pub(super) async fn half_read(facade: &RaftFacade, source: &str, queue: &str, to: u64) {
     let upsert = |cfg: QueueConfig| {
         vec![Effect::QueueUpsert {
             tenant: TENANT.to_string(),
@@ -694,6 +694,8 @@ mod planned {
         ));
         let r = route_of(&first, "rd");
         assert!(r.catching_up && r.marks.is_empty(), "{r:?}");
+        let began = r.history_us;
+        assert!(began > 0, "{r:?}");
         let rd = c.queue("rd").expect("the reader");
 
         let mut id = 20;
@@ -741,18 +743,30 @@ mod planned {
         let ended = plan(&mut c, from(rd.clone(), &["src"], false, &[(src, 3)]));
         let r = route_of(&ended, "rd");
         assert!(!r.catching_up && r.marks.is_empty(), "{r:?}");
+        // When, for retention: past every link the reading wrote. It stays,
+        // whatever a later upsert says, until history is read again.
+        let end = r.history_us;
+        assert!(end > began, "began {began}, ended {end}");
 
         // Ended, it is not opened again for what it has read.
         for marks in [&[][..], &[(src, 2)][..]] {
             let p = plan(&mut c, from(rd.clone(), &["src"], true, marks));
             let r = route_of(&p, "rd");
             assert!(!r.catching_up && r.marks.is_empty(), "{marks:?}: {r:?}");
+            assert_eq!(r.history_us, end, "{marks:?}");
         }
         // A source it has not read opens one, for that source.
         let p = plan(&mut c, from(rd, &["other", "src"], true, &[]));
         let r = route_of(&p, "rd");
         assert!(r.catching_up, "{r:?}");
         assert_eq!(r.marks, [(src, 3)], "nothing for {other}: {r:?}");
+        assert!(r.history_us > end, "{r:?}");
+        // One that reads from now on has none.
+        let live = c.one(effects(
+            60,
+            vec![upsert("live", from(qcfg(), &["src"], false, &[]))],
+        ));
+        assert_eq!(route_of(&live, "live").history_us, 0);
     }
 
     /// The refusal of an upsert made from an older copy of the row. It is

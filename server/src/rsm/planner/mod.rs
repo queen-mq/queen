@@ -2805,6 +2805,16 @@ impl Overlay {
         Some(self.watermark_of(pid))
     }
 
+    /// The row of `queue` that an entry in flight leaves (`Some(None)`: it
+    /// deletes it); `None` when none touches it.
+    pub(crate) fn queue_in_flight(&self, tenant: &str, queue: &str) -> Option<Option<QueueConfig>> {
+        match self.queue_lookup(tenant, queue) {
+            Layered::Found(v) => Some(v.clone()),
+            Layered::Masked => Some(None),
+            Layered::Absent => None,
+        }
+    }
+
     /// The watermark in flight of `pid`: this layer's own, else the base's.
     fn watermark_of(&self, pid: Pid) -> Option<(u64, u64, Option<u64>)> {
         self.check(pid);

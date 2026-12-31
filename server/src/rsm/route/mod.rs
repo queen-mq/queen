@@ -72,6 +72,44 @@ pub fn lists_reader(source: &QueueConfig, reader: &str) -> bool {
         .is_some_and(|r| r.readers.iter().any(|q| q == reader))
 }
 
+/// A queue that keeps links to another queue's messages ([`keepers`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keeper {
+    pub queue: String,
+    /// It got links through a transaction's `link`, at any time after their
+    /// messages.
+    pub late: bool,
+    /// It reads history now.
+    pub reading: bool,
+    /// [`RouteCfg::history_us`](crate::rsm::effect::RouteCfg).
+    pub history_us: i64,
+}
+
+/// The queues that keep links to the messages of a queue whose route is `of`:
+/// its readers and its holders. A reader's own readers are not among them,
+/// though a link made from a link names the first queue's message: the reader
+/// keeps its link for as long as they keep theirs, and is asked for that.
+/// `config` reads a queue's row.
+pub fn keepers<E>(
+    of: &crate::rsm::effect::RouteCfg,
+    config: &mut dyn FnMut(&str) -> Result<Option<QueueConfig>, E>,
+) -> Result<Vec<Keeper>, E> {
+    let readers = of.readers.iter().map(|q| (q, false));
+    let holders = of.holders.iter().map(|q| (q, true));
+    let mut found = Vec::with_capacity(of.readers.len() + of.holders.len());
+    for (queue, late) in readers.chain(holders) {
+        let cfg = config(queue)?;
+        let route = cfg.as_ref().and_then(QueueConfig::route);
+        found.push(Keeper {
+            queue: queue.clone(),
+            late,
+            reading: route.is_some_and(|r| r.catching_up),
+            history_us: route.map_or(0, |r| r.history_us),
+        });
+    }
+    Ok(found)
+}
+
 /// Every queue of `tenant` a client can see, in name order, into `cb`, and
 /// how many it saw. A filtered group's hidden queue is part of its group,
 /// never a queue of its own: a listing, a count or a walk over "every queue"

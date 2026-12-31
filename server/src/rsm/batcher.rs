@@ -1807,6 +1807,23 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
         if let Some(mcfg) = maintenance.as_ref() {
             let mut planned = crate::rsm::maintenance::plan(r, now_us, mcfg)?;
             maintenance_more = planned.more;
+            // It read committed state: a queue whose reading of history is
+            // changed by an entry in flight is left for a later tick.
+            let as_of_us = r.last_now_us()?;
+            let mut known = Default::default();
+            let mut kept = Vec::with_capacity(planned.effects.len());
+            for e in planned.effects {
+                let holds = match &e {
+                    Effect::Watermark { pid, .. } => {
+                        crate::rsm::retention_scan::still_holds(r, ov, as_of_us, *pid, &mut known)?
+                    }
+                    _ => true,
+                };
+                if holds {
+                    kept.push(e);
+                }
+            }
+            planned.effects = kept;
             // Retention judges a partition dead from committed state alone. One
             // a push wrote this cycle or in an entry still in flight is not
             // dead: deleting it would drop the message that push was answered
@@ -1840,7 +1857,8 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
         // proposed, judged again against committed state and everything in
         // flight — its snapshot may be old — and logged like the walk's own.
         if let Some(scan) = scan.as_ref() {
-            let proposals = scan.take(crate::rsm::retention_scan::TAKE_PER_CYCLE);
+            let taken = scan.take(crate::rsm::retention_scan::TAKE_PER_CYCLE);
+            let proposals = crate::rsm::retention_scan::still_good(r, ov, scan, taken)?;
             if !proposals.is_empty() {
                 let (mut effects, _dropped) =
                     crate::rsm::retention_scan::judge(r, ov, now_us, scan, &proposals)?;
