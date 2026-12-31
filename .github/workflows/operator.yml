@@ -10,7 +10,8 @@ name: Operator
 # https://github.com/orgs/queen-mq/packages -> package -> Package settings.
 #
 # A release's commit carries [skip ci], so its tag starts nothing: build the
-# release's image by hand from the tag, which tags it <version> and latest:
+# release's image by hand from the tag, which tags it <version>, and latest
+# too unless the version is a pre-release (3.0.0-rc.1):
 #   gh workflow run operator.yml --ref v2.13.0
 # From any branch but `release` the image is tagged sha-<commit> only, never
 # with a version or latest, so a build to try out (stage) replaces nothing:
@@ -80,7 +81,12 @@ jobs:
         echo "version=$VERSION" >> $GITHUB_OUTPUT
         IMAGE="ghcr.io/${{ github.repository_owner }}/queen-operator"
         case "$GITHUB_REF" in
-          refs/heads/release|refs/tags/v*) TAGS="$IMAGE:$VERSION,$IMAGE:latest" ;;
+          refs/heads/release|refs/tags/v*)
+            TAGS="$IMAGE:$VERSION"
+            # A version with a "-" (3.0.0-rc.1) is a pre-release: `latest`
+            # stays on the last release, as in docker-build.yml.
+            case "$VERSION" in *-*) ;; *) TAGS="$TAGS,$IMAGE:latest" ;; esac
+            ;;
           *) TAGS="$IMAGE:sha-${GITHUB_SHA::12}" ;;
         esac
         echo "tags=$TAGS" >> $GITHUB_OUTPUT
