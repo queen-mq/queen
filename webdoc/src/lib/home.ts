@@ -19,7 +19,7 @@
  *   2. the list of tests, when a campaign runs on the release (scripts/home-tests.mjs),
  *      and benchmarks/jepsen.mdx, which names the commit that was tested;
  *   3. the console's picture, taken again from those runs, wide and phone;
- *   4. the image below and in every command of the docs (`git grep 3.0.0-rc.2`), which
+ *   4. the image below and in every command of the docs (`git grep 3.0.0-rc.3`), which
  *      run the release candidate, and the lines that send production to 2.12.4;
  *   5. CHANGELOG.md: a section "3.0.0 - <date>";
  *   6. manage/operator.mdx, "Install": the operator's `latest` is then 3.0, so the
@@ -35,7 +35,7 @@ import { TEST_GROUPS } from "./home-tests";
 import { SITE_NAV, type SiteLink } from "./site-nav";
 
 /** The image the homepage's commands run. */
-export const IMAGE = "ghcr.io/queen-mq/queen:3.0.0-rc.2";
+export const IMAGE = "ghcr.io/queen-mq/queen:3.0.0-rc.3";
 
 export const GITHUB: SiteLink = { label: "GitHub", href: "https://github.com/queen-mq/queen", external: true };
 
@@ -268,7 +268,7 @@ export const theConsole = {
 export const begin = {
   title: "Start with one broker.",
   text: "One Rust binary, Apache-2.0. It stores and replicates its own data, so there is nothing else to install.",
-  run: { title: "Run it", after: "The console opens at localhost:6632. 3.0.0-rc.2 is the release candidate: for production, use 2.12.4 until 3.0.0 is out." },
+  run: { title: "Run it", after: "The console opens at localhost:6632. 3.0.0-rc.3 is the release candidate: for production, use 2.12.4 until 3.0.0 is out." },
   write: {
     title: "Write a step",
     after:

@@ -124,6 +124,8 @@ digest: >-
 # groups.rs); a tenant without a home of its own lives in sub-cluster 0 (groups.rs); a reading queue reads a
 # source's history once (phase2.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade has a method that asks the sub-cluster that
+# runs a connector for its status (facade/groups.rs). Nothing this page states changes.
 ---
 
 QueenMQ's design is easy to grasp once you see the four ideas it's built on: partitions, leases, transactions, and a plain HTTP interface.

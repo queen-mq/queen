@@ -125,11 +125,13 @@ digest: >-
 # gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
 # lag), not the time its link was written. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-29 (3.0): the page lists the reference as it is for 3.0.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade's trait has two methods for the status of a
+# connector in another sub-cluster (facade/mod.rs). Nothing this page states changes.
 ---
 
 This section is the contract written down: what every route takes and answers, what each status
 code and error code tells your client to do, every setting with the default the code applies, and
-the limits you will meet first. It describes server 3.0.0-rc.2.
+the limits you will meet first. It describes server 3.0.0-rc.3.
 
 Several tables here are generated from the Rust at build time (the route table, the environment
 variables `server/src/config.rs` reads, the metric families). The build fails when one of them

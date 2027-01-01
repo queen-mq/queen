@@ -233,6 +233,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): the question "is this ephemeral
 # queue declared in another sub-cluster" has a method (facade/groups.rs); the same question in the
 # facade's trait (facade/mod.rs). Nothing this page states changes.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade's trait has two methods for the status of a
+# connector in another sub-cluster (facade/mod.rs); the facade has a method that asks the sub-cluster that
+# runs a connector for its status (facade/groups.rs). Nothing this page states changes.
 ---
 
 ## Upgrade one node at a time
@@ -272,7 +275,7 @@ A cluster with [sub-clusters](/manage/sub-clusters/) is upgraded the same way, o
 
 ## From 2.12 to 3.0
 
-3.0.0-rc.2 is a release candidate, ready to try. For production use 2.12.4 until 3.0.0 is out.
+3.0.0-rc.3 is a release candidate, ready to try. For production use 2.12.4 until 3.0.0 is out.
 
 The upgrade is the same roll, and your clients can stay as they are. Four things are different:
 
@@ -339,7 +342,7 @@ The same problems head the Nodes tab, over its rows, each with why. The six numb
 
 ```bash
 curl -s http://10.0.0.13:6632/health
-{"status":"healthy","engine":"raft","version":"3.0.0-rc.2",
+{"status":"healthy","engine":"raft","version":"3.0.0-rc.3",
  "raft":{"role":"leader","leader":true,"term":1,"applied":5,"commit":5,"lag":0,
   "quorumAckMs":8,"storageReady":true,"clusterVersion":10,"kinds":10,
   "apply":{"failure":null,"skipped":[]}}}

@@ -158,7 +158,7 @@ docker run -d --name queen --hostname queen-sc1-1 \
   -e QUEEN_RAFT_PEERS="$PEERS" \
   -e QUEEN_CATALOG_PEERS="$CATALOG" \
   -e QUEEN_RAFT_TOKEN="$TOKEN" \
-  ghcr.io/queen-mq/queen:3.0.0-rc.2
+  ghcr.io/queen-mq/queen:3.0.0-rc.3
 ```
 
 Give the new nodes every other setting the old ones have, `QUEEN_ENCRYPTION_KEY` above all. Every node must reach every other node, in all sub-clusters, on both ports.

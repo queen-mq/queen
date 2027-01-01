@@ -107,6 +107,8 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a retention watermark found before
 # a reading of history began is not logged (batcher.rs); the question "is this ephemeral queue declared in
 # another sub-cluster" has a method (facade/groups.rs). Nothing this page states changes.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade has a method that asks the sub-cluster that
+# runs a connector for its status (facade/groups.rs). Nothing this page states changes.
 ---
 
 The nodes agree on the log with Raft, through the openraft library. Raft decides who leads and when an entry is committed. An entry is committed when a majority of the nodes has written it and synced it to disk (fsync).

@@ -65,7 +65,9 @@ with namespaces moving from one to the other under load. All 1,206 were valid. T
 proof. Jepsen finds bugs and cannot show there are none, and further down are [the
 bugs](#what-the-tests-found) it found since QueenMQ 2.0. 3.0.0-rc.2 is that code with [two more
 fixes](/reference/changelog/). The 90 tests that run the code of these two fixes, 24 of them new, ran on
-it the same day, and all 90 were valid.
+it the same day, and all 90 were valid. 3.0.0-rc.3 changes one thing more, what a node answers about a
+[connector](/integrations/postgres/#with-sub-clusters) of another sub-cluster, and the suite has not run
+on it.
 
 ## How a test runs
 

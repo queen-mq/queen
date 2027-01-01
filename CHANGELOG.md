@@ -3,6 +3,27 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
+## 3.0.0-rc.3 - 2027-01-01
+
+**The third release candidate of 3.0.0: rc.2, and the right status of a connector from any node.** If
+you run rc.1 or rc.2, move to this one with a rolling restart, one node at a time. The data and the
+settings are the same, and the 3.0.0 clients work with all three. For production use 2.12.4 until
+3.0.0 is out: the image's `latest` stays there. This one is `ghcr.io/queen-mq/queen:3.0.0-rc.3`. What
+3.0 brings, and how to come from 2.12, is under 3.0.0-rc.1 below.
+
+- **Any node says how a connector is doing.** With two or more sub-clusters, a node of a sub-cluster
+  that doesn't run a connector answered `"phase": "remote"` for it. A program that creates a
+  connector and waits until it runs, through one address in front of every node, could reach such a
+  node, stay on it, and wait in vain, although the connector was running. The node now asks the
+  sub-cluster that runs the connector and gives its answer, in `GET /api/v1/connectors` and in
+  `GET /api/v1/connectors/:name`. `remote` is left for a sub-cluster that doesn't answer within 3
+  seconds. During the rolling restart the answer can still be `remote`, until the nodes of both
+  sub-clusters run rc.3. A cluster with one sub-cluster never had this.
+
+**Tests.** The fix has three tests that fail without it, and the broker's whole suite passes on Linux
+and macOS. On six nodes in two sub-clusters, a program that waits for its connector passed 20 times
+out of 20, and 9 out of 20 before the fix. Jepsen has not run on this change.
+
 ## 3.0.0-rc.2 - 2026-12-31
 
 **The second release candidate of 3.0.0: rc.1, and two ways to lose a message closed.** If you run

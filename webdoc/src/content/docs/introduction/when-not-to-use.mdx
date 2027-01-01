@@ -54,6 +54,8 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): the question "is this ephemeral
 # queue declared in another sub-cluster" has a method (facade/groups.rs). Nothing this page states
 # changes.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade has a method that asks the sub-cluster that
+# runs a connector for its status (facade/groups.rs). Nothing this page states changes.
 ---
 
 For application workloads, QueenMQ is usually the better fit: services processing events per customer, order, or conversation, microservices handing work to each other, and stateful steps that must commit cleanly as a unit. The main exception is a raw firehose pushing millions of messages per second across a few thousand partitions or fewer, where Kafka and Pulsar pull ahead.

@@ -16,7 +16,7 @@
 //
 // Needs a node with the Kafka listener on:
 //   docker run -d -p 6632:6632 -p 9092:9092 -e QUEEN_KAFKA_EMBEDDED=true \
-//     -e QUEEN_KAFKA_ADVERTISED_ADDR=localhost:9092 ghcr.io/queen-mq/queen:3.0.0-rc.2
+//     -e QUEEN_KAFKA_ADVERTISED_ADDR=localhost:9092 ghcr.io/queen-mq/queen:3.0.0-rc.3
 //
 // Run it:
 //   npm install && node bridge.mjs

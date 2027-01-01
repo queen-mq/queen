@@ -209,6 +209,9 @@ sourceOfTruth:
 # (handlers/ephemeral.rs); a tenant's home reads its catalog for an ephemeral queue it doesn't know, and a
 # node learns the answer (nsroute.rs); the same question in the facade's trait (facade/mod.rs). Nothing
 # this page states changes.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade's trait has two methods for the status of a
+# connector in another sub-cluster (facade/mod.rs); a node asks each other sub-cluster for the status of
+# the connectors it runs (nsroute.rs). Nothing this page states changes.
 ---
 
 When QueenMQ refuses a call it answers a status code and a JSON body with a stable code, and the code

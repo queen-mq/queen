@@ -175,7 +175,7 @@ The source keeps the message. For the source's retention, every reading queue an
 | retention off | everything is kept |
 
 <Aside type="caution">
-In 3.0.0-rc.1 and in 2.12, `completedRetentionSeconds` on a source doesn't wait for history. When a reading queue starts with `start: "all"`, or a filtered group with `subscriptionMode: all`, the source can delete a message from before that moment while the reader still has to get it, and nothing says so. On these versions leave `completedRetentionSeconds` at 0 until the reader has caught up. 3.0.0-rc.2 waits. There, a history that was started and never finished holds the source's messages: finish it, or delete the reader.
+In 3.0.0-rc.1 and in 2.12, `completedRetentionSeconds` on a source doesn't wait for history. When a reading queue starts with `start: "all"`, or a filtered group with `subscriptionMode: all`, the source can delete a message from before that moment while the reader still has to get it, and nothing says so. On these versions leave `completedRetentionSeconds` at 0 until the reader has caught up. From 3.0.0-rc.2 on it waits. There, a history that was started and never finished holds the source's messages: finish it, or delete the reader.
 </Aside>
 
 How far back a source's readers hold its completed retention is the gauge `queen_holder_floor_age_seconds{queue}`: the age of the oldest message they still keep unconsumed. A link whose message is gone is skipped when it is read (the `queen_link_expired_at_source_total` counter). A dead letter is a copy: filed from a reading queue, it holds the message itself and its headers, because a dead letter outlives its source. Past the dead letters' memory budget it is filed without the message ([limits](/reference/limits/#dead-letters)).

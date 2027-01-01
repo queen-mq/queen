@@ -5,7 +5,7 @@ Five minutes from a checkout to a consumer. The [README](README.md) has everythi
 ## 1. Start a broker
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.2
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.3
 ```
 
 ## 2. Install the one dependency

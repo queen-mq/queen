@@ -245,6 +245,8 @@ sourceOfTruth:
 # (handlers/ephemeral.rs); a retention watermark found before a reading of history began is not logged
 # (batcher.rs); the same question in the facade's trait (facade/mod.rs); completed retention waits for a
 # reader's history, and until each link of it is gone (maintenance.rs). Nothing this page states changes.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade's trait has two methods for the status of a
+# connector in another sub-cluster (facade/mod.rs). Nothing this page states changes.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling
@@ -254,7 +256,7 @@ partition's history may grow: your disk and your memory bound those, and a proxy
 per tenant (see [tenants](/manage/tenants/)).
 
 Each limit below comes with the setting that moves it, when there is one, and the file that
-applies it. The values are the defaults of server 3.0.0-rc.2; the full list of settings is on
+applies it. The values are the defaults of server 3.0.0-rc.3; the full list of settings is on
 [configuration](/reference/configuration/).
 
 ## Requests

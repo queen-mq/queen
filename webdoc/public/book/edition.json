@@ -1,8 +1,8 @@
 {
-  "date": "2026-12-31",
-  "edition": "December 2026",
+  "date": "2027-01-01",
+  "edition": "January 2027",
   "pages": 137,
-  "bytes": 2655225,
-  "queen": "3.0.0-rc.2",
+  "bytes": 2655152,
+  "queen": "3.0.0-rc.3",
   "cover": [771, 1010]
 }

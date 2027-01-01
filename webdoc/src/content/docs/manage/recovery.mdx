@@ -168,6 +168,8 @@ digest: >-
 # query as the broker reads them (raft.rs); a call from the console's port is served by its own node (raft.rs,
 # main.rs); JWT_REPORT_ONLY checks the tokens and refuses nothing (raft.rs, main.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade's trait has two methods for the status of a
+# connector in another sub-cluster (facade/mod.rs). Nothing this page states changes.
 ---
 
 Most failures need nothing from you. A node that crashes catches up from the leader when it starts again. A leader that gets SIGTERM hands its job to a peer before it stops. A node that was away too long gets a snapshot from the leader, exits with code 75, and loads it when it starts again. This section is for the rest: a lost disk, a lost majority, a full disk, a bad day.

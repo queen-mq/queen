@@ -30,6 +30,8 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a tenant's home reads its catalog
 # for an ephemeral queue it doesn't know, and a node learns the answer (nsroute.rs). Nothing this page
 # states changes.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): a node asks each other sub-cluster for the status of the
+# connectors it runs (nsroute.rs). Nothing this page states changes.
 ---
 
 One raft log has one leader, and every write goes through it. That's what keeps order simple and makes a transaction one log entry. It's also the ceiling: one leader has the cores, the disk and the network of one machine.

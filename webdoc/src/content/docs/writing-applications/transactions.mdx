@@ -113,6 +113,8 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-29 (3.0): a transaction can cross sub-clusters (groups.rs,
 # facade/real.rs): the page has a section on what it costs and what is different, each case tried.
 # Acks, conditions and guards inside one are as before (consume/, TransactionBuilder.js).
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade has a method that asks the sub-cluster that
+# runs a connector for its status (facade/groups.rs). Nothing this page states changes.
 ---
 
 The ack, the order's new state, the next event and tomorrow's reminder commit as one log entry, or none of them does. That one call replaces the outbox table, the idempotency table and the cron job.

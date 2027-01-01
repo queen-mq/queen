@@ -82,7 +82,7 @@ namespace `queen-system`. The file runs the operator of 2.12.4. For what is new 
 
 ```bash
 kubectl -n queen-system set image deployment/queen-operator \
-  operator=ghcr.io/queen-mq/queen-operator:3.0.0-rc.2
+  operator=ghcr.io/queen-mq/queen-operator:3.0.0-rc.3
 ```
 
 Then a cluster is a Secret and an object:
@@ -101,7 +101,7 @@ metadata:
   name: queen
   namespace: queen
 spec:
-  version: "3.0.0-rc.2"
+  version: "3.0.0-rc.3"
   replicas: 3
   secretName: queen
   storage:
@@ -114,7 +114,7 @@ kubectl -n queen get queencluster
 
 ```text
 NAME    VERSION      VOTERS    COMMITS   PHASE   AGE
-queen   3.0.0-rc.2   [1,2,3]   true      Ready   40s
+queen   3.0.0-rc.3   [1,2,3]   true      Ready   40s
 ```
 
 The pods and the Services have the names of the [manifest](/manage/kubernetes/)

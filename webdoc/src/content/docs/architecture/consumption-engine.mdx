@@ -109,6 +109,8 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): a retention watermark found before
 # a reading of history began is not logged (batcher.rs); the question "is this ephemeral queue declared in
 # another sub-cluster" has a method (facade/groups.rs). Nothing this page states changes.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): the facade has a method that asks the sub-cluster that
+# runs a connector for its status (facade/groups.rs). Nothing this page states changes.
 ---
 
 Pops, acks and leases do not go through the planner. The leader keeps each consumer group's positions and leases in memory, and gives out the oldest ready partition first.

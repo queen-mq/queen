@@ -30,6 +30,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-31 (3.0.0-rc.1): JWT_REPORT_ONLY checks the tokens and refuses nothing
 # (connectors.rs).
 # Searched for each of these: what the page says about them holds.
+# sourceOfTruth re-read 2027-01-01 (3.0.0-rc.3): a node asks the sub-cluster that runs a connector for its
+# status, and `remote` is left for one that gives none within 3 s (handlers/connectors.rs). "With
+# sub-clusters" says it.
 ---
 
 The broker can stream a PostgreSQL table into a queue, and a queue into a table, with no other process. The **source** reads committed changes through logical replication and turns each one into a message, in a partition named after the row's key, in commit order. The **sink** is a consumer group the broker runs for you, and it writes every message into a table. Each one is set up with one HTTP call, runs on every node of a cluster, and gives exactly-once effects.
@@ -144,7 +147,7 @@ On a cluster with several [sub-clusters](/architecture/sub-clusters/), a connect
 - **When the namespace moves, its connectors move with it.** We moved one and moved it back: the source went on from its position in the WAL, and every change arrived once.
 - **Without `namespace`, a source keeps its position in the tenant's [home](/architecture/sub-clusters/#the-home-of-a-tenant).** It works for queues that live elsewhere too, but every batch is then a transaction across two sub-clusters: slower, and stopped when either of them is.
 - **The namespace of a source can't change** (409 `namespace_change`). Delete the source and create it again in the new one: it copies the tables again.
-- **`status` is what one node knows.** The `phase` is `streaming` on the node that runs the source, `standby` on the ones that would take over, and `remote` on every node of another sub-cluster. A script that waits for `streaming` has to ask more than one node.
+- **Any node tells you how a connector is doing.** The `status` comes from the sub-cluster that runs it, whichever node you ask: `streaming` for a source and `running` for a sink, or `standby` with its `owner`, the node that runs it. `remote` means that sub-cluster gave no answer within 3 seconds: ask again. Up to 3.0.0-rc.2, every node of another sub-cluster said `remote`, and a script that waits for `streaming` had to ask more than one node.
 
 <Why>The source commits its messages and its position together. In one namespace that's one log entry, and nothing else in the cluster can hold it up.</Why>
 
