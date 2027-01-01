@@ -1166,6 +1166,14 @@ impl Rsm for GroupRouter {
         self.pick(tenant).leader_node(tenant)
     }
 
+    async fn connectors_at(
+        &self,
+        ctx: ReqCtx,
+        asks: Vec<(ConnectorHome, String)>,
+    ) -> Vec<ConnectorAt> {
+        self.ask_connectors(ctx, asks).await
+    }
+
     async fn owns_namespace(&self, tenant: &str, namespace: &str) -> bool {
         if self.namespaces_on() {
             let ctx = ReqCtx::new(tenant, Deadline::after(std::time::Duration::from_secs(5)));

@@ -77,6 +77,7 @@ mod batcher;
 #[cfg(feature = "kafka")]
 mod body_router;
 mod cluster_version;
+mod connector_status;
 mod cross_sim;
 mod dedup_txns;
 mod delete_facade;

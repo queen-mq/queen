@@ -1,17 +1,23 @@
 //! A sub-cluster as a router reaches it, which answers its API as a test says.
 
 use crate::rsm::facade::{
-    AckOut, AckReq, ApiOut, ApiReq, DepthOut, DepthReq, DlqHeadOut, DlqHeadReq, KvFailure, KvOut,
-    KvReq, PendingReq, PopDiscoverReq, PopOut, PopPinnedReq, PopReq, PushOut, PushReq, RaftHealth,
-    RenewOut, RenewReq, ReqCtx, Rsm, RsmError, TxnOut, TxnReq,
+    AckOut, AckReq, ApiOut, ApiReq, DepthOut, DepthReq, DlqHeadOut, DlqHeadReq, KvFailure,
+    KvListReq, KvOut, KvReq, PendingReq, PopDiscoverReq, PopOut, PopPinnedReq, PopReq, PushOut,
+    PushReq, RaftHealth, RenewOut, RenewReq, ReqCtx, Rsm, RsmError, TxnOut, TxnReq,
 };
 
 /// What a [`Part`] says to a call: `None`, never anything.
 type Says<Q, A> = Box<dyn Fn(&ReqCtx, &Q) -> Option<A> + Send + Sync>;
 
+/// What it says of each connector that was asked.
+type Statuses = Result<Vec<Option<serde_json::Value>>, RsmError>;
+
 pub(crate) struct Part {
     api: Says<ApiReq, Result<ApiOut, RsmError>>,
     kv: Says<KvReq, Result<KvOut, KvFailure>>,
+    connectors: Says<Vec<String>, Statuses>,
+    /// The rows of its KV lists; `None`: it has no such call.
+    rows: Option<serde_json::Value>,
 }
 
 impl Part {
@@ -26,6 +32,8 @@ impl Part {
                     results: vec![serde_json::json!({"rows": []})],
                 }))
             }),
+            connectors: Box::new(|_, names| Some(Ok(vec![None; names.len()]))),
+            rows: None,
         }
     }
 
@@ -51,6 +59,21 @@ impl Part {
         self.kv = Box::new(kv);
         self
     }
+
+    /// What it says of the connectors of these names.
+    pub(crate) fn with_connectors(
+        mut self,
+        says: impl Fn(&ReqCtx, &Vec<String>) -> Option<Statuses> + Send + Sync + 'static,
+    ) -> Part {
+        self.connectors = Box::new(says);
+        self
+    }
+
+    /// The home of a tenant whose catalog has these rows.
+    pub(crate) fn with_catalog(mut self, rows: serde_json::Value) -> Part {
+        self.rows = Some(rows);
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -63,6 +86,18 @@ impl Rsm for Part {
     }
     async fn kv(&self, ctx: ReqCtx, req: KvReq) -> Result<KvOut, KvFailure> {
         match (self.kv)(&ctx, &req) {
+            Some(said) => said,
+            None => std::future::pending().await,
+        }
+    }
+    async fn kv_list(&self, _: ReqCtx, _: KvListReq) -> Result<String, KvFailure> {
+        match &self.rows {
+            Some(rows) => Ok(serde_json::json!({ "rows": rows }).to_string()),
+            None => Err(KvFailure::Rsm(RsmError::Unsupported)),
+        }
+    }
+    async fn connector_statuses(&self, ctx: ReqCtx, names: Vec<String>) -> Statuses {
+        match (self.connectors)(&ctx, &names) {
             Some(said) => said,
             None => std::future::pending().await,
         }

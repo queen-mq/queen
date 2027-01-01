@@ -41,7 +41,7 @@
 //! plan is what commits across groups.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -54,10 +54,10 @@ use serde_json::{json, Map, Value};
 use crate::namespaces::{self, PlacementRow, QueueRow, WrongGroup, CATALOG_KV_NS, CROSS_NAMESPACE};
 use crate::rsm::facade::answer_permit::{self, RESERVE_WAIT};
 use crate::rsm::facade::{
-    ApiOut, ApiReq, ChangedAsk, Deadline, KvCaps, KvFailure, KvListReq, KvOut, KvReq, KvUsage,
-    PartitionsChanged, PushOut, PushReq, RecordFetch, RecordPush, RecordPushed, RecordsFetched,
-    RecordsHeld, RenewOut, RenewReq, ReqCtx, Rsm, RsmError, TimerReadOut, TimersAllReq, TimersOut,
-    TimersReq, TxnOut, TxnReq,
+    ApiOut, ApiReq, ChangedAsk, ConnectorAt, ConnectorHome, Deadline, KvCaps, KvFailure, KvListReq,
+    KvOut, KvReq, KvUsage, PartitionsChanged, PushOut, PushReq, RecordFetch, RecordPush,
+    RecordPushed, RecordsFetched, RecordsHeld, RenewOut, RenewReq, ReqCtx, Rsm, RsmError,
+    TimerReadOut, TimersAllReq, TimersOut, TimersReq, TxnOut, TxnReq,
 };
 
 use super::super::real::{
@@ -3747,6 +3747,49 @@ impl GroupRouter {
     pub(super) async fn namespace_group(&self, ctx: &ReqCtx, ns: &str) -> usize {
         let cat = self.catalog(ctx).await;
         self.group_of_ns(&cat, &ctx.tenant, ns)
+    }
+
+    /// [`Rsm::connectors_at`]: one call to each sub-cluster that runs some of
+    /// them, all at the same time. One that does not answer within the call's
+    /// deadline leaves its own connectors without a status, and no others.
+    pub(super) async fn ask_connectors(
+        &self,
+        ctx: ReqCtx,
+        asks: Vec<(ConnectorHome, String)>,
+    ) -> Vec<ConnectorAt> {
+        let mut out = Vec::with_capacity(asks.len());
+        // By group: where its connectors are in `asks`, and their names.
+        let mut elsewhere: BTreeMap<usize, (Vec<usize>, Vec<String>)> = BTreeMap::new();
+        for (i, (home, name)) in asks.into_iter().enumerate() {
+            let g = match &home {
+                _ if !self.namespaces_on() => self.default_group(&ctx.tenant),
+                ConnectorHome::Namespace(ns) => self.namespace_group(&ctx, ns).await,
+                ConnectorHome::Queue(queue) => self.queue_group(&ctx, queue).await,
+            };
+            if self.is_local(g) {
+                out.push(ConnectorAt::Here);
+                continue;
+            }
+            out.push(ConnectorAt::NoAnswer);
+            let (at, names) = elsewhere.entry(g).or_default();
+            at.push(i);
+            names.push(name);
+        }
+        let calls = elsewhere.into_iter().map(|(g, (at, names))| {
+            let (group, ctx) = (self.group(g), next_ctx(&ctx));
+            async move {
+                let wait = ctx.deadline.remaining();
+                let said = tokio::time::timeout(wait, group.connector_statuses(ctx, names)).await;
+                (at, said)
+            }
+        });
+        for (at, said) in futures_util::future::join_all(calls).await {
+            let Ok(Ok(said)) = said else { continue };
+            for (i, status) in at.into_iter().zip(said) {
+                out[i] = ConnectorAt::There(status);
+            }
+        }
+        out
     }
 
     /// The group of namespace `ns` by its tenant's catalog, read now, and

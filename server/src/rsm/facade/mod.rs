@@ -987,6 +987,30 @@ pub enum PartitionAt {
     Unknown,
 }
 
+/// Which sub-cluster runs a connector ([`Rsm::connectors_at`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "pg"), allow(dead_code))]
+pub enum ConnectorHome {
+    /// The one that holds this namespace (`""`: the tenant's default one).
+    Namespace(String),
+    /// The one that holds this queue.
+    Queue(String),
+}
+
+/// Who can tell a connector's status, and what it said
+/// ([`Rsm::connectors_at`]).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(feature = "pg"), allow(dead_code))]
+pub enum ConnectorAt {
+    /// This node, as any node of its sub-cluster.
+    Here,
+    /// A node of another sub-cluster. `None`: it has no connector of that name
+    /// (it reads the documents every few seconds).
+    There(Option<serde_json::Value>),
+    /// Another sub-cluster, and none of its nodes answered.
+    NoAnswer,
+}
+
 /// A transaction bundle — `POST /api/v1/transaction` (Phase B): the raw body.
 #[derive(Clone, Debug)]
 pub struct TxnReq {
@@ -1940,6 +1964,35 @@ pub trait Rsm: Send + Sync {
     /// checks whether `queue`'s owning group is local to this node.
     async fn owns_queue(&self, _tenant: &str, _queue: &str) -> bool {
         true
+    }
+
+    /// Who can tell the status of each of these connectors of `ctx`'s tenant,
+    /// in their order: this node, or the sub-cluster that runs it, which is
+    /// asked here. Single-group facades run every connector themselves.
+    async fn connectors_at(
+        &self,
+        _ctx: ReqCtx,
+        asks: Vec<(ConnectorHome, String)>,
+    ) -> Vec<ConnectorAt> {
+        asks.iter().map(|_| ConnectorAt::Here).collect()
+    }
+
+    /// What the node that answers for this group says of each of these
+    /// connectors of `ctx`'s tenant, in their order. `None`: it has none of
+    /// that name.
+    async fn connector_statuses(
+        &self,
+        ctx: ReqCtx,
+        names: Vec<String>,
+    ) -> Result<Vec<Option<serde_json::Value>>, RsmError> {
+        #[cfg(feature = "pg")]
+        let status = |name: &String| crate::pg_inproc::status_of(&ctx.tenant, name);
+        #[cfg(not(feature = "pg"))]
+        let status = |_: &String| {
+            let _ = &ctx;
+            None
+        };
+        Ok(names.iter().map(status).collect())
     }
 
     /// The declared namespace of `queue` for `tenant` (`""` = the default

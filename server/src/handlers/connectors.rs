@@ -4,7 +4,7 @@
 //!
 //! | Route | Access | Does |
 //! |---|---|---|
-//! | `GET /api/v1/connectors` | read | the calling tenant's connectors, redacted, each with this node's `status` and a source's `state` |
+//! | `GET /api/v1/connectors` | read | the calling tenant's connectors, redacted, each with its `status` and a source's `state` |
 //! | `GET /api/v1/connectors/:name` | read | one |
 //! | `PUT /api/v1/connectors/:name` | admin | create or replace: validated, the password sealed; 200 with the redacted document |
 //! | `DELETE /api/v1/connectors/:name[?dropSlot=true\|false]` | admin | a sink, a MySQL source: gone (200). A Postgres source: its owner drops the slot and the managed publication first (202), or, with `dropSlot=false`, gone now with the slot left on the database (200) |
@@ -61,7 +61,7 @@ use super::{json, AppState};
 use crate::config::SYSTEM_TENANT;
 use crate::encryption::Encryption;
 use crate::pg_inproc::{doc_key, now_iso, parse_doc_key, DOC_PREFIX};
-use crate::rsm::facade::{Deadline, KvFailure, KvReq, ReqCtx};
+use crate::rsm::facade::{ConnectorAt, ConnectorHome, Deadline, KvFailure, KvReq, ReqCtx};
 use crate::tenant::Tenant;
 
 /// The largest `PUT` body: a document with 256 tables and a certificate
@@ -320,42 +320,58 @@ fn redacted(value: &Value) -> Value {
     }
 }
 
-/// Whether THIS node runs the sub-cluster that owns the connector described
-/// by `value`: sources follow their `namespace`, sinks follow `sink.queue`.
-async fn doc_owned_here(st: &AppState, tenant: &str, value: &Value) -> bool {
+/// How long a read waits for what other sub-clusters say of their connectors.
+const STATUS_WAIT: Duration = Duration::from_secs(3);
+
+/// Which sub-cluster runs the connector described by `value`: a source is where
+/// its `namespace` is, a sink where the queue it reads is.
+fn home_of(value: &Value) -> ConnectorHome {
     if is_source(value) {
         let ns = value.get("namespace").and_then(Value::as_str).unwrap_or("");
-        st.rsm.owns_namespace(tenant, ns).await
-    } else if let Some(q) = value
-        .get("sink")
-        .and_then(|s| s.get("queue"))
-        .and_then(Value::as_str)
-        .filter(|q| !q.is_empty())
-    {
-        st.rsm.owns_queue(tenant, q).await
-    } else {
-        st.rsm.owns_namespace(tenant, "").await
+        return ConnectorHome::Namespace(ns.to_string());
+    }
+    match value["sink"]["queue"].as_str() {
+        Some(q) if !q.is_empty() => ConnectorHome::Queue(q.to_string()),
+        _ => ConnectorHome::Namespace(String::new()),
     }
 }
 
-/// One connector of a read: its name, the redacted document, this node's
-/// status of it, and a source's runtime state (`null` for a sink).
-fn entry(tenant: &str, name: &str, value: &Value, state: Value, owned_here: bool) -> Value {
+/// The `status` of each of these connectors, in their order. Any node can be
+/// asked for any connector: one that another sub-cluster runs has the status a
+/// node of that sub-cluster gives it.
+///
+/// Until 2027-01-01 it was `remote` there. A client that waits for its
+/// connector to run, over an address in front of every node, waited in vain
+/// whenever it had reached a node of another sub-cluster.
+async fn statuses(st: &AppState, tenant: &str, docs: &[(&str, &Value)]) -> Vec<Value> {
+    let ctx = ReqCtx::new(tenant, Deadline::after(STATUS_WAIT));
+    let asks = docs
+        .iter()
+        .map(|(name, value)| (home_of(value), name.to_string()))
+        .collect();
+    let at = st.rsm.connectors_at(ctx, asks).await;
+    docs.iter()
+        .zip(at)
+        .map(|((name, _), at)| {
+            let said = match at {
+                ConnectorAt::Here => crate::pg_inproc::status_of(tenant, name),
+                ConnectorAt::There(said) => said,
+                ConnectorAt::NoAnswer => Some(serde_json::json!({"phase": "remote"})),
+            };
+            said.unwrap_or_else(|| serde_json::json!({"phase": "unknown"}))
+        })
+        .collect()
+}
+
+/// One connector of a read: its name, the redacted document, its status
+/// ([`statuses`]), and a source's runtime state (`null` for a sink).
+fn entry(name: &str, value: &Value, state: Value, status: Value) -> Value {
     let mut out = match redacted(value) {
         Value::Object(m) => m,
         _ => Map::new(),
     };
     out.insert("name".into(), Value::String(name.to_string()));
-    out.insert(
-        "status".into(),
-        crate::pg_inproc::status_of(tenant, name).unwrap_or_else(|| {
-            if owned_here {
-                serde_json::json!({"phase": "unknown"})
-            } else {
-                serde_json::json!({"phase": "remote"})
-            }
-        }),
-    );
+    out.insert("status".into(), status);
     out.insert("state".into(), state);
     Value::Object(out)
 }
@@ -490,11 +506,12 @@ pub(crate) async fn list(st: &AppState, tenant: &str) -> Response {
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    let asked: Vec<(&str, &Value)> = docs.iter().map(|(n, v)| (n.as_str(), v)).collect();
+    let statuses = statuses(st, tenant, &asked).await;
     let mut connectors: Vec<Value> = Vec::with_capacity(docs.len());
-    for (name, value) in &docs {
+    for ((name, value), status) in docs.iter().zip(statuses) {
         let state = states.remove(name).unwrap_or(Value::Null);
-        let owned = doc_owned_here(st, tenant, value).await;
-        connectors.push(entry(tenant, name, value, state, owned));
+        connectors.push(entry(name, value, state, status));
     }
     json(
         StatusCode::OK,
@@ -523,10 +540,12 @@ pub(crate) async fn get_one(st: &AppState, tenant: &str, name: &str) -> Response
     } else {
         Value::Null
     };
-    let owned = doc_owned_here(st, tenant, &stored.value).await;
+    let status = statuses(st, tenant, &[(name, &stored.value)])
+        .await
+        .swap_remove(0);
     json(
         StatusCode::OK,
-        entry(tenant, name, &stored.value, state, owned).to_string(),
+        entry(name, &stored.value, state, status).to_string(),
     )
 }
 
@@ -953,8 +972,11 @@ mod tests {
 
     use super::*;
     use crate::config::DEFAULT_TENANT;
+    use crate::rsm::facade::groups::{remote, GroupRouter};
     use crate::rsm::facade::real::RaftFacade;
     use crate::rsm::facade::{Rsm, RsmBuildCtx};
+    use crate::rsm::planner::catalog::CatalogOp;
+    use crate::rsm::tests::parts::Part;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -981,6 +1003,108 @@ mod tests {
         .expect("open the facade");
         let rsm: Arc<dyn Rsm> = Arc::new(facade);
         crate::handlers::raft::build_raft_state_with(&cfg, Some(rsm)).expect("raft state")
+    }
+
+    /// [`state`] of a node of sub-cluster 0, where namespace `billing`, with its
+    /// queue `invoices`, is in sub-cluster 1, which the router reaches at `there`.
+    async fn state_beside(tag: &str, there: Arc<dyn Rsm>) -> Arc<AppState> {
+        let own = Arc::clone(&state(tag).rsm);
+        let place = CatalogOp::Place {
+            namespace: "billing".into(),
+            group: 1,
+        };
+        let queue = CatalogOp::AssignQueue {
+            queue: "invoices".into(),
+            namespace: "billing".into(),
+        };
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        for row in [place, queue] {
+            let ctx = || ReqCtx::new(DEFAULT_TENANT, Deadline::after(Duration::from_secs(10)));
+            // The cluster's version rises shortly after the start.
+            while let Err(e) = own.catalog_change(ctx(), row.clone()).await {
+                assert!(std::time::Instant::now() < end, "{row:?}: {e}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let router =
+            GroupRouter::with_remote(vec![own, there], vec![true, false], 1, HashMap::new());
+        assert!(!router.owns_namespace(DEFAULT_TENANT, "billing").await);
+        assert!(!router.owns_queue(DEFAULT_TENANT, "invoices").await);
+        let cfg = crate::config::load();
+        crate::handlers::raft::build_raft_state_with(&cfg, Some(Arc::new(router)))
+            .expect("raft state")
+    }
+
+    /// The way to a node of another sub-cluster that answers as `part`, over
+    /// HTTP as in a cluster.
+    async fn node_of(part: Part) -> Arc<dyn Rsm> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let addr = listener.local_addr().expect("an address").to_string();
+        let part = Arc::new(part);
+        let app = axum::Router::new().fallback(move |frame: Bytes| {
+            let part = Arc::clone(&part);
+            async move { remote::serve(&*part, &frame).await.expect("a call") }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Arc::new(remote::RemoteGroup::new(1, vec![addr], None))
+    }
+
+    /// A program that waits for its connector asks an address in front of every
+    /// node, and keeps its connection to the one it reached. Until 2027-01-01 a
+    /// node of another sub-cluster said `remote` for as long as it asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn any_node_gives_the_status_of_a_connector_of_another_sub_cluster() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let asked = Arc::clone(&calls);
+        let there = Part::answers(200, json!({})).with_connectors(move |ctx, names| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(ctx.tenant, DEFAULT_TENANT);
+            let status = |name: &String| match name.as_str() {
+                "bills" => Some(json!({"phase": "streaming", "generation": 7})),
+                "bills-copy" => Some(json!({"phase": "standby", "owner": "sc1-b"})),
+                _ => None,
+            };
+            Some(Ok(names.iter().map(status).collect()))
+        });
+        let st = state_beside("beside", node_of(there).await).await;
+        let enc = Encryption::for_test([5u8; 32]);
+        let billing = |mut doc: Value| {
+            doc["namespace"] = json!("billing");
+            doc
+        };
+        let mut copy = sink_doc(None);
+        copy["sink"]["queue"] = json!("invoices");
+        for (name, doc) in [
+            ("bills", billing(source_doc(None))),
+            ("bills-copy", copy),
+            ("bills-new", billing(source_doc(None))),
+            ("cdc", source_doc(None)),
+        ] {
+            put_ok(&st, &enc, DEFAULT_TENANT, name, &doc).await;
+        }
+
+        let want = [
+            ("bills", json!({"phase": "streaming", "generation": 7})),
+            ("bills-copy", json!({"phase": "standby", "owner": "sc1-b"})),
+            ("bills-new", json!({"phase": "unknown"})),
+            ("cdc", json!({"phase": "unknown"})),
+        ];
+        let (status, body) = answer(list(&st, DEFAULT_TENANT).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let got = body["connectors"].as_array().expect("connectors").iter();
+        let got: Vec<_> = got
+            .map(|c| (c["name"].as_str().expect("a name"), c["status"].clone()))
+            .collect();
+        assert_eq!(got, want, "{body}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "one call for all of them");
+        for (name, want) in want {
+            let (status, one) = answer(get_one(&st, DEFAULT_TENANT, name).await).await;
+            assert_eq!(status, StatusCode::OK, "{one}");
+            assert_eq!(one["status"], want, "{one}");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 4, "none for the node's own");
     }
 
     async fn answer(resp: Response) -> (StatusCode, Value) {

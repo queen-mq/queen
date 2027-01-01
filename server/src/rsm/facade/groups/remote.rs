@@ -314,6 +314,12 @@ enum Call {
     PartitionsAt {
         pids: Vec<u64>,
     },
+    /// What the member says of these connectors
+    /// ([`Rsm::connector_statuses`]). As with [`Call::PartitionsAt`], a member
+    /// of an older build cannot read it.
+    ConnectorStatuses {
+        names: Vec<String>,
+    },
 }
 
 impl Call {
@@ -618,6 +624,9 @@ enum Answer {
     },
     /// One for each partition asked, in the order asked.
     PartitionsAt(Vec<PartitionAt>),
+    /// One for each connector asked, in the order asked: a JSON array, as
+    /// text, with `null` for one the member does not have.
+    ConnectorStatuses(String),
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
@@ -1100,6 +1109,10 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
         }
         Call::PartitionsAt { pids } => match g.partitions_at(ctx, pids).await {
             Ok(at) => Answer::PartitionsAt(at),
+            Err(e) => err(e),
+        },
+        Call::ConnectorStatuses { names } => match g.connector_statuses(ctx, names).await {
+            Ok(said) => Answer::ConnectorStatuses(serde_json::json!(said).to_string()),
             Err(e) => err(e),
         },
     }
@@ -1685,6 +1698,18 @@ impl Rsm for RemoteGroup {
     ) -> Result<Vec<PartitionAt>, RsmError> {
         match self.send(&ctx, Call::PartitionsAt { pids }).await? {
             Answer::PartitionsAt(at) => Ok(at),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn connector_statuses(
+        &self,
+        ctx: ReqCtx,
+        names: Vec<String>,
+    ) -> Result<Vec<Option<serde_json::Value>>, RsmError> {
+        match self.send(&ctx, Call::ConnectorStatuses { names }).await? {
+            Answer::ConnectorStatuses(said) => serde_json::from_str(&said)
+                .map_err(|e| RsmError::Internal(format!("connector statuses: {e}"))),
             Answer::Err(e) => Err(e.error()),
             other => Err(unexpected(&other)),
         }
