@@ -1,15 +1,16 @@
 import { line } from "@/lib/figure-spec";
 
-// benchmarks/kafka-clients.mdx, "Partition count": p99 at 1,000,000 msg/s.
+// benchmarks/kafka-clients.mdx, "Rate": p99 against the rate on one topic of 200 partitions, 2026-12-28. The facade at
+// 2,000,000 msg/s read 155 ms and is left off the linear axis.
 export default line({
-  alt: "p99 end-to-end latency at 1,000,000 msg/s against the partition count, log scales. Kafka clients through QueenMQ's Kafka facade: 108 ms at 200 partitions, 142 at 10,000, 200 at 50,000 and 251 at 100,000. QueenMQ's own clients: between 103 and 163 ms. Kafka 4.3.1 itself: 18 ms at 200 partitions, 46 at 10,000, 1.5 s at 50,000, and behind at 100,000 with a p99 of 10.9 s.",
-  caption: "The same Kafka clients, pointed at QueenMQ instead of Kafka. Under 10,000 partitions Kafka is faster; past 50,000, QueenMQ's partition-per-entity store keeps the Kafka clients under a quarter of a second while Kafka falls behind.",
-  source: "benchmark-queen/2026-09-30-stage03-3node, benchmark-queen/2026-09-30-kafka-pulsar",
-  x: { label: "partitions", log: true, ticks: [100, 1000, 10000, 100000], min: 150, max: 130000 },
-  y: { label: "p99 end-to-end latency", log: true, format: "ms", ticks: [10, 100, 1000, 10000], min: 10, max: 20000 },
+  alt: "p99 end-to-end latency in milliseconds against the offered rate on 200 partitions. Kafka clients on QueenMQ: 8.8 at 300,000, 9.3 at 600,000, 10 at 1,000,000, 16 at 1,500,000, 155 at 2,000,000. QueenMQ's own clients: 3.9 at 300,000, 4.4 at 600,000, 5.4 at 1,000,000, 6.6 at 1,500,000, 7.9 at 2,000,000. Kafka clients on Kafka: 8.1 at 300,000, 8.1 at 600,000, 8.0 at 1,000,000, 7.8 at 1,500,000, 7.6 at 2,000,000.",
+  caption: "The same Kafka clients on QueenMQ and on Kafka, and QueenMQ's own. Up to 1,000,000 msg/s the three are within 5 ms. At 2,000,000 the Kafka clients on QueenMQ read 155 ms (not drawn).",
+  source: "benchmark-queen/2026-12-28-kafka-vs-queen3/results",
+  x: { label: "offered msg/s, 200 partitions", ticks: [500000, 1000000, 1500000, 2000000], min: 200000, max: 2100000 },
+  y: { label: "p99 end-to-end latency", format: "ms", ticks: [0, 5, 10, 15, 20], min: 0, max: 21 },
   series: [
-    { label: "Kafka clients on QueenMQ", tone: "s1", points: [[200, 108], [10000, 142], [50000, 200], [100000, 251]] },
-    { label: "QueenMQ clients", tone: "s4", dash: "dash", points: [[200, 146], [10000, 144], [50000, 103], [100000, 163]] },
-    { label: "Kafka 4.3.1", tone: "s2", dash: "dot", points: [[200, 18], [10000, 46], [50000, 1466], { x: 100000, y: 10900, hollow: true }] },
+    { label: "Kafka clients on QueenMQ", tone: "s1", points: [[300000, 8.8], [600000, 9.3], [1000000, 10], [1500000, 16]] },
+    { label: "QueenMQ clients", tone: "s4", dash: "dash", points: [[300000, 3.9], [600000, 4.4], [1000000, 5.4], [1500000, 6.6], [2000000, 7.9]] },
+    { label: "Kafka clients on Kafka", tone: "s2", points: [[300000, 8.1], [600000, 8.1], [1000000, 8.0], [1500000, 7.8], [2000000, 7.6]] },
   ],
 });

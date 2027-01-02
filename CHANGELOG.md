@@ -3,6 +3,67 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
+## 3.0.0 - 2027-01-02
+
+**A cluster can now have several leaders.** Until 2.12 a cluster had one, and carried what one machine
+can. Now you add a sub-cluster while it runs: three more nodes, with a leader and a log of their own.
+20 of them, on 60 nodes, carried 48.9 million messages a second on average for 70 minutes. One image,
+`ghcr.io/queen-mq/queen:3.0.0`, for linux/amd64 and linux/arm64.
+
+**`latest` is now 3.0.0. It was 2.12.4.** If your deployment runs `latest`, read the next part before
+you pull it again, or name `2.12.4` in it until you're ready.
+
+**Upgrading from 2.12: a rolling restart, one node at a time.** Your data stays where it is, and your
+clients can stay as they are. Before you start:
+
+- **Copy your data** ([how](https://queenmq.com/manage/backups/)). The way back to 2.12 closes when
+  the last node runs 3.0. `QUEEN_RAFT_CLUSTER_VERSION_MS=0` on every node keeps it open for as long as
+  you want.
+- **Try your settings on one test node.** A value the node can't read now stops the start, where it
+  was ignored before.
+- **A proxy of your own** with `QUEEN_TENANCY_HEADER=1` needs `QUEEN_KV_TRUSTED_PROXY=1` too, or the
+  node doesn't start.
+
+The cluster then works as before, with one leader, until you add a sub-cluster. Every step is in [From
+2.12 to 3.0](https://queenmq.com/manage/upgrades-monitoring/#from-212-to-30). From a release candidate
+of 3.0 it's a rolling restart and nothing else.
+
+**What is new since 2.12:**
+
+- **[Sub-clusters](https://queenmq.com/manage/sub-clusters/)**: several leaders in one cluster.
+  Clients still use any node.
+- **[Namespaces](https://queenmq.com/writing-applications/namespaces/)**: what one application owns,
+  its queues, state, timers and locks. One moves to another sub-cluster while its clients work.
+- **Transactions over two sub-clusters** are all or nothing, as inside one.
+- **The dashboard, queenctl and the Kubernetes operator** show sub-clusters, add them and move
+  namespaces.
+
+Each one has its details under 3.0.0-rc.1 below. This release is the code of 3.0.0-rc.3 with the new
+version number: no fix was needed since.
+
+**Measured again.** The [benchmark pages](https://queenmq.com/benchmarks/) have the numbers of 3.0,
+beside Kafka 4.3.1 on equal machines. They were measured in December on builds before this one, and
+each page names its build. Two things to know:
+
+- One queue with only ten partitions and 3 million messages a second gets slow while duplicates are
+  checked: a p99 of 88 ms, and 29 with `dedupWindowSeconds: 0`. From 100 partitions up it's 16 to 29 ms.
+- With duplicates checked, one queue of 1,000 partitions carries at most 4.5 million messages a second,
+  and 5 million without.
+
+**Known limits, all with two or more sub-clusters.**
+
+- A cluster that runs with `QUEEN_RAFT_GROUPS` above 1 can't take sub-clusters.
+- After you restore a sub-cluster from a copy, a namespace that came to it later than the copy has no
+  queues there. A push answers 201 with `queue_not_configured` on each message: check the items, and
+  configure the queues again with their namespace.
+- A stream with time windows that starts from `'earliest'` on a namespace that has moved can close
+  windows too early. Start it from `since`, [a time after the
+  move](https://queenmq.com/writing-applications/streams/).
+
+**Tests.** Jepsen ran 1,206 tests on the code of rc.1 and 90 more on rc.2, those that use its two
+fixes. [All were valid](https://queenmq.com/benchmarks/jepsen/). It has not run on the one change after
+that, what a node answers about a connector of another sub-cluster.
+
 ## 3.0.0-rc.3 - 2027-01-01
 
 **The third release candidate of 3.0.0: rc.2, and the right status of a connector from any node.** If

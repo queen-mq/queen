@@ -2,8 +2,8 @@
  * The homepage's measured numbers, in one place: the page prints them, its
  * pictures draw them (src/scripts/home/) and its markdown twin lists them.
  *
- * Every number is of an alpha of 3.0. All of them are measured again on the
- * release before this page goes out.
+ * Every number is of a pre-release build of 3.0, measured between 2026-12-20
+ * and 28. The pages under /benchmarks/ name the build and the day.
  *
  * All runs: 256-byte messages, three copies, on disk before the answer. The
  * folders named here are the runs' own, under benchmark-queen/.

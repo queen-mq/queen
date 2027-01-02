@@ -1,20 +1,18 @@
 import { line } from "@/lib/figure-spec";
 
-// benchmarks/partitions.mdx (and the home page): p99 at 3,000,000 msg/s of 256-byte messages against the partition
-// count, three GCP c4-standard-24-lssd brokers with local NVMe. The median of the three windows in seconds 30 to 60
-// (each window: the slowest load process). Queen 2.4 of 2026-10-15 (1,000 and 50,000 partitions of 10-16), Kafka 4.3.1
-// of 10-14, Pulsar 4.2.4 and Redpanda 26.2.3 of 10-16. Hollow = not carried (Kafka at 50,000 and 100,000, Pulsar at
-// 100,000, Redpanda at 50,000), drawn at the p99 the run read. Kafka, Pulsar and Redpanda were not run past 100,000.
+// benchmarks/partitions.mdx: p99 at 3,000,000 msg/s of 256-byte messages against the partition count.
+// Three GCP c4-standard-24-lssd brokers, 2026-12-28, 70 s a point: the median of the three 10-second windows in
+// seconds 30 to 60, each window the slowest of nine load processes. Queen: pre-release build c62fbed09 of 3.0.
+// Hollow: Kafka at 25,000, not carried. At 50,000 and 100,000 it pushed under 170,000 msg/s and is not drawn.
 export default line({
-  alt: "p99 end-to-end latency at 3,000,000 msg/s against the partition count, both on log scales, on three GCP nodes with local NVMe. QueenMQ 2.4 stays between 15 and 25 ms from 10 to 10,000,000 partitions. Kafka reads 7.5 to 11 ms up to 1,000 partitions, 21 at 10,000 and 105 at 25,000, and does not carry 50,000 (32 s) or 100,000 (38 s). Pulsar reads 20 to 25 ms up to 50,000 and does not carry 100,000 (28 s). Redpanda reads 14 to 44 ms up to 1,000 partitions and 782 at 10,000, and does not carry 50,000 (8.8 s).",
-  caption: "3,000,000 msg/s into one queue or topic, p99 end to end. QueenMQ 2.4 stays at 15 to 25 ms from 10 partitions to ten million. Hollow: the system did not carry the rate. Kafka, Pulsar and Redpanda were not run past 100,000 partitions.",
-  source: "benchmark-queen/2026-10-15-bytes-per-msg/runs/gcp (fm3-*), benchmark-queen/2026-10-12-three-node-new-forms/runs (a24-*), benchmark-queen/2026-09-30-kafka-pulsar/runs (kafka, pulsar, redpanda)",
+  alt: "p99 end-to-end latency in milliseconds at 3,000,000 msg/s against the partition count (log scale), three GCP nodes with local NVMe. QueenMQ 3.0: 88 at 10, 29 at 100, 17 at 1,000, 23 at 10,000, 20 at 50,000, 16 at 100,000, 18 at 1,000,000, 20 at 10,000,000. With deduplication off: 29 at 10, 20 at 100, 17 at 1,000, 18 at 10,000, 19 at 50,000, 18 at 100,000, 17 at 1,000,000, 25 at 10,000,000. Kafka: 12 at 10, 7.6 at 100, 8.2 at 1,000, 22 at 10,000, 90 at 25,000, where it no longer carries the rate; at 50,000 and 100,000 it pushed under 170,000 msg/s.",
+  caption: "3,000,000 msg/s into one queue or topic. From 100 partitions to ten million QueenMQ stays between 16 and 29 ms. With ten, the duplicate check slows it down. Kafka is faster up to 1,000 and stops carrying the rate at 25,000 (hollow).",
+  source: "benchmark-queen/2026-12-28-kafka-vs-queen3/results",
   x: { label: "partitions in the queue or topic", log: true, ticks: [10, 100, 1000, 10000, 100000, 1000000, 10000000], min: 7, max: 14000000 },
-  y: { label: "p99 end-to-end latency", log: true, format: "ms", ticks: [10, 100, 1000, 10000], min: 5, max: 60000 },
+  y: { label: "p99 end-to-end latency", format: "ms", ticks: [0, 20, 40, 60, 80, 100], min: 0, max: 100 },
   series: [
-    { label: "QueenMQ 2.4", tone: "s1", points: [[10, 24], [100, 17], [1000, 16.5], [10000, 20], [50000, 20], [100000, 15], [1000000, 20], [10000000, 25]] },
-    { label: "Kafka 4.3.1", tone: "s2", points: [[10, 11], [100, 7.5], [1000, 8.1], [10000, 21], [25000, 105], { x: 50000, y: 32000, hollow: true }, { x: 100000, y: 38000, hollow: true }] },
-    { label: "Pulsar 4.2.4", tone: "s3", points: [[10, 25], [100, 25], [1000, 20], [10000, 20], [50000, 21], { x: 100000, y: 28000, hollow: true }] },
-    { label: "Redpanda 26.2.3", tone: "s4", points: [[10, 44], [100, 14], [1000, 14], [10000, 782], { x: 50000, y: 8800, hollow: true }] },
+    { label: "QueenMQ 3.0", tone: "s1", points: [[10, 88], [100, 29], [1000, 17], [10000, 23], [50000, 20], [100000, 16], [1000000, 18], [10000000, 20]] },
+    { label: "QueenMQ 3.0, deduplication off", tone: "s4", dash: "dash", points: [[10, 29], [100, 20], [1000, 17], [10000, 18], [50000, 19], [100000, 18], [1000000, 17], [10000000, 25]] },
+    { label: "Kafka 4.3.1", tone: "s2", points: [[10, 12], [100, 7.6], [1000, 8.2], [10000, 22], { x: 25000, y: 90, hollow: true }] },
   ],
 });

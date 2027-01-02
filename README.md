@@ -211,19 +211,19 @@ cluster to try on your laptop: [Scale out with sub-clusters](https://queenmq.com
 
 ## Version
 
-**3.0.0-rc.3 is the newest version, ready to try.** It's the release candidate of 3.0.0, and every
-command on this page runs it. **For production, use 2.12.4** until 3.0.0 is out. Found something
-wrong? [Open an issue](https://github.com/queen-mq/queen/issues).
+**3.0.0 is the newest version**, and every command on this page runs it. Found something wrong?
+[Open an issue](https://github.com/queen-mq/queen/issues).
 
 Each release is on [GitHub Releases](https://github.com/queen-mq/queen/releases) and in the
 [changelog](https://queenmq.com/reference/changelog/). The broker ships as one image,
-`ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64, and `latest` is the version for production, 2.12.4 today.
+`ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64. `latest` is 3.0.0: name the version in
+production, so that a new one never arrives by itself.
 The clients are versioned on their own, on the registry of their language: 3.0.0 works with a broker
 of 3.0 and of 2.12.
 
 3.0 brings sub-clusters. A cluster on 2.12 upgrades to it one node at a time, keeps its
-data, and works as before until you add one. The way back stays open until every node runs the new
-release: see [upgrades](https://queenmq.com/manage/upgrades-monitoring/). Version 2.0.0 (2026-10-03)
+data, and works as before until you add one. The way back closes when the last node runs the
+new release, so copy your data first: see [upgrades](https://queenmq.com/manage/upgrades-monitoring/). Version 2.0.0 (2026-10-03)
 replaced the PostgreSQL storage of 1.x with QueenMQ's own log, and 1.x gets no more security fixes.
 
 ---
@@ -329,7 +329,7 @@ The image is `ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64. To try Q
 settings:
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.3
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 ```
 
 Without a volume, the data lives inside the container and is gone when the container is removed.
@@ -338,7 +338,7 @@ For a small production, one node with its data on a volume:
 ```bash
 docker run -d --name queen --restart unless-stopped --stop-timeout 60 \
   -p 6632:6632 -v /var/lib/queen:/var/lib/queen/raft \
-  ghcr.io/queen-mq/queen:3.0.0-rc.3
+  ghcr.io/queen-mq/queen:3.0.0
 ```
 
 Out of the box a node checks nobody: keep port 6632 on a private network, or turn on the
@@ -367,7 +367,7 @@ metadata:
   name: queen
   namespace: queen
 spec:
-  version: "3.0.0-rc.3"
+  version: "3.0.0"
   replicas: 3
   secretName: queen
   storage:
@@ -417,7 +417,7 @@ every step, and more, in the language you pick. Every snippet, here and on the s
 ### 1. Run a node
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0-rc.3
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:3.0.0
 npm install queen-mq
 ```
 
@@ -548,15 +548,15 @@ them, and the tests run them.
 
 ## Benchmarks
 
-Measured on three 24-vCPU GCP nodes with local NVMe. Writes aren't confirmed until two nodes fsync
-them to disk. Kafka, Pulsar, and Redpanda ran on the same hardware.
+Measured in December 2026 on pre-release builds of 3.0, on three 24-vCPU GCP nodes with local NVMe.
+Writes aren't confirmed until two nodes fsync them to disk. Kafka ran on equal machines.
 
-- [**3M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages) in and out of one queue, flat from 10 to 10M partitions at 15-25 ms p99. Kafka and Redpanda couldn't hold this rate at 50,000 partitions; Pulsar dropped off at 100,000.
-- [**1M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#1000000-msgs-of-1-kb-messages) with 1 KB messages (about 1 GB/s), 16-22 ms p99.
-- [**5M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#the-ceiling-at-1000-partitions) peak throughput on a single queue (1,000 partitions).
+- [**3M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages) in and out of one queue, at 16-29 ms p99 from 100 to 10M partitions. Kafka is faster up to 1,000 partitions (8-12 ms) and couldn't hold this rate at 25,000.
+- [**1M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#1000000-msgs-of-1-kb-messages) with 1 KB messages (about 1 GB/s), 18-23 ms p99 from 100 to 10M partitions.
+- [**4.5M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#the-ceiling-at-1000-partitions) at most on a single queue of 1,000 partitions, and 5M with deduplication off. Kafka goes to 8M.
 - **100 GB of backlog drained in 32 seconds** (3.4 GB/s sustained).
 - [**28 s**](https://queenmq.com/manage/recovery/) for a node offline for five minutes to rejoin a cluster storing 521 GB per node: it streams only the 1.1 GB delta it missed, and restarts read hash sidecars instead of scanning full logs (20 s vs. 171-201 s before).
-- [**4 ms**](https://queenmq.com/benchmarks/transactions/) p99 commit latency for a 10-message transaction at 6,000 transactions/s.
+- [**28,800 transactions/s**](https://queenmq.com/benchmarks/transactions/) of 10 messages, with a 5 ms p99 to commit. Kafka held 3,600.
 
 With [sub-clusters](https://queenmq.com/benchmarks/sub-clusters/), on 32-vCPU GCP nodes with network
 disks and 256-byte messages:
@@ -567,12 +567,12 @@ disks and 256-byte messages:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-queen-e2e-dark.svg">
-  <img src="assets/bench-queen-e2e-light.svg" alt="QueenMQ 2.4 end to end p99 as one queue grows from 10 to 10 million partitions on three GCP nodes with local NVMe: 17 to 29 ms at 3M msg/s of 256-byte messages, 17 to 25 ms at 1M msg/s of 1 KB messages" width="820">
+  <img src="assets/bench-queen-e2e-light.svg" alt="QueenMQ 3.0 end to end p99 as one queue grows from 10 to 10 million partitions on three GCP nodes with local NVMe. At 3M msg/s of 256-byte messages: 88 ms with 10 partitions, then 16 to 29 ms. At 1M msg/s of 1 KB messages: 40 ms with 10, then 18 to 23 ms" width="820">
 </picture>
 
-<sub>QueenMQ 2.4 on three GCP c4-standard-24-lssd nodes with local NVMe, 2026-10-15: end to end p99 at 3M msg/s of
-256-byte messages and at 1M msg/s of 1 KB messages, the worst load process in seconds 30-60 of 70 (at 3M and
-1,000 partitions, the median of five runs). 2.3.0's 3M line read 47 to 78 ms on the same axes.</sub>
+<sub>A pre-release build of 3.0 on three GCP c4-standard-24-lssd nodes, 2026-12-28: end to end p99, the slowest load
+process, the median of the 10-second windows in seconds 30-60 of 70. With ten partitions each one takes 300,000 messages
+a second, and the duplicate check gets slow: 29 ms with deduplication off.</sub>
 
 Full details: [queenmq.com/benchmarks](https://queenmq.com/benchmarks/)
 

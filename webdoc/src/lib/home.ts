@@ -12,20 +12,11 @@
  * Voice: plain and short. Every number with its conditions, or a link to the
  * page that gives them. No em dashes (scripts/check-prose.mjs reads this file).
  *
- * BEFORE THE RELEASE OF 3.0. This page, the docs, the README, the book and the
- * talk are written for the release and measured on alphas of it. On the day:
- *   1. the numbers here and in home-runs.ts, measured again on the release, and
- *      with them benchmarks/sub-clusters.mdx, the README and the talk;
- *   2. the list of tests, when a campaign runs on the release (scripts/home-tests.mjs),
- *      and benchmarks/jepsen.mdx, which names the commit that was tested;
- *   3. the console's picture, taken again from those runs, wide and phone;
- *   4. the image below and in every command of the docs (`git grep 3.0.0-rc.3`), which
- *      run the release candidate, and the lines that send production to 2.12.4;
- *   5. CHANGELOG.md: a section "3.0.0 - <date>";
- *   6. manage/operator.mdx, "Install": the operator's `latest` is then 3.0, so the
- *      command that sets the candidate's image goes;
- *   7. the book: `book/build.sh --publish`, which takes the version from
- *      server/server.json (edition.json was set to 3.0.0 by hand).
+ * The numbers here and in home-runs.ts are of pre-release builds of 3.0, measured
+ * between 2026-12-20 and 28: the pages under /benchmarks/ say so beside them.
+ *
+ * At a release: the image below and in every command of the docs (`git grep` the old
+ * version), CHANGELOG.md, and the book (`book/build.sh --publish`).
  */
 
 import { existsSync } from "node:fs";
@@ -35,7 +26,7 @@ import { TEST_GROUPS } from "./home-tests";
 import { SITE_NAV, type SiteLink } from "./site-nav";
 
 /** The image the homepage's commands run. */
-export const IMAGE = "ghcr.io/queen-mq/queen:3.0.0-rc.3";
+export const IMAGE = "ghcr.io/queen-mq/queen:3.0.0";
 
 export const GITHUB: SiteLink = { label: "GitHub", href: "https://github.com/queen-mq/queen", external: true };
 
@@ -268,7 +259,7 @@ export const theConsole = {
 export const begin = {
   title: "Start with one broker.",
   text: "One Rust binary, Apache-2.0. It stores and replicates its own data, so there is nothing else to install.",
-  run: { title: "Run it", after: "The console opens at localhost:6632. 3.0.0-rc.3 is the release candidate: for production, use 2.12.4 until 3.0.0 is out." },
+  run: { title: "Run it", after: "The console opens at localhost:6632." },
   write: {
     title: "Write a step",
     after:

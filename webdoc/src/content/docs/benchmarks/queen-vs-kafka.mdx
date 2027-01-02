@@ -1,6 +1,6 @@
 ---
 title: "QueenMQ vs Kafka, Pulsar and Redpanda on NVMe"
-description: "QueenMQ 2.4, Kafka 4.3.1, Pulsar 4.2.4 and Redpanda 26.2.3 on the same three GCP nodes with local NVMe disks, 2026-10-14 to 16: 3,000,000 msg/s of 256-byte messages from 10 to 10,000,000 partitions, 1,000,000 msg/s of 1 KB messages, the ceiling on 1,000 partitions, what an fsync before the answer costs, Kafka in queue mode, the machines, every setting and how we measured."
+description: "QueenMQ 3.0 and Kafka 4.3.1 on equal machines with local NVMe disks, 2026-12-28: 3,000,000 msg/s from 10 to 10,000,000 partitions, 1 KB messages, the ceiling on 1,000 partitions, what an fsync before the answer costs and Kafka in queue mode, with Pulsar 4.2.4 and Redpanda 26.2.3 of October on the same machine types, every setting and how we measured."
 type: reference
 tier: operate
 sidebar:
@@ -8,412 +8,186 @@ sidebar:
   order: 3.5
 ---
 
-We ran QueenMQ 2.4, Kafka 4.3.1, Pulsar 4.2.4 and Redpanda 26.2.3 on the same three GCP brokers with
-local NVMe disks, with the same load generators, the same load and the same report. At 3,000,000
-msg/s of 256-byte messages Kafka has the lowest latency up to 1,000 partitions: a median near 6 ms
-and a p99 of 7.5 to 11 ms. QueenMQ 2.4 reads a p99 of 15 to 25 ms at every partition count from 10 to
-10,000,000, on 21 to 28 cores. Pulsar reads 20 to 25 ms up to 50,000 partitions on the fewest
-cores, and Redpanda 14 ms at 100 and 1,000 partitions and 782 ms at 10,000. Kafka carried 25,000
-partitions at a p99 of 105 ms; Kafka and Redpanda did not carry 50,000, and Pulsar did not carry
-100,000, so from 100,000 partitions up only QueenMQ carried the rate.
+Up to 1,000 partitions Kafka is faster, and it needs less CPU. At 10,000 the two take the same time, and Kafka uses twice the CPU. From 25,000 Kafka no longer carries 3,000,000 messages a second, and QueenMQ goes on to ten million partitions at the same latency.
 
-QueenMQ, Pulsar and Redpanda answer a write once two of the three nodes have fsynced it. Kafka, as we
-ran it, answers when its replicas hold the write in memory; with an fsync on every append its p99
-is 198 ms at 1,000 partitions and 281 ms at 10,000
-([the runs](#an-fsync-before-the-answer)). With 1 KB messages at 1,000,000 msg/s QueenMQ's median is
-the lower one from 100 partitions up, and Kafka keeps the lower p99 up to 1,000. On one topic of
-1,000 partitions Kafka carried about 8,000,000 msg/s and one QueenMQ queue 5,000,000; at 5,000,000
-Kafka read a p99 of 8.9 ms, Redpanda 82, QueenMQ 91, and Pulsar, its disks full, did not carry the
-rate ([all four at 5,000,000](#all-four-at-5000000-msgs)).
+We ran both on equal machines, three brokers with 24 vCPU and local NVMe disks, with the same load and the same report. QueenMQ answers a write once two nodes have fsynced it. Kafka, with its own defaults, answers when its replicas hold it in memory.
 
-QueenMQ 2.4 writes 147 bytes a message where 2.3.0 wrote 248, about what Kafka writes for this load;
-the queue log's fsync went from about 3 ms to 0.5, and the p99 of the same matrix fell from 42 to
-76 ms on 2.3.0 to 15 to 25. The 2.3.0 tables of this page are in its git history.
+<Aside type="note">
+QueenMQ and Kafka ran on 2026-12-28. QueenMQ was a pre-release build of 3.0 (commit `c62fbed09`), not 3.0.0 itself. On 12-31 the release candidate rc.2 carried the same rate on 1,000 and on ten million partitions, with a p99 of 21 to 22 ms ([the runs](https://github.com/queen-mq/queen/tree/master/benchmark-queen/2026-12-31-ab-rc2)). Pulsar and Redpanda were not run again: their numbers are of October, on the same machine types.
+</Aside>
 
-## The machines
+## Where each one leads
 
-GCP VMs in one zone (`europe-west1-b`) and one VPC, Ubuntu 24.04. Every system ran on three
-brokers of the same machine type, one system at a time, with nothing else on them.
-
-| Role | Machine type | CPU | Memory | Disk for the data |
-|---|---|---|---|---|
-| 3 brokers | `c4-standard-24-lssd` | 24 vCPU, Intel Xeon 6985P-C | 88 GB | the four local NVMe disks of the machine type (4 × 375 GB) in one RAID0, XFS `noatime` |
-| 3 load generators (6 for Pulsar at 50,000 and 100,000 partitions and at 5,000,000 msg/s) | `c4-highcpu-16` | 16 vCPU, Intel Xeon Platinum 8581C | 32 GB | boot disk only |
-
-The runs come from three sets of these VMs, made on 2026-10-14 (Kafka), 10-15 (QueenMQ 2.4) and 10-16
-(Pulsar, Redpanda, and QueenMQ at 1,000 and 50,000 partitions). We measured every broker's disks
-before each set was used, because one slow disk on a follower becomes the p99 of every client of
-that follower: on every broker of every set a 32 KB write followed by `fdatasync` took 0.05 to
-0.06 ms at the median, 16,000 to 17,700 a second; on the first set sequential 1 MB writes ran at
-1,340 MB/s, GCP's limit of about 335 to 350 MB/s for each local disk, four times. On 10-16 we ran QueenMQ
-and Kafka again at 3,000,000 msg/s on 1,000 partitions: QueenMQ read 6.9 / 16.5 ms (four of its five
-runs on 10-15 read a p99 of 15 to 20 ms) and Kafka 6.0 / 7.9 ms (8.1 on 10-14), so the three sets
-compare.
-
-## How we ran it
-
-- **The load.** Nine load processes, three on each load generator, open loop: each process keeps
-  its schedule when the broker slows down, so a stall shows up as latency instead of lowering the
-  load. Producers send 100 messages a request to one partition, in turn over all the partitions.
-  Kafka and Redpanda share one load generator (`kload`, on franz-go); Pulsar's (`pload`) uses
-  pulsar-client-go and QueenMQ's (`qload`) QueenMQ's HTTP API, on the same core of pacing, payloads and
-  histograms. Each QueenMQ process talks to one of the three brokers; the other clients talk to each
-  partition's leader.
-- **Pulsar at 50,000 and 100,000 partitions and at 5,000,000 msg/s** ran on six load generators,
-  18 processes. On three,
-  the Go client used all 16 cores of each load generator at 50,000 partitions, about 2.2 to 2.7
-  cores for every 100,000 msg/s against 0.7 at 10,000, and the run measured the clients: 1,680,000
-  msg/s pushed with the brokers at 13 of 72 cores. On six it carried the rate.
-- **The messages.** JSON events of 256 bytes, or about 1,027 bytes in the 1 KB runs, the same
-  generator for every system.
-- **Consumers.** One consumer group or subscription. 9 consumers in all for 10 partitions, 99 for
-  100 and 297 for every larger count (306 for Pulsar on six load generators). QueenMQ's consumers pop
-  up to 10 partitions and 1,000 messages at a time from 1,000 partitions up (one partition and up
-  to 20,000 or 5,000 messages with 10 and 100) and acknowledge without waiting; Kafka's and
-  Redpanda's poll up to 1,000 records; Pulsar's failover subscription gives each partition to one
-  consumer, which acknowledges every message.
-- **A point.** A fresh cluster, the queue or topic created with all its partitions and warmed
-  before the timed run, then 70 seconds of load, the first 10 a ramp (90 seconds for QueenMQ's 10-16
-  runs). No system was measured while it created partitions. Pulsar's warm-up sends one message to
-  every partition from one process; at 100,000 partitions it ran for more than 25 minutes, so that
-  point ran without it, its producers created before the start.
-- **Latency.** End to end, from the moment a message was scheduled to be sent to the moment a
-  consumer received it. Each load process keeps a histogram for every 10-second window; for each
-  window we take the slowest process. The tables give the median of the three windows in seconds
-  30 to 60 and, in brackets, the worst of them (the statistic of our other benchmark pages). The
-  figures use the median: one spike in one window is shown in the brackets and does not decide the
-  line.
-- **Carried.** A point is carried when at least 99.5% of the offered rate is pushed, nothing is
-  shed or errs, and at least 99% of what was pushed is consumed.
-- **Resources.** CPU is the three brokers' cores added up over the loaded window. Redpanda's is its
-  shards' busy time: its reactors poll, so the operating system counts 66 to 71 of the 72 cores at
-  every point. Memory is the resident memory of the busiest broker, disk the mean write rate of a
-  broker's data volume. Each broker and load generator was sampled every one or two seconds.
-- **One run a point.** We ran most points once. Repeats on the same machines moved QueenMQ's p99 by
-  a few milliseconds, and one of six runs of its 1,000-partition point read 65 ms (below).
-
-## The settings
-
-| | QueenMQ 2.4 | Kafka 4.3.1 | Pulsar 4.2.4 | Redpanda 26.2.3 |
-|---|---|---|---|---|
-| Build | the image `ghcr.io/queen-mq/queen:2.4.0-beta.1`, its defaults (the 10-15 runs: the same code built before the version commit) | the Apache release, JDK 21, KRaft with the three brokers as controllers | the Apache release; ZooKeeper, a bookie and a broker on each of the three nodes | Redpanda's packages, production mode, `rpk redpanda tune all` and `rpk iotune` |
-| Durability | three replicas in one raft group; a write is answered after the leader and one follower have fsynced it | three replicas, `acks=all`, `min.insync.replicas=2`; a write is answered when the in-sync replicas hold it in memory, with no fsync | ensemble 3, write quorum 3, ack quorum 2, `journalSyncData=true`: answered after two bookies have fsynced it in their journal | three replicas in a raft group per partition, `write_caching` off (its default): answered after two of three have fsynced it |
-| Producer | binary push body compressed with zstd | idempotent, lz4, `linger.ms=5`, 4 producers a process, batches up to 1 MiB (franz-go) | a producer per partition, lz4, batches of up to 1,000 messages or 128 KB sent every 5 ms (pulsar-client-go 0.21) | as Kafka's |
-| Consumer | framed pops, acknowledgements answered as counts | the KIP-848 consumer protocol, `fetch.max.wait.ms=500`, `fetch.min.bytes=1` | failover subscription, an ack per message | the classic group protocol with cooperative-sticky assignment (26.2.3 does not answer KIP-848) |
-| Broker | deduplication off, completed messages kept 1,800 s (nothing deleted during a point); 10,000,000 partitions with `QUEEN_CONSUME_IDLE_UNLOAD_S=30` | 6 GB heap with G1 and a 20 ms pause goal; 24 request handler threads (`num.io.threads`), 12 network threads, 12 replica fetchers; retention 10 minutes | bookie: 6 GB heap and 16 GB direct memory, a 4 GB write cache and 2 GB read-ahead, two journal directories; broker: 12 GB heap and 12 GB direct memory, a 4 GB managed-ledger cache, 48 bundles; ZooKeeper 2 GB | its defaults, with the segment preallocation and the memory per partition set for the partition count |
-| Page cache | background writeback from 5% of memory | background writeback from 1 GiB (`vm.dirty_background_bytes`) | from 1 GiB | from 1 GiB (Redpanda writes with direct I/O) |
-
-All four ran with the same kernel settings otherwise (`vm.swappiness=1`, `vm.dirty_ratio=60`,
-`vm.min_free_kbytes=524288`, 1,048,576 open files, larger socket buffers); Redpanda's tuners changed
-IRQ affinity, the disk scheduler and more for its runs, and were undone after them. QueenMQ does not
-depend on the writeback setting, because it fsyncs what it writes: on 2.3.0 it read the same on
-ext4, ext4 with `lazytime` and XFS. Kafka's thread pools are larger than in our September
-comparison and on 2026-10-13 (16 request handlers, 8 network threads and 8 replica fetchers, sized
-for 16-vCPU brokers); its other settings are the same as there. Pulsar's memory is sized for the
-88 GB brokers, about twice the September settings for 31 GB machines.
+- **Kafka** on latency up to 1,000 partitions: a p99 of 7.6 to 12 ms at 3,000,000 msg/s, where QueenMQ reads 17 to 29 ms, and 88 with only ten partitions. And on the highest rate of one topic: 8,000,000 msg/s on 1,000 partitions, where one queue carries 4,500,000.
+- **QueenMQ** on the number of partitions: 16 to 29 ms from 100 partitions to ten million, on 26 to 28 cores. No other system carried the rate at 100,000.
+- **Pulsar** on CPU: the fewest cores at every count it carried, and 20 to 25 ms up to 50,000 partitions, with the same two fsyncs before the answer as QueenMQ.
+- **Redpanda** fsyncs every write too, and reads 14 ms at 100 and 1,000 partitions. At 10,000 it reads 782.
 
 ## 3,000,000 msg/s of 256-byte messages
 
-End-to-end latency, p50 / p99 in milliseconds (worst window's p99 in brackets), and the cores of
-the three brokers together.
+From push to read, p50 / p99 in milliseconds, with the worst 10 seconds' p99 in brackets, then the cores of the three brokers together.
 
-| Partitions | QueenMQ 2.4 | Kafka | Pulsar | Redpanda |
-|---|---|---|---|---|
-| 10 | 10 / 24 (27), 21.0 cores | 6.4 / 11 (45), 14.9 | 13 / 25 (26), 5.4 | 14 / 44 (45), 8.8 |
-| 100 | 7.5 / 17 (17), 27.7 | 6.0 / 7.5 (8), 18.5 | 13 / 25 (26), 11.4 | 6.9 / 14 (14), 19.9 |
-| 1,000 | 6.9 / 16.5 (19), 24.6 | 6.0 / 8.1 (8), 21.0 | 6.2 / 20 (21), 15.1 | 6.8 / 14 (20), 22.4 |
-| 10,000 | 7.1 / 20 (26), 24.8 | 8.4 / 21 (78), 52.8 | 6.7 / 20 (21), 17.2 | 68 / 782 (815), 30.7 |
-| 25,000 | not run | 58 / 105 (146), 57.0 | not run | not run |
-| 50,000 | 7.7 / 20 (23), 24.8 | not carried: 601,000 msg/s pushed, p99 32 s; 50.2 | 6.7 / 21 (21), 21.7, six load generators | not carried: 2,820,000 msg/s pushed, p99 8.8 s; 33.8 |
-| 100,000 | 7.1 / 15 (17), 25.0 | not carried: 174,000 msg/s pushed, p99 38 s; 60.5 | not carried: 2,520,000 msg/s pushed, p99 28 s; 22.8, six load generators | not run |
-| 1,000,000 | 7.5 / 20 (21), 24.9 | not run | not run | not run |
-| 10,000,000 | 8.9 / 25 (29), 25.4 | not run | not run | not run |
+| Partitions | QueenMQ 3.0 | QueenMQ 3.0, deduplication off | Kafka | Pulsar, October | Redpanda, October |
+|---|---|---|---|---|---|
+| 10 | 32 / 88 (241), 20.4 | 11 / 29 (32), 21.2 | 6.8 / 12 (281), 11.6 | 13 / 25 (26), 5.4 | 14 / 44 (45), 8.8 |
+| 100 | 10 / 29 (31), 28.4 | 9.0 / 20 (23), 28.5 | 6.2 / 7.6 (59), 15.1 | 13 / 25 (26), 11.4 | 6.9 / 14 (14), 19.9 |
+| 1,000 | 7.5 / 17 (34), 25.7 | 7.2 / 17 (18), 24.8 | 6.1 / 8.2 (13), 20.4 | 6.2 / 20 (21), 15.1 | 6.8 / 14 (20), 22.4 |
+| 10,000 | 7.8 / 23 (24), 25.8 | 7.6 / 18 (19), 25.2 | 8.3 / 22 (93), 51.7 | 6.7 / 20 (21), 17.2 | 68 / 782 (815), 30.7 |
+| 25,000 | not run | not run | not carried: 56 / 90 (93), 28 million messages not sent in time; 55.0 | not run | not run |
+| 50,000 | 7.8 / 20 (21), 25.8 | 7.8 / 19 (20), 25.0 | not carried: 157,000 msg/s pushed; 53.4 | 6.7 / 21 (21), 21.7 | not carried: 2,820,000 msg/s pushed; 33.8 |
+| 100,000 | 7.4 / 16 (17), 25.9 | 7.5 / 18 (19), 25.4 | not carried: 167,000 msg/s pushed; 59.2 | not carried: 2,520,000 msg/s pushed; 22.8 | not run |
+| 1,000,000 | 7.7 / 18 (21), 25.8 | 7.5 / 17 (19), 25.6 | not run | not run | not run |
+| 10,000,000 | 8.9 / 20 (21), 26.3 | 7.8 / 25 (25), 25.5 | not run | not run | not run |
 
 <Figure id="benchmarks/gcp-3m-p99" />
 
 <Figure id="benchmarks/gcp-3m-cpu" />
 
-Up to 1,000 partitions Kafka has the lowest latency: a median of 6.0 to 6.4 ms and a p99 of 7.5 to
-11 ms, steady within about a millisecond across the windows at 100 and 1,000, on 15 to 21 cores. It
-answers a write when the replicas hold it in memory, where the other three wait for two fsyncs.
-From 10,000 partitions Kafka pays for every partition: at 10,000 its p99 is level with QueenMQ's and
-Pulsar's (21 ms against 20) on 53 cores, more than twice theirs, and at 25,000 it reads 58 / 105 ms
-on 57 cores. At 50,000 and 100,000 it pushed 601,000 and 174,000 of the 3,000,000 messages a second
-offered.
+**Kafka pays for every partition.** It uses 20 cores at 1,000 partitions and 52 at 10,000. At 25,000 it kept up once it ran, but 28 million messages were not sent in time. At 50,000 and 100,000 it took under 170,000 of the 3,000,000 messages a second.
 
-QueenMQ's latency, CPU and disk do not follow the partition count: a median of 6.9 to 10 ms and a p99
-of 15 to 25 ms from 10 to 10,000,000 partitions, on 21 to 28 cores. The leader held 5 to 8 GB of
-memory up to a million partitions and 17 GB at ten million, and each broker wrote 138 to 186 bytes
-a message, 440 MB/s at 1,000 partitions where a Kafka broker wrote 443. Its 1,000-partition point
-ran six times on two days: a p99 of 15, 16.5, 17, 18 and 20 ms, and once 65 ms with the median at
-12, in a run where the log's group commit settled on fewer, larger groups from the first seconds;
-why, we did not find.
+**QueenMQ doesn't.** A partition is a few rows in memory and no file of its own ([why the line stays flat](/benchmarks/partitions/#why-the-line-stays-flat)).
 
-Pulsar uses the fewest cores at every count it carried, 5 to 22, and its p99 stays between 20 and
-25 ms up to 50,000 partitions. Its median is 13 ms at 10 and 100 partitions and 6.2 to 6.7 ms from
-1,000 up. At 100,000 partitions it pushed 2,520,000 msg/s with its brokers at 23 of 72 cores and
-the six load generators at about 13 of their 16; these runs do not tell whether the brokers or the
-client stopped it. Each broker wrote 860 to 900 MB/s, every entry going to a bookie's journal and
-then to its ledger storage.
+**Ten partitions are QueenMQ's bad case.** Each one then takes 300,000 messages a second. The duplicate check looks through the partition's id filters, one for about a million ids, and there are more of them every second: the p99 was still climbing when the run ended. With deduplication off the same load reads 11 / 29 ms. If a few partitions carry that much, [turn it off](/writing-applications/queues/) or use more partitions.
 
-Redpanda reads 14 ms at 100 and 1,000 partitions, 44 ms at 10, and 68 / 782 ms at 10,000, where it
-still pushed the rate. A partition is a raft group served by one core: at 10 partitions each one
-carries 300,000 msg/s, and the brokers' own produce latency (Redpanda's request histogram, in
-buckets that double) had its p99 in the bucket up to 33 ms against up to 8 ms at 100 partitions.
-At 10,000 partitions the brokers' produce p99 rose to the bucket up to 262 ms on two brokers and up
-to 1 s on the third, whose disks showed four times the I/O pressure of
-the others at the same write rate; at 10, 100 and 1,000 partitions the three were alike. The cause
-was not determined. At 50,000 Redpanda pushed 2,820,000 of the 3,000,000 and fell behind. Its
-disks took about 85,000 writes a second of 7.5 KB each, 640 to 680 MB/s a broker, at every
-partition count.
+Pulsar's Go client needed six load machines instead of three at 50,000 and 100,000 partitions. At 100,000 its brokers used 23 of 72 cores, so we can't tell whether the brokers or the client stopped it.
 
 ## 1,000,000 msg/s of 1 KB messages
 
-The same matrix with 1 KB JSON messages (1,027 bytes on average) at 1,000,000 msg/s, about 1 GB/s
-of messages, everything else as above. Pulsar and Redpanda were not run with 1 KB messages.
+About 1 GB/s of JSON messages of 1,027 bytes on average. Pulsar and Redpanda were not run with them.
 
-| Partitions | QueenMQ 2.4 | QueenMQ cores | Kafka | Kafka cores |
-|---|---|---|---|---|
-| 10 | 9.7 / 20 (24) | 15.2 | 7.9 / 9.4 (9) | 9.2 |
-| 100 | 6.7 / 19 (19) | 18.2 | 7.4 / 9.4 (10) | 9.5 |
-| 1,000 | 6.8 / 16 (17) | 17.1 | 7.4 / 9.4 (9) | 11.9 |
-| 10,000 | 6.9 / 16.5 (17) | 17.4 | 8.8 / 19 (20) | 31.4 |
-| 25,000 | not run | | 15 / 45 (49) | 55.9 |
-| 50,000 | not run | | not carried: 159,000 msg/s pushed, p99 33 s | 46.5 |
-| 100,000 | 6.8 / 20 (21) | 17.5 | not carried: 153,000 msg/s pushed, p99 35 s | 60.6 |
-| 1,000,000 | 7.4 / 17 (17) | 17.4 | not run | |
-| 10,000,000 | 7.0 / 22 (25) | 17.7 | not run | |
+| Partitions | QueenMQ 3.0 | QueenMQ 3.0, deduplication off | Kafka |
+|---|---|---|---|
+| 10 | 9.8 / 40 (42), 15.2 | 9.5 / 22 (24), 15.0 | 7.8 / 9.5 (9.5), 7.4 |
+| 100 | 7.0 / 23 (23), 18.8 | 6.6 / 15 (17), 18.6 | 7.3 / 9.2 (10), 7.9 |
+| 1,000 | 6.8 / 20 (23), 17.6 | 7.1 / 19 (19), 17.2 | 7.3 / 9.4 (9.4), 10.4 |
+| 10,000 | 6.9 / 22 (23), 17.6 | 7.3 / 20 (20), 17.3 | 8.6 / 212 (249), 28.3 |
+| 25,000 | not run | not run | not carried: 14 / 45 (50), 5 million messages not sent in time; 53.2 |
+| 50,000 | not run | not run | not carried: 176,000 msg/s pushed; 59.9 |
+| 100,000 | 7.0 / 18 (18), 17.5 | 7.4 / 19 (22), 17.2 | not carried: 164,000 msg/s pushed; 57.3 |
+| 1,000,000 | 7.1 / 19 (20), 17.6 | 7.3 / 18 (18), 17.3 | not run |
+| 10,000,000 | 7.0 / 23 (28), 17.7 | 7.2 / 23 (27), 17.4 | not run |
 
 <Figure id="benchmarks/gcp-1m1k-p99" />
 
 <Figure id="benchmarks/gcp-1m1k-cpu" />
 
-With larger messages QueenMQ's median is the lower one from 100 partitions up, 6.7 to 7.4 ms against
-Kafka's 7.4 to 8.8. Kafka keeps the lower p99 up to 1,000 partitions, 9.4 ms against QueenMQ's 16 to
-20, with its worst window within a millisecond of the median; at 10,000 QueenMQ's p99 is the lower,
-16.5 ms against 19, on 17 cores against 31. Kafka needs less CPU up to 1,000 partitions (9 to 12
-cores against 15 to 18), carried 25,000 at a p99 of 45 ms on 56 cores, and did not carry 50,000 or
-100,000. QueenMQ's p99 is 16 to 22 ms from 10 to ten million partitions. Each QueenMQ broker wrote 538
-to 569 bytes a message, about 550 MB/s, and each Kafka broker about 610 MB/s: both compress these
-JSON messages, QueenMQ with zstd and Kafka with lz4. A QueenMQ leader held 2 to 7 GB of memory up to a
-million partitions and 14 GB at ten million.
+With larger messages QueenMQ has the lower median from 100 partitions up. Kafka keeps the lower p99 up to 1,000, with fewer cores. At 10,000 Kafka ran twice: 8.6 / 212 ms, then 8.5 / 19 (20), 29.6 cores.
 
 ## The ceiling at 1,000 partitions
 
-How far one queue or topic of 1,000 partitions goes on these brokers, a fresh cluster for each
-rate. QueenMQ 2.4:
+How far one queue, or one topic, goes on these brokers. A fresh cluster for each rate.
 
-| msg/s | e2e p50 / p99 | cores | disk writes a broker |
+| msg/s | QueenMQ 3.0 | QueenMQ 3.0, deduplication off | Disk writes a broker |
 |---|---|---|---|
-| 3,000,000 | 6.6 / 15 (16) and 6.7 / 17 (18), two runs | 24.5 | 440 MB/s |
-| 3,500,000 | 10 / 28 (31) | 25.8 | 493 MB/s |
-| 4,000,000 | 16 / 52 (52) | 28.4 | 550 MB/s |
-| 4,500,000 | 26 / 62 (68) | 31.4 | 609 MB/s |
-| 5,000,000 | 39 / 87 (97) | 35.5 | 669 MB/s |
-| 5,500,000 | not carried: 5,060,000 pushed | | |
+| 3,000,000 | 7.5 / 17 (34), 25.7 | 7.2 / 17 (18), 24.8 | 492 MB/s |
+| 3,500,000 | 9.2 / 23 (24), 28.0 | 10 / 21 (24), 26.5 | 554 MB/s |
+| 4,000,000 | 14 / 31 (32), 30.4 | 14 / 35 (41), 28.9 | 624 MB/s |
+| 4,500,000 | 24 / 48 (53), 33.5 | 23 / 59 (63), 32.1 | 690 MB/s |
+| 5,000,000 | not carried: 4,559,000 msg/s pushed; 40.7 | 38 / 78 (82), 35.8 | 755 MB/s |
+| 5,500,000 | not run | not carried: 4,903,000 msg/s pushed; 42.2 | 738 MB/s |
 
-Kafka 4.3.1, configured as above:
-
-| msg/s | e2e p50 / p99 | cores | disk writes a broker |
-|---|---|---|---|
-| 3,000,000 | 6.0 / 8.1 (8) | 21.0 | 443 MB/s |
-| 4,000,000 | 5.7 / 8.3 (8) | 27.6 | 590 MB/s |
-| 5,000,000 | 5.5 / 8.8 (9) | 32.4 | 740 MB/s |
-| 6,000,000 | 5.6 / 10.8 (11) | 35.1 | 887 MB/s |
-| 7,000,000 | 5.9 / 10.3 (10) | 37.8 | 1,029 MB/s |
-| 8,000,000 | 5.8 / 12.5 (293) | 40.6 | 1,178 MB/s |
-| 10,000,000 | 9.4 / 375 (379) | 44.8 | 1,393 MB/s |
+| msg/s | Kafka | Disk writes a broker |
+|---|---|---|
+| 3,000,000 | 6.1 / 8.2 (13), 20.4 | 454 MB/s |
+| 4,000,000 | 5.7 / 8.2 (8.3), 24.8 | 603 MB/s |
+| 5,000,000 | 5.8 / 8.8 (8.9), 29.1 | 737 MB/s |
+| 6,000,000 | 5.5 / 9.9 (15), 32.3 | 885 MB/s |
+| 7,000,000 | 5.5 / 9.8 (10), 34.9 | 1,031 MB/s |
+| 8,000,000 | 5.7 / 11 (81), 36.9 | 1,176 MB/s |
+| 10,000,000 | 7.3 / 17 (255), 41.6 | 1,401 MB/s |
 
 <Figure id="benchmarks/gcp-ceiling-1k" />
 
-Kafka carries about 8,000,000 msg/s on 1,000 partitions with its p99 near 12 ms, one window of 293
-ms aside. At 10,000,000, the top of the rates we offered, it is carried by the rule, but two of the
-three windows read a p99 near 375 ms, with the disks writing 1,393 MB/s, their limit.
+- **QueenMQ carries 4,500,000 msg/s, and 5,000,000 with deduplication off.** At the next step it took 4,600,000 and 4,900,000. Neither the disks nor the leader's CPU were full, and what stops it there is not profiled yet.
+- **Kafka carries 8,000,000 with a p99 near 11 ms.** At 10,000,000 the median window is good and the others are not: 243 ms when we ran it again.
+- **In October, at 5,000,000**, Redpanda read 30 / 82 ms. Pulsar pushed 4,420,000: a bookie writes every message twice, and its disks were full.
 
-QueenMQ 2.4 carries 5,000,000 msg/s with a p99 under 100 ms (2.3.0 stopped between 3,500,000 and
-4,000,000). At 5,500,000 the brokers took 5,060,000 and the producers waited at their in-flight
-limit; the leader used 19 of 24 cores and each broker wrote 670 MB/s, half what its disks take, so
-neither was full, and what stopped it is not profiled yet. We did not measure Pulsar's or
-Redpanda's ceiling.
-
-## All four at 5,000,000 msg/s
-
-One queue or topic of 1,000 partitions at 5,000,000 msg/s of 256-byte messages, a fresh cluster
-for each system, 70 seconds of load, 2026-10-16, Pulsar on six load generators. p50 / p99 in
-milliseconds (worst window in brackets), the cores of the three brokers (Redpanda's shards' busy
-time) and the mean write rate of a broker's disks:
-
-| System | e2e p50 / p99 | cores | disk writes a broker |
-|---|---|---|---|
-| Kafka 4.3.1 | 5.7 / 8.9 (14) | 30.8 | 737 MB/s |
-| Redpanda 26.2.3 | 30 / 82 (268) | 32.6 | 1,045 MB/s |
-| QueenMQ 2.4 | 41 / 91 (111) | 35.1 | 672 MB/s |
-| Pulsar 4.2.4 | not carried: 4,420,000 msg/s pushed, 514,000 shed, p50 / p99 1.7 / 5.6 s | 15.7 | 1,308 MB/s |
-
-Kafka barely moves from 3,000,000 msg/s (6.0 / 7.9 ms) and reads what its ceiling ladder read on
-10-14 (5.5 / 8.8). QueenMQ reads what its own ladder read on 10-15 (39 / 87 ms), with the leader at
-18 of its 24 cores. Redpanda carries the rate with its median up from 6.8 to 30 ms; its brokers'
-own produce p99 sat in the buckets up to 33 and 66 ms. Pulsar stopped at its disks: a bookie writes
-every entry to its journal and again to its ledger storage, both on the one RAID of these
-machines, and each broker wrote 1,308 MB/s of the about 1,340 the RAID takes, with the brokers at 16
-of 72 cores and the load generators at about 5 of their 16. BookKeeper's documentation advises a
-disk of its own for the journal; these machines have one. Each point ran once, and only on 1,000
-partitions.
+More rate on one cluster comes from [sub-clusters](/benchmarks/sub-clusters/), for several queues. One queue has one leader.
 
 ## An fsync before the answer
 
-QueenMQ, Pulsar and Redpanda answer a write after two nodes have fsynced it; Kafka above answers when
-its replicas hold it in memory. To see what durability costs Kafka we ran it once more with
-`log.flush.interval.messages=1`, an fsync of every append on the leader and on the followers before
-it counts, everything else as above. At 3,000,000 msg/s, p50 / p99 in milliseconds (worst window in
-brackets) and the cores of the three brokers:
+What does safety on disk cost Kafka? We ran it with `log.flush.interval.messages=1`, an fsync of every append on the leader and the followers. 3,000,000 msg/s, the same columns as above.
 
-| Partitions | Kafka, fsync on every append | Redpanda | Pulsar | QueenMQ 2.4 | Kafka, no fsync |
+| Partitions | Kafka, fsync on every append | Kafka, no fsync | QueenMQ 3.0 | Redpanda, October | Pulsar, October |
 |---|---|---|---|---|---|
-| 100 | 7.5 / 12 (13), 29.3 | 6.9 / 14 (14), 19.9 | 13 / 25 (26), 11.4 | 7.5 / 17 (17), 27.7 | 6.0 / 7.5 (8), 18.5 |
-| 1,000 | 7.6 / 198 (285), 30.2 | 6.8 / 14 (20), 22.4 | 6.2 / 20 (21), 15.1 | 6.9 / 16.5 (19), 24.6 | 6.0 / 8.1 (8), 21.0 |
-| 10,000 | 95 / 281 (301), 39.1 | 68 / 782 (815), 30.7 | 6.7 / 20 (21), 17.2 | 7.1 / 20 (26), 24.8 | 8.4 / 21 (78), 52.8 |
+| 100 | 7.4 / 14 (16), 25.8 | 6.2 / 7.6 (59), 15.1 | 10 / 29 (31), 28.4 | 6.9 / 14 (14), 19.9 | 13 / 25 (26), 11.4 |
+| 1,000 | 16 / 73 (189), 26.7; again 11 / 92 (105), 27.6 | 6.1 / 8.2 (13), 20.4 | 7.5 / 17 (34), 25.7 | 6.8 / 14 (20), 22.4 | 6.2 / 20 (21), 15.1 |
+| 10,000 | 338 / 758 (979), 26.4; again 444 / 1.1 s (1.2 s), 25.6 | 8.3 / 22 (93), 51.7 | 7.8 / 23 (24), 25.8 | 68 / 782 (815), 30.7 | 6.7 / 20 (21), 17.2 |
 
-With few partitions durability costs Kafka little: 1.5 ms on the median and 4 ms on the p99 at 100
-partitions, where it is still the fastest. The cost grows with the partition count, because Kafka
-syncs a file per partition: at 1,000 partitions its p99 swung from 89 to 440 ms over the first 50
-seconds and settled at 12 ms in the last two windows, and at 10,000 it read 95 / 281 ms. Redpanda,
-which fsyncs every write by default, reads 14 ms at 1,000 partitions, fourteen times under Kafka
-with an fsync, and 782 ms at 10,000 against Kafka's 281. Pulsar and QueenMQ read 20 ms at 10,000:
-a bookie's journal takes the entries of all its ledgers, and QueenMQ's log those of all the
-partitions of a raft group, so more partitions do not mean more fsyncs. With 1 KB messages at 1,000,000 msg/s on 1,000
-partitions, Kafka with an fsync read 8.1 / 11 ms on 15.9 cores against 7.4 / 9.4 without, and QueenMQ
-6.8 / 16. Kafka's disks wrote about twice the bytes with the fsync (978 against 435 MB/s a broker at
-100 partitions): a page that is still filling is written again on every flush. Each Kafka point ran
-once, and its ceiling with an fsync on every append was not measured.
+With 100 partitions it costs Kafka 7 ms on the p99. Then it grows with the count, because Kafka syncs a file for each partition: two runs at 1,000 read 73 and 92 ms, and at 10,000 close to a second. In QueenMQ one fsync covers the writes of all partitions, so more partitions don't mean more fsyncs.
+
+With 1 KB messages at 1,000,000 msg/s on 1,000 partitions, the fsync costs Kafka little: 8.0 / 11 (11), 13.6 cores.
 
 ## Kafka in queue mode
 
-Every Kafka number above uses a consumer group: each partition goes to one consumer, which commits
-one offset for everything it has read. QueenMQ keeps a lease and an ack for every message. Kafka has
-a mode that does the same: a share group ([KIP-932](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka)),
-where the partition's leader locks each record for the consumer that fetched it (30 s by
-default), takes an ack per record, redelivers what is released or times out, and writes that state
-to an internal topic through a share coordinator. Several consumers read one partition at once, so
-a share group keeps no order within a partition; QueenMQ gives a partition to one worker at a time.
-We ran it at 3,000,000 msg/s with the same 297 consumers as the consumer-group runs, which needs
-`group.share.max.size` raised from its default of 200 to 300. Each consumer accepts every record it
-polls, and the acks travel with its next fetch. p50 / p99 in milliseconds (worst window in
-brackets) and the cores of the three brokers:
+A consumer group commits one offset for everything it has read. A share group ([KIP-932](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka)) works as a queue: a lock and an ack for each record, and redelivery. That's closer to what QueenMQ does, with one difference: several consumers of a share group read one partition at once, so it keeps no order inside it. 3,000,000 msg/s, the same 297 consumers.
 
-| Partitions | Kafka, share group | cores | Kafka, consumer group | cores | QueenMQ 2.4 | cores |
-|---|---|---|---|---|---|---|
-| 100 | 6.3 / 9.3 (9) | 24.6 | 6.0 / 7.5 (8) | 18.5 | 7.5 / 17 (17) | 27.7 |
-| 1,000 | 6.4 / 23 (23) | 35.0 | 6.0 / 8.1 (8) | 21.0 | 6.9 / 16.5 (19) | 24.6 |
-| 10,000 | 78 / 163 (206) | 52.2 | 8.4 / 21 (78) | 52.8 | 7.1 / 20 (26) | 24.8 |
+| Partitions | Kafka, share group | Kafka, consumer group | QueenMQ 3.0 |
+|---|---|---|---|
+| 100 | 6.3 / 9.2 (9.9), 25.4 | 6.2 / 7.6 (59), 15.1 | 10 / 29 (31), 28.4 |
+| 1,000 | 6.4 / 21 (22), 32.9 | 6.1 / 8.2 (13), 20.4 | 7.5 / 17 (34), 25.7 |
+| 10,000 | 74 / 153 (241), 51.2 | 8.3 / 22 (93), 51.7 | 7.8 / 23 (24), 25.8 |
 
 <Figure id="benchmarks/gcp-3m-modes-p99" />
 
-<Figure id="benchmarks/gcp-3m-modes-p50" />
-
 <Figure id="benchmarks/gcp-3m-modes-cpu" />
 
-Every point was carried. Keeping a state for every record costs Kafka CPU first: 6 more cores at
-100 partitions and 14 more at 1,000, where it uses 42% more than QueenMQ. At 1,000 partitions its p99
-nearly triples, to 23 ms, above QueenMQ's 16.5, while its median stays near 6 ms. At 10,000 partitions
-the share group reads 78 / 163 ms against QueenMQ's 7.1 / 20, on twice QueenMQ's cores. Kafka still
-answers a write from memory here, where QueenMQ waits for two fsyncs. Each point ran once, and the
-share group was not run at 10 partitions or above 10,000.
+Up to 1,000 partitions queue mode costs Kafka 10 to 13 more cores, and its median stays near 6 ms. At 10,000 it reads 74 / 153 ms, on twice QueenMQ's cores. It was not run at 10 partitions or above 10,000.
 
 ## Kafka and the filesystem
 
-Our first Kafka runs used the brokers' ext4 as it came, with `noatime`, and our hosts' background
-writeback from 5% of memory: on 88 GB brokers about 3.6 GB of dirty pages, written out at the
-RAID's limit about every 12 seconds. Kafka's p99 came in bursts. At 3,000,000 msg/s it read 938 ms
-at 10 partitions and 43 to 96 ms from 100 to 10,000 in the median window, with worst windows up to
-1,401 ms; at 2,000,000 msg/s on 1,000 partitions it read 71 and 95 ms in the worst window of two
-runs, against 25 ms on the 16-vCPU DigitalOcean machines on 2026-10-13. In every 10-second
-window all nine load processes on all three load generators read the same p99, and the producers'
-p99 equalled the end-to-end p99: a stall on the write path of the whole cluster at once, with the
-brokers at 4 of 24 cores.
+Kafka's p99 depends on where its files are. On ext4 an append can wait for the filesystem's journal, and the journal waits for the page cache on its way to disk. Kafka's p99 at 3,000,000 msg/s, the median window and the worst one:
 
-A sampler listed every 20 ms the Kafka threads blocked in the kernel. Request handlers and replica
-fetchers stopped for up to 300 ms at a time, nearly always in the same place: a `write()` updating
-the file's modification time (`ext4_dirty_inode`) waited for write access to an inode block that
-the journal was committing (`jbd2_journal_get_write_access`), and the commit waited behind the
-page cache writeback queued on the local disks, 50 to 190 ms a write in the worst seconds. So
-every append could wait for a journal commit, and the commit for the disks.
-
-We changed one thing at a time, a fresh cluster for every run. Background writeback from 1 GiB
-writes the page cache out in smaller steps; it lowered the worst windows but not every median.
-Mounting ext4 with `lazytime` keeps timestamp updates in memory, so an append no longer touches
-the journal: it removed most of the stall (2,000,000 msg/s on 1,000 partitions went to 6.3 / 9.9
-ms in the worst window). XFS, with the thread pools sized for 24 cores, removed the spikes that
-were left. We changed the filesystem and the thread pools together, so these runs do not split
-that last step between them. Kafka's p99 at 3,000,000 msg/s, the median of the three windows
-(worst window in brackets):
-
-| Partitions | ext4, writeback from 5% | ext4, from 1 GiB | ext4 `lazytime`, 1 GiB | XFS, 1 GiB, threads for 24 vCPU |
+| Partitions | ext4, writeback from 5% | ext4, from 1 GiB | ext4 `lazytime`, 1 GiB | XFS, 1 GiB |
 |---|---|---|---|---|
-| 10 | 938 (1,401) | 506 (514) | 272 (350) | 11 (45) |
-| 100 | 96 (103) | 50 (61) | 13 (15) | 7.5 (8) |
-| 1,000 | 43 (148) | 88 (104) | 15 (29) | 8.1 (8) |
-| 10,000 | 46 (138) | 61 (110) | 34 (46) | 21 (78) |
+| 10 | 586 (1.0 s) | 489 (537) | 117 (148) | 12 (281) |
+| 100 | 31 (75) | 67 (91) | 17 (64) | 7.6 (59) |
+| 1,000 | 76 (77) | 71 (84) | 14 (46) | 8.2 (13) |
+| 10,000 | 125 (132) | 61 (72) | 28 (63) | 22 (93) |
 
 <Figure id="benchmarks/gcp-kafka-writeback" />
 
-If you run Kafka on machines like these, put its log directories on XFS, as Kafka's documentation
-recommends, or at least mount ext4 with `lazytime`, and bound background writeback
-(`vm.dirty_background_bytes`) so the page cache goes to disk in small steps. That is why every
-system on this page ran on XFS.
+If you run Kafka on machines like these, put its log directories on XFS, as its documentation recommends, or mount ext4 with `lazytime`, and bound the background writeback (`vm.dirty_background_bytes`). Every other number on this page is on XFS. QueenMQ fsyncs what it writes, so it doesn't depend on that setting.
 
-## Where each one leads
+## The machines
 
-Kafka, run as on this page, leads on latency up to 1,000 partitions, a median near 6 ms and a p99
-of 7.5 to 11 ms at 3,000,000 msg/s, and on throughput, about 8,000,000 msg/s on one topic of 1,000
-partitions where one QueenMQ queue carried 5,000,000. It answers from memory: with an fsync on every
-append it keeps that lead at 100 partitions and loses it at 1,000 (198 ms) and 10,000 (281 ms).
-From 10,000 partitions it needs twice the CPU of QueenMQ or Pulsar, and it did not carry 50,000.
+Google Cloud VMs in one region, Ubuntu 24.04.
 
-QueenMQ leads on the partition count. It is the one system that carried 3,000,000 msg/s at 100,000
-partitions and more, with the same latency, a p99 of 15 to 25 ms, and the same 21 to 28 cores
-from 10 partitions to ten million, an fsync on two nodes before every answer. With 1 KB messages
-its median is under Kafka's from 100 partitions up, and at 10,000 its p99 too.
+| Role | Machine type | CPU | Memory | Disk for the data |
+|---|---|---|---|---|
+| 3 brokers | `c4-standard-24-lssd` | 24 vCPU | 88 GB | its four local NVMe disks (4 × 375 GB) in one RAID0, XFS `noatime` |
+| 3 load machines | `c4-highcpu-16` | 16 vCPU | 32 GB | boot disk only |
 
-Pulsar uses the least CPU wherever it carried the load and holds a p99 of 20 to 25 ms up to 50,000
-partitions, with the same two fsyncs before the answer; its Go client needed six load generators at
-50,000 partitions, and at 100,000 it did not carry the rate. Redpanda, which fsyncs every write,
-reads 14 ms at 100 and 1,000 partitions, against 198 ms for Kafka with an fsync at 1,000, and falls
-behind from 10,000.
+QueenMQ and Kafka each had a set of six, and ran at the same time. To check that the sets are equal we ran Kafka on QueenMQ's too: a p99 of 7.9 ms at 1,000 partitions against 8.2 on its own, and 21 against 22 at 10,000.
+
+## How we ran it
+
+- **The load.** Nine load processes on three machines. They send on schedule whether or not the broker answers, so a stall shows up as latency or as messages not sent in time. 100 messages a request, each request to one partition, in turn over all of them.
+- **Consumers.** One group: 9 consumers for 10 partitions, 99 for 100, 297 for every larger count.
+- **A point.** A fresh cluster, trimmed disks and an empty page cache. All partitions exist before the clock starts. Then 70 seconds of load.
+- **Latency.** From the moment a message was due to be sent to the moment a consumer had it. For each 10 seconds we take the slowest load process. The tables show the median of the three windows between second 30 and 60, and the worst of them in brackets.
+- **Carried.** At least 99.5% of the rate was pushed, 99% of that was read, nothing failed, and every message was sent in time.
+- **Cores.** The brokers' processes, added up. Redpanda's are its shards' busy time, because it polls and the operating system counts 66 to 71 of 72 cores at every point.
+
+## The settings
+
+| | QueenMQ 3.0 | Kafka 4.3.1 | Pulsar 4.2.4, October | Redpanda 26.2.3, October |
+|---|---|---|---|---|
+| Build | commit `c62fbed09`, its defaults | the Apache release, JDK 21, KRaft with the three brokers as controllers | the Apache release; ZooKeeper, a bookie and a broker on each node | Redpanda's packages, production mode, `rpk redpanda tune all` and `rpk iotune` |
+| Durability | three copies; answered after the leader and one follower have fsynced | three copies, `acks=all`, `min.insync.replicas=2`; answered from memory, no fsync | ensemble 3, write quorum 3, ack quorum 2, `journalSyncData=true`: answered after two bookies have fsynced | a raft group per partition, `write_caching` off (its default): answered after two of three have fsynced |
+| Producer | [binary push](/writing-applications/push/#binary-push-compression-and-framed-pop) compressed with zstd | idempotent, lz4, `linger.ms=5`, batches up to 1 MiB (franz-go) | a producer per partition, lz4, batches every 5 ms (pulsar-client-go) | as Kafka's |
+| Consumer | framed pops, acks answered as counts | the KIP-848 protocol | failover subscription, an ack per message | the classic group protocol (26.2.3 doesn't answer KIP-848) |
+| Broker | duplicates checked over 3,600 s (the default), or off where a column says so; messages kept 1,800 s, so nothing was deleted; `QUEEN_CONSUME_IDLE_UNLOAD_S=30` at ten million partitions | 6 GB heap, G1; 24 request handlers, 12 network threads, 12 replica fetchers; retention 10 minutes | bookie: 6 GB heap, 16 GB direct memory; broker: 12 and 12 GB; 48 bundles | its defaults, with the memory per partition set for the count |
+| Page cache | background writeback from 5% of memory | from 1 GiB (`vm.dirty_background_bytes`) | from 1 GiB | from 1 GiB |
 
 ## What these runs do not show
 
-- Pulsar and Redpanda with 1 KB messages or in transactions, and their ceilings: both ran at
-  5,000,000 msg/s on 1,000 partitions only, and Pulsar with its journal sharing the RAID.
-- Redpanda with write caching on, where it answers from memory as Kafka does here; Redpanda at
-  100,000 partitions.
-- Pulsar at 100,000 partitions with enough load generators to rule its client out.
-- Reads from the disks. Every consumer read the newest messages, which the brokers still held in
-  memory; consumers catching up on data older than what fits in 88 GB were not run.
-- Kafka's ceiling with an fsync on every append, and repeats of its fsync points (one run each).
-- Kafka on XFS with the thread pools of 16-vCPU brokers, or ext4 with the larger pools: we changed
-  the filesystem and the thread pools together.
-- Repeated runs for every point: most points ran once, on three sets of VMs of the same type.
-- Kafka at 1,000,000 and 10,000,000 partitions, Pulsar and Redpanda past 100,000, QueenMQ at 25,000.
-- Kafka's share group at 10 partitions, above 10,000, with 1 KB messages, or at its ceiling, and
-  with consumers that release or reject records.
+- **3.0.0 itself.** No broker number on this page was measured on the released image.
+- **Repeats.** Most points ran once. Where we ran one again, the page says so.
+- **Old messages.** Every consumer read the newest ones, still in memory.
+- **Pulsar and Redpanda** in December, with 1 KB messages, or past 100,000 partitions. Kafka past 100,000, and QueenMQ at 25,000.
+- **Kafka's ceiling** with an fsync, or in queue mode.
 
 ## The runs
 
-QueenMQ 2.4: [`benchmark-queen/2026-10-15-bytes-per-msg/`](https://github.com/queen-mq/queen/tree/master/benchmark-queen/2026-10-15-bytes-per-msg),
-the `runs/gcp/fm3-*` folders (3,000,000 msg/s), `fm3r1-*` and `fm3r2-*` (repeats at 1,000
-partitions), `f1k-*` (1 KB), `bpm*` and `fxc-*` (the ceiling), with the README's tables for every
-node's memory and disk; and `a24-*` in
-[`benchmark-queen/2026-10-12-three-node-new-forms/runs/`](https://github.com/queen-mq/queen/tree/master/benchmark-queen/2026-10-12-three-node-new-forms)
-(1,000 and 50,000 partitions, and 5,000,000 msg/s on 1,000, 10-16). Kafka: the `*-gcp24-xfs-t24` folders of
-`benchmark-queen/2026-09-30-kafka-pulsar/runs/kafka/` for the tables, `1x1000-<rate>k-gcp24-xfs-t24`
-for its ceiling, `*-fsync` with an fsync on every append, `*-share` the share groups,
-`1x1000-3000k-gcp24-xfs-t24-1016` and `1x1000-5000k-gcp24-xfs-t24-1016` the runs of 10-16; on ext4, `*-gcp24` (writeback from 5%),
-`*-gcp24-dbb1g` (from 1 GiB) and `*-gcp24-lazy` (`lazytime`); `*-probe` and `*-lazytime` hold the
-kernel samples in `dstate/`. Pulsar: `runs/pulsar/1x<partitions>-3000k-gcp24`, with
-`1x50000-3000k-gcp24-6l-b5`, `1x100000-3000k-gcp24-6l-b5-nowarm-r` and `1x1000-5000k-gcp24-6l`
-on six load generators. Redpanda: `runs/redpanda/1x<partitions>-3000k-gcp24` and
-`1x1000-5000k-gcp24`. The load generators are `qload`, `kload` and
-`pload` of
-[`benchmark-queen/2026-09-30-kafka-pulsar/mqload`](https://github.com/queen-mq/queen/tree/master/benchmark-queen/2026-09-30-kafka-pulsar/mqload).
-[How we measure](/benchmarks/methodology/) describes the harness.
+[`benchmark-queen/2026-12-28-kafka-vs-queen3`](https://github.com/queen-mq/queen/tree/master/benchmark-queen/2026-12-28-kafka-vs-queen3) has one row for every point of QueenMQ and Kafka, and the scripts that ran them. Pulsar and Redpanda are in [`benchmark-queen/2026-09-30-kafka-pulsar/runs`](https://github.com/queen-mq/queen/tree/master/benchmark-queen/2026-09-30-kafka-pulsar/runs), in the folders that end in `gcp24`. [How we measure](/benchmarks/methodology/) describes the load programs. The tables of QueenMQ 2.3 and 2.4 are in this page's git history.

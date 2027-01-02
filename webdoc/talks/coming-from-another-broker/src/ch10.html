@@ -33,7 +33,7 @@
   -v /var/lib/queen:/var/lib/queen/raft \
   -e <span class="f">QUEEN_KAFKA_EMBEDDED</span>=<span class="n">true</span> \
   -e <span class="f">QUEEN_KAFKA_ADVERTISED_ADDR</span>=<span class="s">127.0.0.1:9092</span> \
-  ghcr.io/queen-mq/queen:<span class="n">3.0.0-rc.3</span></pre>
+  ghcr.io/queen-mq/queen:<span class="n">3.0.0</span></pre>
         <ul class="facts">
           <li>Kafka producers, consumers and admin tools work as they are: change <code>bootstrap.servers</code>, nothing else.</li>
           <li>A topic is a queue, a Kafka consumer group is a QueenMQ group. Kafka clients and QueenMQ clients read and write the same data.</li>
@@ -75,9 +75,9 @@ queenctl cluster move tracking --to <span class="n">1</span> --wait</pre>
       </header>
       <div class="s-left">
         <ul class="facts">
-          <li>One leader orders all of a queue's writes. More sub-clusters raise what a cluster carries, not what one queue does. Transactions too: 24,000 to 28,000 a second per leader on 22 vCPU.</li>
-          <li>Three 24-vCPU nodes, one queue of 1,000 partitions: QueenMQ carried 3,000,000 msg/s at a p99 of 15&nbsp;ms, and not 5,500,000. Kafka carried about 8,000,000 at 12&nbsp;ms, answering before any fsync.</li>
-          <li>Kafka's lead ends as partitions multiply: at 10,000 it used twice QueenMQ's CPU, and it did not carry 50,000.</li>
+          <li>One leader orders all of a queue's writes. More sub-clusters raise what a cluster carries, not what one queue does. Transactions too: 28,800 a second per leader on 24 vCPU.</li>
+          <li>Three 24-vCPU nodes, one queue of 1,000 partitions: QueenMQ carried 3,000,000 msg/s at a p99 of 17&nbsp;ms, and 4,500,000 at 48. Kafka carried 8,000,000 at 11&nbsp;ms, answering before any fsync.</li>
+          <li>Kafka's lead ends as partitions multiply: at 10,000 it used twice QueenMQ's CPU, and it did not carry 3,000,000 msg/s at 25,000.</li>
         </ul>
         <div class="why"><b>Why</b><p>One leader per namespace is what makes a transaction one log entry. That is the trade: a ceiling, for steps that cannot come apart.</p></div>
       </div>
@@ -104,7 +104,7 @@ queenctl cluster move tracking --to <span class="n">1</span> --wait</pre>
       <div>
         <p class="eyebrow">The end</p>
         <h1>Try it in<br>five minutes</h1>
-<pre class="code try">docker run -p <span class="n">6632</span>:<span class="n">6632</span> ghcr.io/queen-mq/queen:<span class="n">3.0.0-rc.3</span>
+<pre class="code try">docker run -p <span class="n">6632</span>:<span class="n">6632</span> ghcr.io/queen-mq/queen:<span class="n">3.0.0</span>
 npm install queen-mq</pre>
         <p class="lead" style="margin-top:18px">The dashboard is at <strong>localhost:6632</strong>, served by the same process.</p>
         <ul class="proofs">

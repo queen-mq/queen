@@ -10,7 +10,7 @@ metadata:
   name: queen
   namespace: queen
 spec:
-  version: "3.0.0-rc.3"
+  version: "3.0.0"
   replicas: 3
   secretName: queen
   storage:

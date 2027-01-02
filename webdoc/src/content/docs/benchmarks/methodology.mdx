@@ -88,92 +88,38 @@ sourceOfTruth:
 # of December 2026 and their archives.
 # sourceOfTruth re-read 2026-12-31 (two losses fixed after 3.0.0-rc.1): completed retention waits for a
 # reader's history, and until each link of it is gone (maintenance.rs). Nothing this page states changes.
+# sourceOfTruth re-read 2027-01-02 (3.0.0): the runs of 2026-12-28 replace those of 2.3 and 2.4 on the
+# pages, and here. The settings of September hold for the soak and for October's Pulsar and Redpanda.
 ---
 
 Every number in this section comes from a folder of logs, and most can be produced again with one
 command. This page is how: the machines, the load generators and what they count, the settings
 each system ran with, and the scripts.
 
-## Four sets of machines
+## Three sets of machines
 
-The section has four generations of runs, and no page compares a number across two of them.
+No page compares a number across two of them without saying so.
 
-- **Google Cloud, 2026-12-20 to 28.** Pre-release builds of 3.0 on 3 to 60 brokers. The page on
-  [sub-clusters](/benchmarks/sub-clusters/#how-we-ran-it) has their machines, load and settings.
-- **GCP, 2026-10-14 to 16.** QueenMQ 2.4 against Kafka 4.3.1, Pulsar 4.2.4 and Redpanda 26.2.3:
-  [the comparison](/benchmarks/queen-vs-kafka/) and [partition count](/benchmarks/partitions/).
-- **DigitalOcean, 2026-10-12 and 13.** Pre-release builds of 2.3.0: the transactions against 2.2.0
-  and five Kafka-client points.
-- **DigitalOcean, September and 2026-10-01 and 02.** QueenMQ 2.0.0-beta builds with Kafka, Redpanda and
-  Pulsar in transactions, the soak, the first Kafka-client runs, and Laravel on one node.
+- **Google Cloud, 2026-12-20 to 31.** Pre-release builds of 3.0. Three brokers with local disks, beside Kafka 4.3.1: [the comparison](/benchmarks/queen-vs-kafka/), [partition count](/benchmarks/partitions/), [transactions](/benchmarks/transactions/) and [Kafka clients](/benchmarks/kafka-clients/). And 3 to 60 brokers with network disks: [sub-clusters](/benchmarks/sub-clusters/#how-we-ran-it), which has their machines, load and settings.
+- **Google Cloud, 2026-10-16.** Pulsar 4.2.4 and Redpanda 26.2.3, on the machine types of December's comparison.
+- **DigitalOcean, September and 2026-10-01.** QueenMQ 2.0 betas: the [soak](/benchmarks/soak/) and [Laravel](/benchmarks/laravel/). And Pulsar and Redpanda in transactions.
 
-The two DigitalOcean sets are six droplets of the same size, not the same droplets.
-
-## The GCP runs
+## The December comparison
 
 | Role | Machine type | CPU | Memory | Disk for the data |
 |---|---|---|---|---|
-| 3 brokers | `c4-standard-24-lssd` | 24 vCPU, Intel Xeon 6985P-C | 88 GB | four local NVMe disks (4 × 375 GB) in one RAID0, XFS `noatime` |
-| 3 load generators, 6 for Pulsar's largest points | `c4-highcpu-16` | 16 vCPU, Intel Xeon Platinum 8581C | 32 GB | boot disk only |
+| 3 brokers | `c4-standard-24-lssd` | 24 vCPU | 88 GB | four local NVMe disks (4 × 375 GB) in one RAID0, XFS `noatime` |
+| 3 load machines | `c4-highcpu-16` | 16 vCPU | 32 GB | boot disk only |
 
-One zone (`europe-west1-b`), one VPC, Ubuntu 24.04, the same kernel settings for every system,
-clocks synced with chrony. The VMs were made three times, on 2026-10-14, 15 and 16, and every
-broker's disks were measured before use: a 32 KB write and `fdatasync` took 0.05 to 0.06 ms at the
-median on every broker of every set, 16,000 to 17,700 a second. A local SSD that has been written
-for hours without TRIM slows down (on 10-14 one disk of one broker went to 30 ms a write), so the
-RAID gets an `fstrim` before a series. On 10-16 QueenMQ and Kafka ran their 1,000-partition point
-again and read what they had read on the earlier sets.
+QueenMQ and Kafka each had such a set, and ran at the same time. Ubuntu 24.04, the same kernel settings, clocks synced with chrony. Kafka ran on QueenMQ's set too, to check that they are equal: they are, within 1 ms at the p99.
 
-QueenMQ ran as 2.4.0-beta.1 (the image `ghcr.io/queen-mq/queen:2.4.0-beta.1`; the runs of 10-15 are
-the same code built before the version commit), three voters, one tenant and one raft group,
-every broker setting at its default except `QUEEN_CONSUME_IDLE_UNLOAD_S=30` at ten million
-partitions. Its load generator turns on the wire forms that are off by default in every client
-(`-push-wire bin -push-zstd -ack-counts -pop-frames`: the binary push, a client-compressed group,
-acks answered with counts, framed pops). Each queue had deduplication off and kept completed
-messages 1,800 seconds, so nothing was deleted during a point.
+- **QueenMQ** was commit `c62fbed09`, three voters, one namespace, every setting at its default except `QUEEN_CONSUME_IDLE_UNLOAD_S=30` at ten million partitions. Its load program turns on the wire forms that are off by default in every client (`-push-wire bin -push-zstd -ack-counts -pop-frames`). Queues checked duplicates over 3,600 seconds, or not at all where a column says so, and kept completed messages 1,800 seconds, so nothing was deleted during a point.
+- **A point** is a fresh cluster, trimmed disks, an empty page cache, all partitions created, and 70 seconds of load from nine processes, 10 of them a ramp.
+- **A latency** is the median of the three 10-second windows in seconds 30 to 60. Each window takes the slowest process. The worst window is in brackets.
+- **Carried** means that at least 99.5% of the rate was pushed, 99% of that was read, nothing failed, and no message was left unsent.
+- **On 2026-12-31** the release candidate rc.2 ran against 2.12.4 on the same machine type, 3,000,000 messages a second for 120 seconds, twice on 1,000 and twice on ten million partitions. With ten million the two are the same. With 1,000, 2.12.4 stops once in every run, for over a second, and rc.2 doesn't ([the runs](https://github.com/queen-mq/queen/tree/master/benchmark-queen/2026-12-31-ab-rc2)).
 
-A point is a fresh cluster with its partitions created and warmed, 70 seconds of load with a
-10-second ramp in them (90 for QueenMQ's runs of 10-16), nine load processes. A latency is the
-median of the three 10-second windows in seconds 30 to 60, each window taking the slowest process,
-with the worst window in brackets; CPU is the three brokers' cores over the loaded window. A point
-is carried when at least 99.5% of the offered rate is pushed, nothing is shed or errs, and 99% of
-what was pushed is consumed. Each system's settings are on
-[the comparison](/benchmarks/queen-vs-kafka/#the-settings).
-
-## The 2.3.0 runs on DigitalOcean
-
-The transactions against 2.2.0 and the Kafka-client points of 2026-10-12 and 13 ran here.
-
-| Role | Machine | CPU | 32 KB write and fdatasync, p50 / p99 |
-|---|---|---|---|
-| Broker, the leader | `queen` | Xeon Gold 6548N | 0.08 / 0.29 ms |
-| Broker | `queen-02` | Xeon Platinum 8358 | 0.10 / 0.40 ms |
-| Broker | `queen-03` | Xeon Platinum 8358 | 0.09 / 0.37 ms |
-| Load | `queen-04` | Xeon Gold 6548N | 0.72 to 0.94 / 6.3 to 14.4 ms |
-| Load | `queen-05` | Xeon Gold 6548N | 0.76 to 0.95 / 2.6 to 3.2 ms |
-| Load | `queen-06` | Xeon Platinum 8358 | 0.20 / 1.17 ms |
-
-Each has 16 vCPU and 31 GB, Ubuntu 24.04 and one ext4 disk. The roles follow the disks: two of the
-three faster CPUs sync ten times slower than the others, and the first runs, with those two as
-followers, read a push p99 of 242 ms at 300,000 msg/s that belonged to one follower's clients
-alone. With the three fast disks as brokers the same build read 5 ms. Measure every disk before
-giving roles (`scripts/fsync.py` in the archive).
-
-QueenMQ ran as release builds (`cargo build --release --locked`, the profile of the published
-image) of the commits that became 2.3.0, three voters, one tenant and one raft group, every
-broker setting at its default, with the brokers' kernel keeping 512 MB free
-(`vm.min_free_kbytes`, with `vm.watermark_scale_factor` 200). The load generator is `qload`, nine
-processes on the three load machines, open loop with the rules [below](#the-load-generators).
-
-```bash
-# from benchmark-queen/2026-10-12-three-node-new-forms/scripts, hosts.env filled in
-./txnrun.sh txn-bin-10 bin 10 40 60000 120000 180000            # transactions of 10, binary body
-QBIN=220 ./txnrun.sh txn-220-10 json 10 40 60000 120000 180000  # the same on 2.2.0
-```
-
-The folder's `README.md` has the runs of 2026-10-12 (2.2.0 against the new wire forms, what stops
-one raft group, the transactions) and `NIGHT.md` the log of the night that followed: each stall,
-its cause, the build that removed it and the tables of every matrix.
+Each system's settings are on [the comparison](/benchmarks/queen-vs-kafka/#the-settings).
 
 ## The machines of the September runs
 
@@ -194,10 +140,9 @@ and Pulsar spread partition leadership over all three brokers, the older one inc
 
 ## The load generators
 
-QueenMQ's native runs of September used `goload`, a Go program built on QueenMQ's Go client. Kafka, Redpanda and
-Pulsar used `kload` (franz-go) and `pload` (pulsar-client-go), and the transactional runs added
-`qload` for QueenMQ. The three share one core copied from `goload`, so all four systems are driven
-and measured the same way.
+`qload` drives QueenMQ, `kload` (franz-go) Kafka and Redpanda, and `pload` (pulsar-client-go) Pulsar.
+They share one core, so all four systems are driven and measured the same way. The core comes from
+`goload`, the program of QueenMQ's September runs.
 
 The producers run open loop. Each unit, 100 messages for one partition, leaves at its scheduled
 instant, and a unit that would pass the in-flight cap of 5,000 per process is shed and counted,
@@ -215,7 +160,7 @@ histograms with the same buckets, so their percentiles compare.
 
 <Figure id="benchmarks/methodology-e2e" />
 
-Every 10 seconds each process prints one line. A figure "over the last 30 seconds" is the three full
+In the September runs, every 10 seconds each process prints one line. A figure "over the last 30 seconds" is the three full
 windows before the process's final one: rates are summed over the processes, a latency is the worst
 process's. CPU is the system's own processes, from 2-second samples over the loaded window, summed
 over the three brokers. A system fell behind when it consumed under 97% of the offered rate or its
@@ -250,7 +195,7 @@ each timed run by pushing one message into each and draining it.
 
 `SPEC.md` in the Kafka and Pulsar folder is the contract the runs followed, with every setting and
 the reason for it, and the rule that tuning may change performance knobs only, never durability or
-ordering. The settings of the GCP runs are on
+ordering. The settings of the Google Cloud runs are on
 [the comparison](/benchmarks/queen-vs-kafka/#the-settings); September's, in short:
 
 - Kafka 4.3.1, KRaft with three combined broker and controller nodes. Replication factor 3,
@@ -273,17 +218,14 @@ What each system acknowledges after, side by side, is on
 Each folder below has the scripts that ran and a `README` or `SPEC.md`. Fill in the machines'
 addresses first: `cluster.env` for QueenMQ's harness, `hosts.env` for the others.
 
-The GCP runs. VMs and disks from `benchmark-queen/2026-10-15-bytes-per-msg/scripts/gcp/`
-(`hosts.sh` filled in from `create.sh`'s table), QueenMQ from
-`benchmark-queen/2026-10-12-three-node-new-forms/scripts/` with the broker binary in
-`/root/p3/bin/<name>/queen` on each broker, the others from `benchmark-queen/2026-09-30-kafka-pulsar/`:
+The December comparison. `ctl/` in `benchmark-queen/2026-12-28-kafka-vs-queen3/` has the scripts that ran every point. They call the harness of `benchmark-queen/2026-10-12-three-node-new-forms/scripts/`, with the broker binary in `/root/p3/bin/<name>/queen` on each broker, and of `benchmark-queen/2026-09-30-kafka-pulsar/`. The scripts that make the VMs are in `benchmark-queen/2026-10-15-bytes-per-msg/scripts/gcp/`.
 
 ```bash
-OWNER=<you> GCP_PROJECT=<project> ./create.sh && ./ssh-ready.sh && ./disks.sh && ./fsync-all.sh
-QBIN=240 PFX=a24 RATES=3000000 ./grid3.sh 10 100 1000 10000 100000 1000000   # Queen, a fresh cluster per point
-kafka/run.sh 1x1000-3000k 3000000 PARTITIONS=1000 CONSUMERS=33 KPROPS=num.io.threads=24,num.network.threads=12,num.replica.fetchers=12
-pulsar/run.sh 1x1000-3000k 3000000 PARTITIONS=1000 SUB_TYPE=failover CONSUMERS=33
-redpanda/run.sh 1x1000-3000k 3000000 PARTITIONS=1000 CONSUMERS=33 && redpanda/cluster.sh untune
+ctl/queen.sh d3600 3600 3m 1kb ceiling     # QueenMQ, duplicates checked over an hour
+ctl/queen.sh d0 0 3m 1kb ceiling           # the same with deduplication off
+ctl/kafka.sh 3m 1kb ceiling fsync share    # Kafka 4.3.1
+ctl/txn.sh queen                           # the transactions, and: ctl/txn.sh kafka
+ctl/clients.sh facade                      # Kafka clients on QueenMQ, and: native, kafka
 ```
 
 The soak and the September runs of QueenMQ, from `benchmark-queen/2026-09-30-stage03-3node/`, with
@@ -296,7 +238,7 @@ BIN=/root/qr/queen-b1 SECS=36000 ./soak.sh soak6   # 10 hours, a fault every 90 
 ./soak-collect.sh soak6                            # fetch everything into runs/soak6
 ```
 
-Kafka, Redpanda, Pulsar and the transactions of September (and the deploy step of the GCP runs), from [`benchmark-queen/2026-09-30-kafka-pulsar/`](https://github.com/queen-mq/queen/tree/master/benchmark-queen/2026-09-30-kafka-pulsar):
+Kafka, Redpanda, Pulsar and the transactions of September (and the deploy step of the Google Cloud runs), from [`benchmark-queen/2026-09-30-kafka-pulsar/`](https://github.com/queen-mq/queen/tree/master/benchmark-queen/2026-09-30-kafka-pulsar):
 
 ```bash
 (cd mqload && GOWORK=off ./build.sh)
@@ -311,11 +253,13 @@ txn/deploy.sh && txn/grid.sh && report/report.py --txn runs/txn/*/*
 
 | Folder under `benchmark-queen/` | What it holds |
 |---|---|
+| `2026-12-28-kafka-vs-queen3/` | QueenMQ 3.0 (pre-release) and Kafka 4.3.1: one row for every point, the transactions with the verifier's answers, and the scripts |
+| `2026-12-31-ab-rc2/` | 3.0.0-rc.2 against 2.12.4 at 3,000,000 msg/s |
 | `2026-12-28-sub-clusters/` | the 3.0 runs on 3 to 60 brokers: the result of every sub-cluster, the load of every minute, the settings, and the crossing transactions |
 | `2026-12-30-jepsen-full/` | Jepsen on the code of 3.0.0-rc.1: 1,110 tests, then 96 of them again, each with its arguments, verdict and results |
 | `2026-12-28-jepsen-30/` | Jepsen on the code of 3.0: 1,006 tests and 36 repeats, each with its arguments, verdict and results |
-| `2026-10-15-bytes-per-msg/` | QueenMQ 2.4 on the GCP nodes: the 3,000,000 msg/s and 1 KB matrices (`runs/gcp/fm3-*`, `f1k-*`), the ceiling (`fxc-*`), the A/B against 2.3.0, the scripts that made the VMs, and the measurement of what each message writes |
-| `2026-10-12-three-node-new-forms/` | QueenMQ's harness for the GCP runs and QueenMQ 2.4's points of 2026-10-16 (`runs/a24-*`); the 2.3.0 runs: `README.md`, `NIGHT.md`, the DigitalOcean matrix rows (`runs/grid-final.jsonl`), 2.2.0 on the same machines, the transactions, and the probes that found each stall |
+| `2026-10-15-bytes-per-msg/` | QueenMQ 2.4 on Google Cloud, no longer on these pages, and the scripts that make the VMs |
+| `2026-10-12-three-node-new-forms/` | QueenMQ's harness for the Google Cloud runs, and the runs of 2.3.0, no longer on these pages |
 | `2026-09-30-stage03-3node/` | QueenMQ's harness for 2026-09-30 and 10-01 and every QueenMQ run on these pages: the 2.0.0-beta.2 matrix (`runs/mb2c-*`) and the soaks (`runs/soak1` to `soak5`), with the `goload` source |
 | `2026-09-30-kafka-pulsar/` | `SPEC.md`, the runbook, the `mqload` loaders (`qload` among them), each system's install and configuration scripts, `report/report.py`, and the Kafka, Redpanda, Pulsar, transaction and Kafka-client runs; the folders tagged `-gcp24` are the GCP runs (Kafka's of 10-14, Pulsar's and Redpanda's `1x<partitions>-3000k-gcp24` of 10-16), and `-oct13` and `b1-` the 2026-10-13 runs on the second set of machines |
 | `2026-09-29-1m-3node/` | the 2026-09-29 runs at 1M msg/s on 500,000 partitions, deduplication on and off, and their harness |

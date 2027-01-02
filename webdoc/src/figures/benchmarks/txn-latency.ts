@@ -1,16 +1,14 @@
 import { bar } from "@/lib/figure-spec";
 
-// benchmarks/transactions.mdx, "Latency at 9,000 messages a second".
+// benchmarks/transactions.mdx, "Against Kafka": commit p99, ten messages a transaction, 200 partitions, 2026-12-28.
 export default bar({
-  alt: "p99 latencies of the transaction pipeline at 9,000 messages a second on three nodes. Commit p99: QueenMQ 4 ms, Kafka 34 ms, Redpanda 151 ms, Pulsar 32 ms. End-to-end p99: QueenMQ 19 ms, Kafka 51 ms, Redpanda 338 ms, Pulsar 50 ms.",
-  caption: "Ten messages per transaction. A QueenMQ transaction is one log entry, so it costs about what one write costs; Kafka, Redpanda and Pulsar each go through a transaction coordinator.",
-  source: "benchmark-queen/2026-09-30-kafka-pulsar",
-  categories: ["commit p99", "end-to-end p99"],
+  alt: "p99 time to commit a transaction of ten messages at 9,000, 18,000 and 36,000 messages a second. QueenMQ: 1, 1, 1 ms. Kafka: 11, 23, 45 ms.",
+  caption: "Ten messages a transaction. In QueenMQ a transaction is one log entry, so it costs about what one write costs. Kafka's goes through a coordinator and writes a marker into every partition it touched.",
+  source: "benchmark-queen/2026-12-28-kafka-vs-queen3/results",
+  categories: ["9,000 msg/s", "18,000 msg/s", "36,000 msg/s"],
+  x: { label: "milliseconds to commit, p99", format: "ms" },
   series: [
-    { label: "QueenMQ", values: [4, 19] },
-    { label: "Kafka", values: [34, 51] },
-    { label: "Redpanda", values: [151, 338] },
-    { label: "Pulsar", values: [32, 50] },
+    { label: "QueenMQ 3.0", tone: "s1", values: [1, 1, 1] },
+    { label: "Kafka 4.3.1", tone: "s2", values: [11, 23, 45] },
   ],
-  x: { label: "milliseconds", format: "ms" },
 });

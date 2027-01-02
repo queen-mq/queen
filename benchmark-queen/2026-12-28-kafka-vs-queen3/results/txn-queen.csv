@@ -1,0 +1,16 @@
+run,sys,shape,offered,in/s,txn/s,txn msg/s,out/s,msg/txn,commit p50,commit p99,e2e p50,e2e p99,cores,rss GB/node,disk w MB/s/node,aborts,errs,verify,durability
+1x10000-t10-9k,queen,in+out 1x10000 txn=10 b=10 w=33x9,9000,9.0k,901,9.0k,9.0k,10.0,1,1,4,8,4.7,0.5,32,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x100000-t10-9k,queen,in+out 1x100000 txn=10 b=10 w=33x9,9000,9.0k,900,9.0k,9.0k,10.0,1,1,4,5,5.1,0.9,34,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t1-9k,queen,in+out 1x200 txn=1 b=10 w=22x9,9000,9.0k,9000,9.0k,9.0k,1.0,1,1,13,22,15.6,1.0,100,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t10-144k-w396,queen,in+out 1x200 txn=10 b=10 w=44x9,144000,144.0k,14400,144.0k,144.0k,10.0,1,2,5,9,22.9,2.3,205,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t10-144k,queen,in+out 1x200 txn=10 b=10 w=22x9,144000,144.0k,14400,144.0k,144.0k,10.0,1,2,5,8,22.9,2.3,207,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t10-18k,queen,in+out 1x200 txn=10 b=10 w=22x9,18000,18.0k,1800,18.0k,18.0k,10.0,1,1,4,5,7.8,0.6,59,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t10-288k,queen,in+out 1x200 txn=10 b=10 w=22x9,288000,288.0k,28795,288.0k,288.0k,10.0,3,5,10,17,28.9,4.5,327,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t10-36k,queen,in+out 1x200 txn=10 b=10 w=22x9,36000,36.0k,3600,36.0k,36.0k,10.0,1,1,4,6,11.6,0.9,90,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t10-576k,queen,in+out 1x200 txn=10 b=10 w=22x9,576000,576.0k,26066,260.7k,260.7k,10.0,4,7,25821,28443,31.3,5.8,348,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t10-72k,queen,in+out 1x200 txn=10 b=10 w=22x9,72000,72.0k,7200,72.0k,72.0k,10.0,1,2,5,7,16.7,1.5,135,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t10-9k,queen,in+out 1x200 txn=10 b=10 w=22x9,9000,9.0k,901,9.0k,9.0k,10.0,1,1,4,5,5.2,0.4,38,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x200-t100-9k,queen,in+out 1x200 txn=100 b=10 w=22x9,9000,9.0k,97,9.1k,9.1k,94.4,3,5,1991,4358,1.5,0.4,15,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x900-t10-144k-w900,queen,in+out 1x900 txn=10 b=10 w=100x9,144000,144.0k,14400,144.0k,144.0k,10.0,1,3,6,9,23.0,2.4,230,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x900-t10-288k-w900,queen,in+out 1x900 txn=10 b=10 w=100x9,288000,288.0k,28801,288.0k,288.0k,10.0,3,5,10,16,29.3,4.8,353,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs
+1x900-t10-576k-w900,queen,in+out 1x900 txn=10 b=10 w=100x9,576000,576.1k,37201,372.0k,372.0k,10.0,13,22,15794,17957,35.7,7.3,314,0,0,PASS miss=0 dup=0,3 copies / ack after 2 fsyncs

@@ -1,18 +1,18 @@
 import { line } from "@/lib/figure-spec";
 
-// benchmarks/queen-vs-kafka.mdx, "1,000,000 msg/s of 1 KB messages": p99 at 1M msg/s of 1 KB JSON messages, the same
-// three GCP brokers. The median of the three windows in seconds 30 to 60 (each window: the slowest of nine load
-// processes). Queen 2.4 of 2026-10-15; Kafka of 10-14 on XFS with thread pools for 24 vCPU and writeback from 1 GiB.
-// Kafka at 50,000 and 100,000 partitions did not carry the rate (159k and 153k msg/s pushed, p99 33 s and 35 s) and is
-// left off the linear axis; 1M and 10M were not run. Pulsar and Redpanda were not run with 1 KB messages.
+// benchmarks/queen-vs-kafka.mdx, "1,000,000 msg/s of 1 KB messages": p99 at 1M msg/s of 1 KB JSON messages.
+// Three GCP c4-standard-24-lssd brokers, 2026-12-28, 70 s a point: the median of the three 10-second windows in
+// seconds 30 to 60, each window the slowest of nine load processes. Queen: pre-release build c62fbed09 of 3.0.
+// Kafka at 10,000 partitions ran twice: 212 ms, then 19 ms (drawn). At 50,000 and 100,000 it pushed under 180,000
+// msg/s and is not drawn.
 export default line({
-  alt: "p99 end-to-end latency at 1,000,000 msg/s of 1 KB messages against the partition count (log scale), QueenMQ 2.4 and Kafka 4.3.1 on the same three GCP nodes, the median of three 10-second windows. QueenMQ reads 20 ms at 10 partitions, 19 at 100, 16 at 1,000, 16.5 at 10,000, 20 at 100,000, 17 at 1,000,000 and 22 at 10,000,000. Kafka reads 9.4 ms at 10, 100 and 1,000 partitions, 19 at 10,000 and 45 at 25,000, and does not carry 50,000 or 100,000.",
-  caption: "With 1 KB messages at 1M msg/s Kafka's p99 is 9.4 ms up to 1,000 partitions, 19 at 10,000 and 45 at 25,000; it does not carry 50,000 or 100,000 (not drawn). QueenMQ 2.4's is 16 to 22 ms from 10 to 10M partitions, under Kafka's at 10,000.",
-  source: "benchmark-queen/2026-10-15-bytes-per-msg/runs/gcp, the f1k-* folders (QueenMQ); benchmark-queen/2026-09-30-kafka-pulsar/runs/kafka, the *-1000k-p1k-gcp24-xfs-t24 folders (Kafka)",
+  alt: "p99 end-to-end latency in milliseconds at 1,000,000 msg/s of 1 KB messages against the partition count (log scale). QueenMQ 3.0: 40 at 10, 23 at 100, 20 at 1,000, 22 at 10,000, 18 at 100,000, 19 at 1,000,000, 23 at 10,000,000. Kafka: 9.5 at 10, 9.2 at 100, 9.4 at 1,000, 19 at 10,000, 45 at 25,000, where it no longer carries the rate; its first run at 10,000 read 212.",
+  caption: "With 1 KB messages at 1M msg/s Kafka's p99 is under 10 ms up to 1,000 partitions. QueenMQ's is 18 to 23 ms from 100 to ten million. At 10,000 Kafka ran twice, 212 and 19 ms; the second is drawn. Hollow: not carried.",
+  source: "benchmark-queen/2026-12-28-kafka-vs-queen3/results",
   x: { label: "partitions in the queue or topic", log: true, ticks: [10, 100, 1000, 10000, 100000, 1000000, 10000000], min: 7, max: 14000000 },
   y: { label: "p99 end-to-end latency", format: "ms", ticks: [0, 10, 20, 30, 40, 50], min: 0, max: 54 },
   series: [
-    { label: "QueenMQ 2.4", tone: "s1", points: [[10, 20], [100, 19], [1000, 16], [10000, 16.5], [100000, 20], [1000000, 17], [10000000, 22]] },
-    { label: "Kafka 4.3.1", tone: "s2", points: [[10, 9.4], [100, 9.4], [1000, 9.4], [10000, 19], [25000, 45]] },
+    { label: "QueenMQ 3.0", tone: "s1", points: [[10, 40], [100, 23], [1000, 20], [10000, 22], [100000, 18], [1000000, 19], [10000000, 23]] },
+    { label: "Kafka 4.3.1", tone: "s2", points: [[10, 9.5], [100, 9.2], [1000, 9.4], [10000, 19], { x: 25000, y: 45, hollow: true }] },
   ],
 });

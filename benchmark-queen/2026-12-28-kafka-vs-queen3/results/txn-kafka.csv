@@ -1,0 +1,8 @@
+run,sys,shape,offered,in/s,txn/s,txn msg/s,out/s,msg/txn,commit p50,commit p99,e2e p50,e2e p99,cores,rss GB/node,disk w MB/s/node,aborts,errs,verify,durability
+1x10000-t10-9k,kafka,in+out 1x10000 txn=10 b=10 w=33x9,9000,9.0k,578,5.8k,5.8k,10.0,545,1090,9110,13304,30.4,11.0,18,0,0,PASS miss=0 dup=0,3 copies / ack all ISR (min 2) / no fsync
+1x200-t1-9k,kafka,in+out 1x200 txn=1 b=10 w=22x9,9000,9.0k,6454,6.5k,6.5k,1.0,26,50,13959,26608,20.8,6.7,13,4,0,PASS miss=0 dup=0 pend=2866,3 copies / ack all ISR (min 2) / no fsync
+1x200-t10-18k,kafka,in+out 1x200 txn=10 b=10 w=22x9,18000,18.0k,1800,18.0k,18.0k,10.0,3,23,10,32,8.0,6.6,7,0,0,PASS miss=0 dup=0,3 copies / ack all ISR (min 2) / no fsync
+1x200-t10-36k,kafka,in+out 1x200 txn=10 b=10 w=22x9,36000,36.0k,3599,36.0k,36.0k,10.0,3,45,10,196,15.2,6.6,12,0,0,PASS miss=0 dup=0,3 copies / ack all ISR (min 2) / no fsync
+1x200-t10-72k,kafka,in+out 1x200 txn=10 b=10 w=22x9,72000,72.0k,5840,58.4k,58.4k,10.0,26,243,7766,28443,21.7,6.7,22,5,0,PASS miss=0 dup=0 pend=4290,3 copies / ack all ISR (min 2) / no fsync
+1x200-t10-9k,kafka,in+out 1x200 txn=10 b=10 w=22x9,9000,9.0k,900,9.0k,9.0k,10.0,3,11,10,19,4.2,6.6,6,0,0,PASS miss=0 dup=0,3 copies / ack all ISR (min 2) / no fsync
+1x200-t100-9k,kafka,in+out 1x200 txn=100 b=10 w=22x9,9000,9.0k,91,9.0k,9.0k,99.5,4,24,922,2023,1.2,6.6,4,0,0,PASS miss=0 dup=0,3 copies / ack all ISR (min 2) / no fsync
